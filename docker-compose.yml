@@ -1,0 +1,25 @@
+services:
+  server:
+    build: .
+    image: drtasks-server:latest
+    # Bound to localhost only: never publish this on 0.0.0.0.
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # The only mount: the database. The web UI and the role prompts are built into the image.
+      - drtasks-data:/data
+    # Every setting in .env reaches the server, for example DRTASKS_PING_AFTER_SECS=3600 (see the README table).
+    env_file: .env
+    environment:
+      # Comes from .env (created by scripts/init.sh). It is never printed.
+      DRTASKS_TOKEN: ${DRTASKS_TOKEN:?DRTASKS_TOKEN is not set - run scripts/init.sh first}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  drtasks-data:

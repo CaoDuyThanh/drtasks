@@ -1,0 +1,90 @@
+import type { Task } from "@/lib/api";
+
+/** The backlog filters. They live in the URL query string, so a view can be shared. */
+export interface Filters {
+  project: string;
+  status: string;
+  kind: string;
+  role: string;
+  agent: string;
+  /** All of them must match. */
+  tags: string[];
+  /** Text to find in the title. */
+  q: string;
+  /** Only items that have an issue link (`has`) or that have none (`none`). */
+  issue: "" | "has" | "none";
+  /**
+   * Show cancelled items in the views that hide them (the board and the Gantt chart). A view
+   * option rather than a filter: it does not narrow anything and is not "a filter that is set".
+   */
+  cancelled: boolean;
+}
+
+export const EMPTY_FILTERS: Filters = { project: "", status: "", kind: "", role: "", agent: "", issue: "", tags: [], q: "", cancelled: false };
+
+const SINGLE = ["project", "status", "kind", "role", "agent"] as const;
+
+/** Read the filters from a query string; empty values, duplicates and unknown parameters are dropped. */
+export function parseFilters(params: URLSearchParams): Filters {
+  const f: Filters = { ...EMPTY_FILTERS, tags: [] };
+  for (const key of SINGLE) f[key] = params.get(key) ?? "";
+  f.tags = [...new Set(params.getAll("tag").filter((t) => t !== ""))];
+  f.q = params.get("q") ?? "";
+  f.cancelled = params.get("cancelled") === "1";
+  const issue = params.get("issue");
+  f.issue = issue === "has" || issue === "none" ? issue : "";
+  return f;
+}
+
+/** The query string for `f`: only the filters that are set, always in the same order. */
+export function filtersToParams(f: Filters): URLSearchParams {
+  const params = new URLSearchParams();
+  for (const key of SINGLE) if (f[key]) params.set(key, f[key]);
+  for (const tag of f.tags) params.append("tag", tag);
+  if (f.issue) params.set("issue", f.issue);
+  if (f.q) params.set("q", f.q);
+  if (f.cancelled) params.set("cancelled", "1");
+  return params;
+}
+
+export function hasFilters(f: Filters): boolean {
+  return SINGLE.some((k) => f[k] !== "") || f.issue !== "" || f.tags.length > 0 || f.q.trim() !== "";
+}
+
+/**
+ * Whether `t` passes the filters. `hideCancelled`: the view (board, Gantt chart) leaves cancelled
+ * items out unless the Cancelled switch is on or the Status filter asks for them; the backlog
+ * shows them always. `hits`: the ids the server's text search found (see `useSearch`); the search
+ * text is then matched against everything written about the item, not only the title.
+ */
+export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: boolean; hits?: ReadonlyMap<string, unknown> | null } = {}): boolean {
+  if (options.hideCancelled && t.status === "cancelled" && !f.cancelled && f.status !== "cancelled") return false;
+  if (f.project && t.project !== f.project) return false;
+  if (f.status && t.status !== f.status) return false;
+  if (f.kind && t.kind !== f.kind) return false;
+  if (f.role && t.assignee_role !== f.role) return false;
+  if (f.agent && t.agent !== f.agent) return false;
+  if (f.issue === "has" && !t.issue) return false;
+  if (f.issue === "none" && t.issue) return false;
+  if (!f.tags.every((tag) => t.tags.includes(tag))) return false;
+  const q = f.q.trim().toLowerCase();
+  if (q) {
+    if (options.hits) {
+      if (!options.hits.has(t.id)) return false;
+    } else if (!t.title.toLowerCase().includes(q)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Every query parameter that belongs to the filters (the rest of the query string is the view's own). */
+export const FILTER_KEYS = [...SINGLE, "issue", "tag", "q", "cancelled", "page"]; // `page`: a change of what is listed starts at page 1 again (`size` stays)
+
+/** `base` with its filter parameters replaced by `f`; other parameters (a board's lane, ...) stay. */
+export function withFilters(base: URLSearchParams, f: Filters): URLSearchParams {
+  const next = new URLSearchParams();
+  for (const [key, value] of base) if (!FILTER_KEYS.includes(key)) next.append(key, value);
+  for (const [key, value] of filtersToParams(f)) next.append(key, value);
+  return next;
+}

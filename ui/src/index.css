@@ -1,0 +1,122 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* The whole look lives in these variables (HSL triplets, as shadcn/ui expects). The design is
+   neutral on purpose; replace the values to re-theme. Dark mode follows the system setting until
+   the person picks a theme with the toggle (public/theme-init.js applies the choice early). */
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 3.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 3.9%;
+    --primary: 240 5.9% 10%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 240 4.8% 95.9%;
+    --secondary-foreground: 240 5.9% 10%;
+    --muted: 240 4.8% 95.9%;
+    --muted-foreground: 240 3.8% 40%;
+    --accent: 240 4.8% 95.9%;
+    --accent-foreground: 240 5.9% 10%;
+    --destructive: 0 72% 45%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 5.9% 90%;
+    --input: 240 5.9% 90%;
+    --ring: 240 5% 34%;
+    --radius: 0.5rem;
+    color-scheme: light;
+
+    /* one colour per group of statuses */
+    --status-todo: 240 4% 40%;
+    --status-blocked: 25 90% 31%;
+    --status-active: 217 80% 48%;
+    --status-review: 262 60% 52%;
+    --status-stalled: 0 72% 45%;
+    --status-done: 150 60% 30%;
+    --status-cancelled: 220 8% 38%;
+  }
+
+  /* The dark colours exist twice on purpose: once for the system setting (unless the person
+     picked light) and once for the toggle. src/test/contrast.test.ts checks they are identical. */
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --background: 240 10% 3.9%;
+      --foreground: 0 0% 98%;
+      --card: 240 8% 7%;
+      --card-foreground: 0 0% 98%;
+      --primary: 0 0% 98%;
+      --primary-foreground: 240 5.9% 10%;
+      --secondary: 240 3.7% 15.9%;
+      --secondary-foreground: 0 0% 98%;
+      --muted: 240 3.7% 15.9%;
+      --muted-foreground: 240 5% 68%;
+      --accent: 240 3.7% 15.9%;
+      --accent-foreground: 0 0% 98%;
+      --destructive: 0 70% 58%;
+      --destructive-foreground: 0 0% 98%;
+      --border: 240 3.7% 18%;
+      --input: 240 3.7% 18%;
+      --ring: 240 5% 70%;
+
+      --status-todo: 240 5% 62%;
+      --status-blocked: 30 90% 60%;
+      --status-active: 213 90% 66%;
+      --status-review: 262 80% 74%;
+      --status-stalled: 0 80% 66%;
+      --status-done: 145 55% 52%;
+      --status-cancelled: 220 8% 66%;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --background: 240 10% 3.9%;
+    --foreground: 0 0% 98%;
+    --card: 240 8% 7%;
+    --card-foreground: 0 0% 98%;
+    --primary: 0 0% 98%;
+    --primary-foreground: 240 5.9% 10%;
+    --secondary: 240 3.7% 15.9%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 3.7% 15.9%;
+    --muted-foreground: 240 5% 68%;
+    --accent: 240 3.7% 15.9%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 0 70% 58%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 3.7% 18%;
+    --input: 240 3.7% 18%;
+    --ring: 240 5% 70%;
+
+    --status-todo: 240 5% 62%;
+    --status-blocked: 30 90% 60%;
+    --status-active: 213 90% 66%;
+    --status-review: 262 80% 74%;
+    --status-stalled: 0 80% 66%;
+    --status-done: 145 55% 52%;
+    --status-cancelled: 220 8% 66%;
+  }
+
+  /* People who asked their system for less motion get none: no pulsing skeletons, no transitions,
+     no smooth scrolling. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+}

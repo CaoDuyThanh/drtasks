@@ -1,0 +1,49 @@
+# Keep the build context to what the Dockerfile copies:
+#   Cargo.toml, Cargo.lock, types/, server/, cli/, prompts/ and ui/ (UI sources only).
+# Everything else stays out: smaller context, faster builds, and no secrets in an image layer.
+
+# --- Secrets and local configuration ---------------------------------------
+.env
+.env.*
+
+# --- Version control and ignore files --------------------------------------
+.git/
+.gitignore
+.dockerignore
+
+# --- Build output (the image builds its own) --------------------------------
+target/
+ui/dist/
+*.tsbuildinfo
+
+# --- Dependencies and tool caches (the image installs its own) --------------
+.cargo-home/
+.npm-home/
+node_modules/
+ui/.vite/
+
+# --- Test and review artifacts ----------------------------------------------
+ui/screenshots/
+ui/coverage/
+ui/test-results/
+ui/playwright-report/
+
+# --- Not needed to build or run the server ----------------------------------
+# Host-side scripts, the compose and Docker files, documentation and the first spike.
+scripts/
+docs/
+README.md
+Dockerfile
+docker-compose.yml
+spike/
+
+# --- Editor, OS and scratch files -------------------------------------------
+*.log
+*.orig
+*.rej
+*.swp
+*~
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

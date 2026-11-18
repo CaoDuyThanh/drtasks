@@ -1,0 +1,576 @@
+# drtasks
+
+## What drtasks is
+
+drtasks is a small task server that routes work items to your interactive Claude Code sessions. You open a chat, tell it "register to drtasks as role dev", and it waits; when an architect session creates a task for the `dev` role, the idle dev session wakes up by itself, asks you to confirm the folder and branch, works, and reports. You can read and talk to every session while it works, and a read-only web UI shows the whole backlog live.
+
+```
+  architect / dev / reviewer sessions (Claude Code, one chat each)
+        │  drtasks CLI  ·  or MCP tools (`drtasks mcp`)          browser
+        │  (token)                                                  │ (read-only,
+        ▼                                                           ▼  no token)
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │ drtasks server  (Rust, axum + SQLite, Docker, 127.0.0.1:8787)            │
+  │  /api/...  work and control (bearer token)    /ui/...  UI + read-only API │
+  └──────────────────────────────────────────────────────────────────────────┘
+                     │
+        Docker volume `drtasks-data`:  /data/drtasks.db   (all state)
+```
+
+- Server: Rust (axum + SQLite) in Docker, bound to `127.0.0.1:8787`. It owns all state and routes work: by role and project, oldest first (or by priority), to one idle session.
+- CLI: `drtasks`, a static host binary. It is what agents touch; every command ends with a `next:` line that tells the agent what to run. `drtasks mcp` offers the same commands as MCP tools (see [the MCP section](#drtasks-as-a-global-mcp-tool)).
+- UI: a React page served by the server at `/`, read-only (see [The web UI](#the-web-ui)).
+- **The wake-up**: an idle Claude Code session is only woken up when a background command it started finishes. So a session runs `drtasks wait --name <name>` as a background shell command (`run_in_background`) and says "listening". `wait` blocks on the server and exits when a task arrives; that exit re-invokes the session with the task. While a session works it runs `drtasks hold` the same way. This is why `wait` and `hold` are never MCP tools: a blocking tool call would freeze the chat.
+
+Design: [docs/superpowers/specs/2026-11-17-drtasks-design.md](docs/superpowers/specs/2026-11-17-drtasks-design.md).
+
+## Setup
+
+```bash
+scripts/init.sh        # creates .env (random token), ~/.config/drtasks/token (mode 600) and registers the MCP server for all your projects
+scripts/build-cli.sh   # builds the static CLI in Docker, installs the binary in ~/.local/bin, then runs `drtasks setup --apply` (the usage-limit hook in your Claude settings)
+scripts/deploy.sh      # docker compose up -d --build, waits for /health
+```
+
+Check that it works, including that `~/.local/bin` is on your `PATH`:
+
+```bash
+command -v drtasks              # must print .../.local/bin/drtasks; if empty, add ~/.local/bin to PATH
+drtasks --version
+curl -s localhost:8787/health   # prints: ok
+drtasks sessions
+```
+
+The order matters: `init.sh` (token, MCP server), then `build-cli.sh` (the binary must exist before it can install its hook), then `deploy.sh`.
+
+**What `drtasks setup` changes.** `scripts/build-cli.sh` runs `drtasks setup --apply` right after it installs the binary (unless `DRTASKS_SKIP_SETUP=1`; a failure of setup is only a warning). It adds ONE hook to your user settings file (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`): a `StopFailure` hook with the matcher `rate_limit` that runs `<absolute path of drtasks> hook limit` (see "Usage limits"). Nothing else is added: not a permission, and the MCP server is registered by `init.sh`, never by `setup`. The command is careful with your file: without `--apply` it is a dry run that prints what it would change; it keeps every other key, hook, matcher and rule (and their order); it writes a timestamped backup `settings.json.drtasks-backup-<time>` next to the file before every change and replaces the file atomically with its mode kept (a symlinked file is edited where it really lives); running it again changes nothing and says so (a hook of another path is updated in place, never duplicated); a file that is not valid JSON or has an unexpected shape is left alone and the exact lines to add by hand are printed; the contents of your other settings are never printed. Options: `drtasks setup --allow-tools` ALSO adds the permission rule `mcp__drtasks` (every tool of the drtasks MCP server) to `permissions.allow`, which is a permission grant and is therefore never done unless you ask. **Undo:** `drtasks setup --remove --apply` removes only the hook (add `--allow-tools` to remove the rule too); without `--apply` it only shows what it would remove. Start a new Claude Code session after a change: hooks are read at start.
+
+Rust and Node are not needed on the host: everything builds in Docker through `scripts/cargo.sh` (cargo in `rust:1-bookworm`) and `scripts/npm.sh` (npm in `node:20`). Never run host cargo.
+
+### Releases
+
+| What changed | Run | Effect |
+| --- | --- | --- |
+| the server (`server/`, `types/`), the web UI (`ui/`) or the role prompts (`prompts/`) | `scripts/deploy.sh` | rebuilds the image (the UI is built and the prompts are copied into it) and restarts the container. Open `drtasks wait` and `hold` connections are re-established by the CLI itself (see Waiting for work): the agent is not woken, a task a session already holds stays held and is delivered again. Pending migrations run at start (see below). |
+| the CLI (`cli/`) | `scripts/build-cli.sh` | rebuilds and installs `~/.local/bin/drtasks`. |
+| a server change that adds a migration, or a changed CLI/server protocol | `scripts/build-cli.sh` and then `scripts/deploy.sh`, together | the CLI and the server must match: an old CLI does not understand a newer server's answers (for example a PING). Review the new migration in `server/src/db.rs` first and take a backup (below). |
+
+The image is self-contained: the server binary, the built web UI and the role prompts are all inside it, and the only mount is the database volume (`drtasks-data` at `/data`). Nothing else on the host is needed to run it, and a fresh checkout deploys with `scripts/deploy.sh` alone. Deploys ship the whole working tree, so do not release while someone is half-way through a change (the UI build fails on a type error).
+
+Test before releasing:
+
+```bash
+scripts/cargo.sh test --workspace   # unit and integration tests
+scripts/e2e.sh                      # smoke test on a throwaway container, never touches the real database
+scripts/check-readme.sh             # this README against the code: variables, scripts, commands
+```
+
+`scripts/e2e.sh` needs an installed CLI and a built image (`scripts/build-cli.sh`, `scripts/deploy.sh`), starts its own containers on port 8788 (`DRTASKS_E2E_PORT` changes it) with a random token and a temporary volume, and removes them at the end.
+
+### Migrations
+
+All state is one SQLite file. Its schema version is stored in the file (`PRAGMA user_version`); `server/src/db.rs` has the numbered migrations. At start the server applies every migration the file has not seen, in order, each in one transaction, and a shipped migration is never edited. Two rules follow:
+
+- **A migration is a one-way door.** Never put an older server image back onto a database that a newer one has migrated: the old code does not understand the new columns and statuses. If a release has to be undone, restore the backup taken before it (below).
+- An older server refuses a newer database instead of corrupting it: it exits with `the database is at schema version N, which is newer than this server understands (version M); upgrade the server` (see Troubleshooting).
+
+### Backup and restore
+
+The database lives in the Docker volume `drtasks_drtasks-data` (compose project `drtasks`, volume `drtasks-data`), mounted at `/data` in the container `drtasks-server-1` (check with `docker compose ps` and `docker volume ls`). SQLite runs in WAL mode, so a copy is the three files `drtasks.db`, `drtasks.db-wal` and `drtasks.db-shm` taken together.
+
+Backup (the server may keep running):
+
+```bash
+mkdir -p ~/drtasks-backups/$(date +%F) && cd ~/drtasks-backups/$(date +%F)
+docker cp drtasks-server-1:/data/drtasks.db .
+docker cp drtasks-server-1:/data/drtasks.db-wal .
+docker cp drtasks-server-1:/data/drtasks.db-shm .
+```
+
+For a copy that is consistent beyond doubt, run `docker compose stop server` before the three `docker cp` commands and `docker compose start server` after them (the container does not need to run for `docker cp`). Always take a backup before a release that adds a migration.
+
+Restore (from the folder that holds the three files):
+
+```bash
+docker compose stop server
+docker run --rm --user root --entrypoint sh -v drtasks_drtasks-data:/data -v "$PWD":/backup:ro drtasks-server:latest \
+  -c 'rm -f /data/drtasks.db /data/drtasks.db-wal /data/drtasks.db-shm && cp /backup/drtasks.db* /data/ && chown 10001:10001 /data/drtasks.db*'
+docker compose start server
+drtasks list      # the restored items
+```
+
+The server runs as user 10001 inside the container, hence the `chown`.
+
+## Daily use
+
+### Permission rules
+
+Without a rule, Claude Code asks before every `drtasks` command, and a permission prompt stalls the pipeline. Allow them in `~/.claude/settings.json` (all projects) or `.claude/settings.local.json` (one project, not shared):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(drtasks *)",
+      "mcp__drtasks"
+    ]
+  }
+}
+```
+
+`Bash(drtasks *)` covers the CLI (and stays needed with MCP, because `wait` and `hold` are shell commands); `mcp__drtasks` covers the MCP tools. The space before `*` is part of the rule: it matches `drtasks wait --name dev-1` and a bare `drtasks`, not a program called `drtasksfoo`. Run each `drtasks` command on its own: a chained command such as `cd x && drtasks wait` is only auto-allowed when every part of it is allowed. `/status` in Claude Code shows whether the settings file loaded.
+
+### Starting sessions
+
+Open Claude Code in the folder and on the git branch where the session should work (you create branches and folders; agents never do) and say one line:
+
+> Register to drtasks as role dev.
+
+The agent finds the rest in `drtasks --help` (the HOW TO JOIN block) and in the `next:` lines the CLI prints. `drtasks register --role dev` prints the role prompt (from `prompts/<role>.md`), generates the session name (`dev-1`, then `dev-2` for the next developer) and sends the session to `drtasks wait`. The project defaults to the name of the main git repository folder (`drtasks` here), also in a git worktree or a subfolder.
+
+To pin the project or the name:
+
+> You are dev-1, a developer on project drtasks. Run `drtasks register --role dev --project drtasks --name dev-1` and follow its output.
+
+Other roles work the same way: `Register to drtasks as role reviewer.` and `Register to drtasks as role architect.` A role is just a word; `prompts/dev.md`, `prompts/reviewer.md` and `prompts/architect.md` ship with the server and any other role gets a generic prompt. See who is there:
+
+```bash
+drtasks sessions       # state: listening, busy, stalled or idle; what each holds; when last seen
+```
+
+### Roles
+
+- **dev** takes tasks and bugs of its role and project, one at a time, oldest (or highest priority) first, and completes them.
+- **reviewer** takes finished items whose `--reviewer-role` is `reviewer`, checks them against the acceptance criteria and approves or rejects them. It never gets an item it implemented itself.
+- **architect** creates and organises work (epics, features, stories, tasks, bugs), follows it with `list` and `show`, and approves or rejects what has no reviewer role.
+
+### The task lifecycle
+
+| Status | Meaning |
+| --- | --- |
+| `todo` | in the queue |
+| `blocked` | `todo` with dependencies that are not `done` yet (computed); it is not handed out |
+| `in_progress` | a session picked it up. **Picking means in progress**: the status changes the moment `wait` hands the task over |
+| `stalled` | computed, never stored: `in_progress` or `reviewing`, and the server's ping went unanswered for 10 minutes (see below) |
+| `in_review` | the dev completed it; waiting for a reviewer (or for the architect) |
+| `reviewing` | a reviewer picked it up |
+| `done` | approved |
+| `cancelled` | dropped with `drtasks cancel` and a reason. **Final**: there is no reopen (create a new task instead). It counts for nothing: not in the points, not as done, never handed out |
+
+Epics, features and stories are containers: their status (`todo`, `in_progress`, `done`, or `cancelled`) and points progress are computed from the tasks and bugs below them. Cancelled work items are left out of that: a container whose remaining children are all done is `done`, and one whose children were all cancelled shows `cancelled`.
+
+The loop of a dev session, as its prompt tells it:
+
+1. `drtasks wait --name dev-1` in the background; the session says "listening".
+2. A task arrives. It is `in_progress` already, but the session first tells you the folder and the git branch it will change and **waits for your yes** in the chat (say "no need to confirm anymore" to stop being asked). A no is `drtasks release T-n --name dev-1`.
+3. After the yes: `drtasks start T-n --name dev-1`. This records that you confirmed (`confirmed: yes` in `drtasks show`); it does not change the status. A task that was handed over but not confirmed yet is delivered again by the next `wait`, also after a server restart.
+4. `drtasks hold T-n --name dev-1` in the background while it works, and `drtasks progress` notes now and then.
+5. `drtasks complete T-n --name dev-1 --feedback "<markdown>"`: the task goes to review; the session waits again.
+
+```bash
+drtasks wait --name dev-1
+drtasks start T-1 --name dev-1
+drtasks hold T-1 --name dev-1
+drtasks progress T-1 --name dev-1 --note "reading the code, then the tests"
+drtasks complete T-1 --name dev-1 --feedback "- what I did\n- how I verified it"
+drtasks release T-1 --name dev-1     # give a held task back to the queue
+```
+
+(The feedback text is markdown; in a real call write real newlines.)
+
+### hold, the ping and progress
+
+`drtasks hold` is the other background command: it prints nothing while the session works and ends by itself, with one line and a `next:` line, when the item is completed, released or cancelled, or when a note arrives for the session (see [Notes](#notes-answering-a-blocked-developer)). The server also uses it to ask whether the agent is still alive: after `DRTASKS_PING_AFTER_SECS` (an hour) without any call from the session that carries its name (`progress`, `start`, `complete`, ...), the hold ends with
+
+```
+PING T-1: the server asks whether you are still working on it.
+next: run drtasks progress T-1 --name dev-1 --note "<one line: what you are doing now>", then run drtasks hold T-1 --name dev-1 again
+```
+
+Because the hold ended, Claude Code re-invokes the idle session, which answers with `drtasks progress` and starts `hold` again. If nothing answers within `DRTASKS_PING_TIMEOUT_SECS` (ten minutes) the item shows as **`stalled`**, in `list`, `show`, the UI and `sessions`; any call by that session clears it at once, and a pinged, answered item never stalls. The silent `wait` and `hold` connections themselves do not count as an answer. A stalled item stays with its holder; the person decides: `drtasks release T-n --name dev-1` (or `release-review`) gives it back to the queue. `drtasks show T-n` prints the last progress note and when the holder was last heard from.
+
+### Waiting for work
+
+`drtasks wait` (and `drtasks hold`) do their own retrying, so the agent is woken only for real work and not once per timeout or per blip. Each wake-up of an idle session is a full model turn, and re-reading a large context is what costs.
+
+- **`wait` ends only** when a task, a review, a CONTINUE block or notes are delivered; when the session is refused (401, 403, 404 for an unknown session, 409 for another live session of that name: the error and its `next:` line); when the server could not be reached for a whole hour (`server unreachable for 1 h`, then a `next:` line that tells the agent to tell the person and run `drtasks wait` again); or with a `keep-warm:` line (below). After the server's wait window (`DRTASKS_WAIT_SECS`, 1500 s) says "no task yet", the CLI asks again at once inside the same process and prints nothing; it never prints "no task yet" while the server is reachable (an older server that still answers it is handled the same way). The start snapshot of the cost counting is taken once per delivered item, not once per poll.
+- **Outages are ridden out silently.** A refused connection, a timeout, a dropped connection, an answer cut off and a 5xx answer are retried with pauses of `DRTASKS_RETRY_SECS` (10 s), then three times and six times that (30 s, then 60 s at most), until `DRTASKS_GIVE_UP_SECS` (3600 s, ONE HOUR) of continuous unreachability have passed; any contact restarts the clock. A 401 or another 4xx that retrying cannot fix ends at once with the error and a `next:` line. A server restart or a deploy therefore never wakes the agent, and the session stays registered through it.
+- **`hold` reconnects the same way:** a dropped connection is re-established silently, the open segment and the cost reporter go on across it, and the same give-up rule applies (`server unreachable for 1 h` with a `next:` line that says you still hold the item and to run `hold` again). It still ends for the reasons it always ended: complete, release, a lost task, cancel, a note, a PING (the server's own very long timeout no longer wakes the agent).
+- **No task is lost.** A task the server handed to a connection that broke before the CLI printed it is delivered again by the next poll (an item that is held but not confirmed is delivered again); notes are marked delivered only when the connection that took them is answered. `GET /api/wait` takes an optional `secs` (a window shorter than the server's, never longer) so the CLI can end an idle wait at a moment of its own without abandoning a connection.
+- **Keep the prompt cache warm.** A wake-up of an idle session is a cheap cache read while its prompt cache is alive and a full rewrite of the context (about twice the normal price) after it expired. So an idle `wait` ends on purpose, shortly before the cache of ITS OWN session expires, with `keep-warm: nothing arrived; run drtasks wait again (this only keeps your prompt cache warm)` and a `next:` line (exit 0): the agent runs `wait` again, which refreshes the cache. The remaining time is worked out from the session's own Claude Code transcript, numbers only, never text: the lifetime from the cache-write split of the latest message that wrote to the cache (`ephemeral_1h_input_tokens` above 0 is 3600 s, `ephemeral_5m_input_tokens` is 300 s; a message that only read the cache says nothing about the tier), the time of the last model call from the `timestamp` of the latest assistant message; remaining = lifetime - (now - that time). `wait` asks the server for a shorter window so that it looks again exactly at the margin. It ends when at most `DRTASKS_WARM_MARGIN_SECS` (600 s) are left; it stays silent when the cache is already expired (a wake-up would pay the full rewrite anyway), when the lifetime is 5 minutes (it would cost more than it saves) or unknown, and with `DRTASKS_WARM=0`. After `DRTASKS_WARM_MAX_IDLE_SECS` (28800 s, 8 hours) without any work for the session it stops waking the agent and lets the cache expire (it still ends for real work, a refusal and the outage give-up). **The idle time is kept in a small state file per session**, `$XDG_STATE_HOME/drtasks/<name>.idle` (else `~/.local/state/drtasks/<name>.idle`, the time as a number), because the server does not know when a session last registered; it is written when the session registers, when `wait` delivers work and when a `hold` ends, so it survives the restarts of `wait`; a missing file starts the clock at the first `wait`. The role prompts say that a `keep-warm` line is not an error and not worth mentioning to the person.
+
+### Usage limits
+
+A Claude session that reached its usage limit (the "5-hour limit", "You've hit your session limit") cannot work: its background `drtasks wait` would still hand it tasks that then sit in progress with nobody. The server learns about the limit from Claude Code itself and stops offering that session work until the limit has passed.
+
+- **What is detected.** Claude Code's `StopFailure` hook ("fires instead of Stop when an API error ended the turn") with the error type `rate_limit`. Its JSON on stdin has `session_id`, `transcript_path`, `cwd`, `error` and `last_assistant_message` (the short system text, for example `You've hit your session limit · resets 6:10pm (Asia/Ho_Chi_Minh)`). Authentication, billing and server errors are ignored. A user-level hook applies to every session on the machine. Add this to `~/.claude/settings.json` (`scripts/build-cli.sh` does it for you through `drtasks setup --apply`, see Setup):
+
+```json
+{"hooks": {"StopFailure": [{"matcher": "rate_limit", "hooks": [{"type": "command", "command": "drtasks hook limit"}]}]}}
+```
+
+- **The hook command.** `drtasks hook limit` reads that JSON and reports the limit to the server (`POST /api/limits {session_key, until}`; the session is found by its Claude session id, the `session_key` it registered with). It prints nothing, always exits 0 within about two seconds, even when the server is down or the input is not JSON, and reports the same limit again without changing anything. The end of the limit is the exact `quotaLimits.resetsAt` of the error line in the transcript; if that is not there it is the NEXT such clock time in the IANA zone of the text (`resets 6:10pm (Asia/Ho_Chi_Minh)` is the next 18:10 in Ho Chi Minh, also after midnight and across a daylight-saving change); if neither can be read, the session counts as limited for `DRTASKS_LIMIT_DEFAULT_SECS` (one hour) and is checked again. An end that is more than two weeks away is not believed (the default applies); an end that has passed means no limit.
+- **Routing.** A session is offered a task or a review only if it is listening AND not limited. An unpinned task goes to another eligible session of the role. When every eligible session is limited the task STAYS `todo` and shows a computed reason (never stored): `waiting: every dev session is limited, first reset 2026-11-18 11:10 UTC`, or `waiting: no dev session is listening`. The server re-checks the queue when a limit passes (its 30-second timer) and when a session starts listening, so the long-polling `wait` of the first recovered session receives the task, exactly once. Nothing is ever handed to a limited session and taken back, so a task cannot move between limited sessions. Reviews follow the same rule for reviewer sessions. The limit also ends when the session next sends any command that carries its name successfully (it can only do so when the limit is over).
+- **Work in progress is never taken away.** A task the session is already working on stays `in_progress`, shows `paused by limit until ...`, is not pinged and is not marked `stalled` while the limit lasts; the ping and stalled timers count again after the reset and the open cost segment stays open. A task the session had just picked and not acknowledged yet goes back to the queue at once (cost segment `released`, history event `taken_back`).
+- **Acknowledgement (safety net).** A pick that gets no `hold`, `start` or `progress` from its session within `DRTASKS_ACK_SECS` (600 s) goes back to the queue (cost segment `released`) and its session's later `start`, `hold` or `progress` on it is refused with `T-n was taken back: it was not acknowledged; run drtasks wait again` and a `next:` line. The role prompts therefore tell the agent to run `drtasks hold` IMMEDIATELY after a delivery, before it asks the person to confirm branch and folder (waiting for the person then happens with the connection already open). A task that was already in progress or under review when the server was updated counts as acknowledged.
+- **Pins.** A todo task pinned to a LIMITED agent (and a review pinned with `reviewer_agent`) waits for it. After `DRTASKS_PIN_WAIT_SECS` (7200 s, TWO HOURS) of waiting for that limited agent the pin is dropped (history event `pin_dropped`: `pin dropped: dev-2 was limited for 2 h`, the same effect as `drtasks assign <id> --any`) and the task goes to the shared queue: the first eligible session takes it, the original agent included if its limit passes first. A limit that ends and starts again counts the wait anew. A pin on an agent that is simply not listening is not touched by this rule.
+- **Where it shows.** `drtasks sessions` (state `limited`, with the end of the limit in UTC), `drtasks show` and `drtasks list` (the waiting reason or `paused by limit until ...`), the same through the MCP tools, and the web UI (read-only): the Sessions panel and page say `Limit reached, resets 18:10` in the browser's time zone, a to-do item says why it waits on its backlog row, board card and detail, an item in progress says `Paused by limit until 18:10`, and the history shows `Taken back` and `Pin dropped`.
+
+### Settings
+
+Every `DRTASKS_*` setting of the CLI (see the table under Configuration) can be set in the environment, in the file `~/.config/drtasks/config` (`DRTASKS_CONFIG` names another file), or left at its default. **The environment wins over the file, the file wins over the default.** Claude Code's own `env` block in `~/.claude/settings.json` sets environment variables too, so it works as well.
+
+```
+# ~/.config/drtasks/config: KEY=VALUE per line, # starts a comment, blank lines are fine
+DRTASKS_GIVE_UP_SECS=7200
+DRTASKS_WARM_MARGIN_SECS=300
+```
+
+A line that is not understood, an unknown key or an invalid value is reported once on stderr with its line number and ignored (the default is used): the CLI never fails because of the file. **The token is never read from the file** (a `DRTASKS_TOKEN` line is reported and ignored): use the environment or `~/.config/drtasks/token`. `drtasks config` prints every effective setting with where its value comes from (`default`, `file, line N` or `environment`), the problems found in the file, and whether a token is set, and never prints the token.
+
+### Creating work (architect)
+
+```bash
+drtasks create --title "Add the thing" --role dev --points 3 --acceptance "1. The thing works
+2. Tests pass" --description - <<'EOF'
+What to build, which files to touch,
+and how to verify it.
+EOF
+```
+
+`--project` is optional (default: the repository folder name). Text (`--description`, `--acceptance`, feedback, comments) is markdown, rendered by the UI; only one of `--description` and `--acceptance` can be `-` (read from stdin), and the server stores the text exactly as given. Follow and decide:
+
+```bash
+drtasks list --project drtasks --status in_review
+drtasks show T-1
+drtasks approve T-1 --comment "looks good"
+drtasks reject T-1 --comment "exactly what to fix"
+```
+
+An approved task is `done`. A rejected task goes back to the queue with your comment, and to the session that implemented it first if that one is listening.
+
+### Link an item to an outside issue
+
+An item can carry **one optional link** to the problem it tracks in an outside system (a GitHub issue, a Jira ticket, GitLab, anything). The person tells the architect which issue a task belongs to, and the architect records it:
+
+```bash
+drtasks create --title "Fix the login" --role dev --issue https://github.com/acme/widgets/issues/123
+drtasks issue T-7 https://acme.atlassian.net/browse/PROJ-9     # set or change it (any status, also done and cancelled)
+drtasks issue T-7                                              # print the current one
+drtasks issue T-7 --clear                                      # remove it
+```
+
+- **Only a label with a link:** the outside system is never called and no status is ever synced. The issue is not inherited by children and has no effect on routing, status or points. Every change is a history event (`issue: <old> -> <new>`).
+- **Validation (server):** trimmed, an absolute `https://` or `http://` URL with a host, no spaces or control characters, **no user name or password** (it would leak into the UI and the history), at most 500 characters; `javascript:`, `data:`, `file:` and every other scheme are refused. The link is stored as given.
+- **The label** is made by the server from the link, one source of truth (`issue_label`): `org/repo#123` for a GitHub `.../issues/123` or `.../pull/123`, `group/project#12` for a GitLab `.../-/issues/12`, `KEY-123` for a Jira `.../browse/KEY-123`, otherwise the host name; a trailing slash, a query string and a fragment do not matter. `drtasks show` prints `issue: <label> (<url>)`; `list` has no new column; the Task payload (token API, `/ui/api`, MCP, `list --json`) has `issue` and `issue_label`.
+- **Find by it:** `drtasks list` and `drtasks search` take `--issue <url>` (exact, a trailing slash ignored), `--has-issue` and `--no-issue`, and the link is part of the text `drtasks search` looks through. MCP: `drtasks_create` takes `issue`, the tool `drtasks_issue` sets, clears and prints it.
+- **The web UI** shows the label as a link (a new tab, `rel="noopener noreferrer"`, the full URL as its title) in the task detail, in an **Issue** column of the backlog (off by default, sortable by label, empty last) and small on the kanban card; a click on the link opens the issue and not the task. Only http and https values become links (anything else is plain text), and the label is text, never markdown. The filter bar has **Issue: has an issue / has none** (`?issue=has`). The Gantt tooltip says the label as text.
+- **Migration 11** adds the nullable `issue` column and rebuilds the search index with an `issue` column; a database made by migration 10 keeps its data.
+
+### Correct an item after it was created
+
+An item can be changed after it exists, so a missing requirement is fixed in the item and not sent as a note (notes are for questions and answers). It is the architect's command: the shared token means a developer could run it, so the prompts say that only the architect does.
+
+```bash
+drtasks edit T-7 --title "Fix the login redirect" --points 5
+drtasks edit T-7 --acceptance - <<'EOF'      # "-" reads the text from stdin (description or acceptance, one per call)
+1. The redirect keeps the query string
+2. Tests pass
+EOF
+drtasks edit T-7 --parent T-3                # move it under another parent (the rules of create)
+drtasks edit T-7 --no-parent --kind bug      # to the top level, and switch task <-> bug
+```
+
+- **Options** (give at least one): `--title`, `--description`, `--acceptance`, `--points`, `--role`, `--reviewer-role`, `--priority`, `--kind task|bug`, `--parent T-m` or `--no-parent`, and `--name <session>` for the session that edits (leave it out for the person). Tags, dependencies, pins and the issue link keep their own commands (`drtasks tag`, `drtasks depend`, `drtasks assign`, `drtasks issue`) and are not repeated here.
+- **Any kind, any status:** an epic, feature or story (title, description, acceptance, parent) and a task or bug in `todo`, `in_progress`, `in_review`, `done` or `cancelled`: a mistake in a done item is fixable too. An item that is being worked on keeps its holder.
+- **The checks of `create`:** the title is not empty; a container takes no role, points, priority or reviewer role; `--kind` only switches between `task` and `bug`; the parent kind rules (a feature under an epic, a story under a feature, a task or bug under a story, or no parent), the same project, nothing under a cancelled parent, and nothing becomes its own ancestor. **The role of an item that is in progress or in review cannot change** (release or cancel it first; the other fields of the same call are not applied either). A pinned session or reviewer must still fit a new role. Every refusal has a message and a `next:` line, and nothing is applied unless everything passes. An edit that changes nothing says `T-7 unchanged` and writes no event.
+- **Nothing is lost:** one call is one `edited` history event that lists each changed field with the **old and the new text in full** (and who edited). `drtasks show` prints `edited: <time> (<fields>)` and, in the history, the old and the new value of each field (a long text cut to its first line; the whole old text is in the event, and the UI shows it as a collapsed "Previous version"). The Task payload (token API, `/ui/api`, MCP, `list --json`) has `edited_at`, derived from the last such event (`null` if never edited). Token API: `PATCH /api/tasks/:id` with the same fields (`assignee_role` for the role, `no_parent: true` for `--no-parent`); it answers `{task, changed, told}`.
+- **The session is told:** the holder of an item in progress, the reviewer of an item under review, the pinned reviewer of an item waiting for review, and the pinned session of an item nobody holds get a note through the notes channel above: `T-7 was edited by the person: title, acceptance`, with the new acceptance criteria in it when they changed. It ends the open `hold` at once (`told dev-1: delivered`) or waits for the next `hold`, `wait` or `register` (`queued`). No note when the editor is the holder itself, or for a done, cancelled or container item.
+- **The rest follows:** the search index is updated in the same transaction (a search finds the new text, not the old; the old text is only in the history), and rollups, points totals, the Gantt and the board read the item again, so a moved item shows under its new parent. The web UI announces it through the change stream.
+- **The web UI stays read-only:** the history shows `Edited` with the changed fields (a title, number or id as `changed from ... to ...`; for a description or acceptance criteria a collapsed "Previous version" as markdown), and the header says `Edited <time ago>`. MCP: the tool `drtasks_edit` takes the same options (text as the argument itself) and prints what the command prints.
+- **No migration:** the old and new values live in the event text (JSON), so a database from before keeps working unchanged.
+
+### Attach files and images
+
+Any item (any kind, any status) can have files: a screenshot, a mock-up, a log, a PDF. The person gives an image to the architect, who attaches it to the task; a developer attaches evidence when completing.
+
+```bash
+drtasks attach T-7 ~/Pictures/login.png                  # the name is the file's base name (--name gives another)
+drtasks create --title "Fix the login" --role dev --attach mock.png --attach notes.pdf
+drtasks complete T-7 --name dev-1 --feedback "done" --attach after.png --attach test.log
+drtasks attachments T-7                                  # name, kind, type, size, who, when, download address
+drtasks attachments                                      # how much the server stores in all, and the limits
+drtasks detach T-7 login.png                             # remove one; the stored bytes are deleted
+```
+
+`drtasks attach` prints the markdown to use. Refer to an image in any markdown text of the item (description, acceptance criteria, feedback, comments, notes, cancel reason) with `![login screen](attachment:login.png)` (a name with a space or a non-ASCII character is percent-encoded, as the command prints it): it resolves, **by name, against the attachments of that item only**, so no id is needed and the text can be written before the file is attached. `attachment:` is understood only in the markdown of the item itself (a search excerpt or another item's text shows just the alt text), and remote images are still never loaded.
+
+- **Names:** unique per item; 1 to 120 characters, no `/`, `\`, control characters or leading dot (surrounding spaces are trimmed). An existing name is refused with a message that suggests `--name` or `drtasks detach`; nothing is overwritten.
+- **Limits** (a message and a `next:` line say which one refused): `DRTASKS_MAX_ATTACHMENT_BYTES` per file (default 10 MiB), `DRTASKS_MAX_ATTACHMENTS_PER_ITEM` (20) and `DRTASKS_MAX_ATTACHMENT_TOTAL_BYTES` for everything the server stores (1 GiB: the data volume may be nearly full). An empty file is refused. The CLI checks the size on disk before it reads the file (the server announces its limits at `GET /api/attachments`); the server enforces them again, and the larger body limit applies to the upload route only.
+- **Storage:** in the SQLite database (migration 12: `attachment_blobs` for the bytes with their sha256 and size, `attachments` for the names), so the one volume and the existing backup cover everything; list and show queries never load the bytes, and identical bytes attached twice are stored once. `drtasks detach` deletes the bytes with the last attachment that uses them. SQLite reuses that room for later files but the database file does not shrink by itself; to give the disk space back run `VACUUM` on a backup copy (it needs free space as big as the database).
+- **Types come from the bytes** (magic numbers), never from the extension or the request: png, jpeg, gif and webp are `image`; everything else (pdf, text, zip, svg, html, an executable...) is a `file`. A png renamed `.html` is still an image; a text file renamed `.png` is a file.
+- **Serving, `GET /ui/files/<id>`** (no token, like the other read-only UI routes, localhost only): an image is served with its detected image type and `Content-Disposition: inline`; **every other file is `application/octet-stream` with `Content-Disposition: attachment; filename*=...`**, so an uploaded html or svg file can never run script on the UI origin. All responses carry `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, an `ETag` (the sha256, `If-None-Match` answers 304) and an immutable one-year cache lifetime.
+- **API:** the Task payload (token API, `/ui/api`, MCP) has `attachments: [{id, name, size, mime, kind, created_at, by}]` (never bytes). Token API: `POST /api/tasks/:id/attachments?name=...&by=...` with the raw file as the body, `GET /api/tasks/:id/attachments`, `DELETE /api/tasks/:id/attachments/:name`, `GET /api/attachments` (total and limits; `/ui/api/overview` has the total too). Every change is a history event (`attached`, `removed`). MCP: `drtasks_attach` (takes a local file path), `drtasks_attachments`, `drtasks_detach`, and `attach` on `drtasks_create` and `drtasks_complete`; output identical to the CLI.
+- **The web UI** (read-only): the task detail has an **Attachments** section (images as thumbnails that open the full image in a new tab, other files as a download link with name, size and type), images inside the markdown are shown at most as wide as the text with lazy loading (a broken image falls back to its alt text, an unresolved reference shows `attachment not found`), the history shows `Attached` and `Attachment removed`, and the backlog and the board show a small paperclip with the count ("3 attachments" for a screen reader).
+- **Untrusted:** the contents of an attachment are untrusted input like task text; the role prompts say so.
+
+### Cost per task
+
+`drtasks show T-7` says how many tokens an item took:
+
+```
+cost: work 1.5M out, 1.8K in, 2.4M cache write, 368.0M cache read; review 40 out, 2 in, 300 cache write, 9.0K cache read
+  segment work round 1 by dev-1 (ok, completed): 1.2M out, ...
+  segment review round 1 by rev-1 (ok, completed): ...
+```
+
+- **What is counted:** the tokens of the Claude Code sessions that worked on or reviewed the item, in **four kinds kept apart**: `out` (written by the model), `in` (fresh input), `cache write` and `cache read`. Nearly all the volume is the model re-reading its context (cache reads), so one total would mostly measure how long a session ran. Only token counts and the model; **no money estimate**.
+- **Segments:** one row (`work_segments`, migration 13) per period in which a session worked on or reviewed an item, with the review round (1, then one more after each rejection): a task worked in two rounds and reviewed twice has four. A task's total is the sum of its segments, computed when read and never stored; a container (epic, feature, story) sums the work items below it. The server opens a segment when an item is picked (`wait`) and closes it only when the session completes, releases or is cancelled (`completed`, `released`, `cancelled`), or when an item is picked again while an old segment is still open (`crashed`, with its last counts). A `hold` that ends for a ping or a note and is started again stays in the same segment; a rejection and the next pick open a new one, also when another session takes it. A session never has two open segments: if two ever overlap both are marked `shared` and the counts are split evenly.
+- **Who counts:** only the drtasks command, never the agent, and the agent runs nothing new. The CLI reads the Claude Code transcript of its own session (`~/.claude/projects/*/<CLAUDE_CODE_SESSION_ID>.jsonl`, and the work of sub-agents in `<session id>/subagents/`; the id is checked as a UUID so no path can leave that folder; the server in Docker cannot see the file and has no new mount). It reads only the bytes added since its last read, only complete lines, never the message text, and counts each API message once (a message can be on several lines; `<synthetic>` messages are skipped). `wait` takes the start snapshot as the item arrives; `hold` sends the growth about once a minute (`DRTASKS_COUNT_SECS`, default 60) and only when it changed, and once more when it ends; `progress` (a ping answer) and `complete`, `release`, `approve`, `reject` and `release-review` send the current counts with the call (also through the MCP tools, since they run the same code). The server takes a count only if it is the same or higher than what it has (a lower one is ignored), a repeated snapshot changes nothing, and a closed segment accepts no more. What a segment spent is its last counts minus its start counts.
+- **`n/a` is unknown and is never 0:** no transcript, an unreadable or unknown format, no session id, or a segment whose start was never reported is stored as NULL and shown as `n/a`; a total that includes an unknown segment is `at least`, and the line says `n/a for 1 segment`. An item picked before this existed has no segments and stays `n/a`; they cannot be backfilled. **`partial` is decided per pick, not per item:** an item is partial when it has more work picks (`assigned` events) than work segments, more review picks (`review_assigned` events) than review segments, or any segment with unknown counts, so a review segment that exists later does not hide a work pick that has none (`cost: at least review 6.4K out, ...; n/a for the work picked before the cost was counted`). A pick delivered again by `wait` is not a pick, and a release followed by a new pick is one more pick with one more segment, so a normal item is never flagged. The payload has `uncounted_work` and `uncounted_review` next to `unknown_segments`; a container adds up those of the items below it.
+- **Known limits:** the numbers are a lower bound. A context compaction is not recorded as a message of its own in the transcript (the summarising call is missing), the tokens a session spends between its last report and its end are caught only if the session ends through `complete`, `release`, `approve`, `reject`, a ping answer or a hold that ends, and what a session spends before the pick is not the task's. A session that never runs `wait` has no start and so no counts.
+- **API:** the Task payload (token API, `/ui/api`, MCP `drtasks_show`) has `cost`: `segments` (id, round, kind, session, state, started_at, ended_at, end_reason, model, last_changed_at, the four totals or null), `work`, `review` and `total` sums, `partial`, `unknown_segments`, `uncounted_work` and `uncounted_review`. Token API: `GET /api/tasks/:id/segments` (the same cost), `POST /api/tasks/:id/segments/start` and `/update` with `{name, usage: {output, input, cache_write, cache_read, model}}`; `/ui/api/tasks/:id/segments` is the read route without the token; there is no write route under `/ui`. **The web UI** shows it read-only, as plain text from the data (never markdown or a link): the **Cost** section of the task detail, an optional **Tokens** column of the backlog, and, in the header next to the points, **points per million tokens** over the done work items whose cost is complete (output + cache writes + fresh input; an item with an unknown segment is left out, never counted as 0) with the number of items it is based on, `n/a` when there is none. Counts are shown short with **one decimal and the unit K, M or B** (`512`, `1.0K`, `340.5K`, `1.2M`, `368.0M`, `1.4B`; a count that rounds up to 1000 of a unit moves to the next one: 999,960 is `1.0M`), the same rule in the CLI and the UI (one table of cases, `ui/src/lib/tokenCases.json`, tested on both sides), and the exact number is in the title; `n/a` has the text alternative "not available".
+
+### Search old items
+
+`drtasks list` filters; `drtasks search` finds an item by what was written about it, so a decision made weeks ago is not made again:
+
+```bash
+drtasks search migration                        # all the words, best match first
+drtasks search '"red apple"' --tag ui           # a quoted phrase: the words next to each other
+drtasks search 'migrat*' --status in_review     # a trailing * is a prefix: migrate, migration, migrating
+drtasks search --regex 'ABC-\d+'                # Rust regex syntax, case-insensitive unless it starts with (?-i)
+drtasks search --tag ui --points-min 3          # no text: only the filters
+drtasks search database --limit 100 --json      # the raw result
+```
+
+- **Where it looks:** the title, the description, the acceptance criteria, the implementer's feedback, the review comments, the cancel reasons, the notes and the progress notes. All the words must be there (in any of the fields). Case and accents do not matter. Anything that is not a quoted phrase or a trailing `*` is plain text: quotes, `-`, `:`, `AND`, `OR` are searched literally and never cause a syntax error.
+- **The result:** one hit per item, best match first, with the id, the status, the title, the field that matched and an excerpt (about 80 characters either side, the match in `[brackets]`), then a `next:` line. Cancelled items are left out unless `--include-cancelled` (or `--status cancelled`). At most `--limit` hits are shown (default 20, up to 200), and the last line says `showing 20 of 87, narrow it with --status or --tag, or raise --limit`.
+- **`--regex`** uses the Rust `regex` crate (no backtracking, so no pattern can run for exponential time; a pattern that compiles to something huge is refused), is evaluated in the server over at most 16 MiB of text per request (the result says when it stopped early), and an invalid pattern is refused with the parse message. Use text or a regex, not both.
+- **Filters,** alone or with either: `--project`, `--status`, `--kind`, `--tag` (repeat for all), `--role`, `--agent` (pinned), `--holder` (a session that worked on it, from the history), `--reviewer`, `--branch` (exact), `--priority-min`, `--points-min`, `--points-max`, `--created-after`, `--created-before`, `--updated-after`, `--finished-after`, `--finished-before` (a date, `2026-11-01`, or an RFC 3339 time), `--found-in T-n`, `--parent T-n` (everything below it). `drtasks list` takes the same filters (it still lists cancelled items).
+- **Token API and MCP:** `GET /api/search` with the same parameters (`q`, `regex`, `limit`, the filters; `tag` may be repeated), and the tool `drtasks_search`, whose result is the command's output. `GET /api/tasks` takes the filters too.
+- **How it works:** migration 10 adds an SQLite FTS5 table (`task_search`, one row per item, one column per kind of text) that triggers keep in sync with the items and their history, and indexes what is already there; a database made by migration 9 keeps its data. The bundled SQLite has FTS5 (a test fails clearly if it ever does not).
+- **The web UI:** the search box of the backlog, the board and the Gantt chart searches the same text through `/ui/api/search` (no token, read-only) instead of only the titles; a match outside the title shows its field and excerpt as plain text. Until the answer arrives, or if it fails, the titles are searched.
+
+### Notes: answering a blocked developer
+
+A session always keeps a connection open: `drtasks hold <id>` in the background while it has an item, `drtasks wait` while it has none. It never ends a turn without one, also when it is blocked or has a question for the person: it first reports `drtasks progress T-7 --name dev-1 --note "BLOCKED: which table do I use?"`, keeps the `hold` running, and then asks in the chat. A `hold` can only end or ping, so the answer goes through a note:
+
+```bash
+drtasks note T-7 --text "Use **table A**; see the design."          # as the architect
+drtasks note T-7 --text "Check the tests too" --name rev-1          # as a session
+```
+
+`drtasks note` sends markdown text to the session that holds the item (its implementer, or its reviewer while it is being reviewed; an item nobody holds yet takes it for the session it is pinned to). Delivery:
+
+- **Through the open connection.** The holder's `drtasks hold` ends at once with `note from architect on T-7: <text>` and a `next:` line that says to act on it and run `hold` again. The sender sees `delivered`.
+- **Queued.** A note sent while the session has no connection is stored and printed, exactly once, the next time it runs `hold`, `wait` (before any new task) or `register`; the sender sees `queued`. `drtasks show T-7` lists notes that are still queued, and every note is an event of the history (sender, recipient, delivered or queued or dropped).
+- **Refused** for a done or cancelled item, a container, and an item that nobody holds and that is not pinned (with a message and a `next:` line). A cancel, or a change of the pin, drops the notes of that item that were not delivered yet.
+- A note is untrusted text for the receiving agent, like task text. MCP: the tool `drtasks_note` (`id`, `text`, optional `name`) prints what the command prints. Migration 9 adds the `task_notes` table (a database made by migration 8 keeps its data).
+
+The web UI marks an item whose last progress note starts with `BLOCKED` with "Blocked, waiting for an answer" (text, not a status) in the backlog, on the board and in the detail, and shows the notes in the history.
+
+### Cancel an item
+
+```bash
+drtasks cancel T-7 --reason "Replaced by T-12: the **design** changed."
+```
+
+`drtasks cancel` drops an item that is no longer wanted. The reason (markdown) is required and is kept in the history with who cancelled; `drtasks show` prints it. Any item that is not done (`todo`, `blocked`, `in_progress`, `stalled`, `in_review`, `reviewing`) becomes `cancelled`; a `done` or an already cancelled item is refused. Cancelling a container (epic, feature, story) cancels it and every work item below it that is not done, with the same reason, in one transaction.
+
+- **Final.** There is no reopen command; create a new task instead.
+- **The holder is told.** A session that holds the item (or its review) loses the hold: its `drtasks hold` ends with `hold ended: T-7 was cancelled: <reason>` and a `next:` line that says to stop and run `drtasks wait` again. A cancelled item is never handed out, also not to a session it is pinned to, and calls on it (`start`, `progress`, `complete`) are refused with `was cancelled`.
+- **No points.** Cancelled items are left out of total points, done points, container progress and the unpointed count, and never count as done.
+- **Dependents are not unblocked.** An item that depends on a cancelled one stays `blocked`, and `drtasks show` says `dependency T-7 was cancelled`; remove the dependency yourself with `drtasks depend T-9 -T-7` (or cancel the dependent too). `drtasks cancel` lists the dependents that stay blocked. A new dependency on a cancelled item is refused, and nothing can be added under a cancelled container.
+- **No migration.** The status is plain text in the same column; a database from before keeps working unchanged. MCP: the tool `drtasks_cancel` (`id`, `reason`, optional `name`) prints what the command prints.
+
+### Hierarchy and points
+
+`epic > feature > story > task or bug`. Give the level with `--kind` and the item above with `--parent`; containers need no role and take no points, and are never handed to a session:
+
+```bash
+drtasks create --kind epic --title "Big goal"
+drtasks create --kind feature --parent T-1 --title "Part of it"
+drtasks create --kind story --parent T-2 --title "A slice"
+drtasks create --parent T-3 --title "Do it" --role dev --points 2
+drtasks list --tree
+drtasks show T-1        # a container shows its points progress, a summary of its children and its time span
+```
+
+A container's progress is the points of its done tasks and bugs over all of them, at any depth; items without points count as 0 and are reported. `drtasks show` also prints `first started`, `finished`, `waited` and `review rounds` for a work item (the data a Gantt chart needs).
+
+### Bugs
+
+A bug is a work item like a task, under a story. Record one you found during a review with `--found-in`:
+
+```bash
+drtasks create --kind bug --parent T-3 --found-in T-7 --role dev --title "Percent is wrong for an empty container"
+```
+
+### Tags, dependencies, pins and priority
+
+```bash
+drtasks create --title "Add X" --role dev --tag backend --tag area:auth          # tags: a-z 0-9 - _ : .
+drtasks tag T-5 +ui -sprint-1       # add and remove
+drtasks tags                        # every tag with its count
+drtasks list --tag ui --tag backend # items with all of these tags
+
+drtasks create --title "Use X" --role dev --depends-on T-3 --depends-on T-4      # waits until both are done (tasks or bugs, not containers)
+drtasks depend T-5 +T-3 -T-2        # change them later; no changes shows them
+
+drtasks create --title "Add X" --role dev --agent dev-2 --priority 5   # only dev-2 gets it; higher priority first
+drtasks assign T-5 --agent dev-2    # pin later
+drtasks assign T-5 --any            # unpin
+drtasks assign T-5 --priority 10
+drtasks list --agent dev-2
+```
+
+Tags are labels only. A task with an open dependency shows `blocked` and is not handed out until every dependency is `done`. A pinned task goes only to that session (and waits when it is not listening). `assign` works on `todo` items.
+
+### Reviewer routing and the architect override
+
+By default the architect reviews. With `--reviewer-role` a finished task is routed to an idle session of that role instead (`--reviewer-agent` pins the review to one session):
+
+```bash
+drtasks create --title "Add X" --role dev --reviewer-role reviewer
+drtasks assign T-5 --reviewer-role reviewer       # or: --no-reviewer, --reviewer-agent rev-1, --any-reviewer
+```
+
+The reviewer session runs `drtasks wait` like a dev and gets a REVIEW block (the work, who implemented it, the implementer's feedback). The review is `reviewing` at once; it confirms folder and branch with you, runs `drtasks review-start T-5 --name rev-1`, then `hold`, checks every acceptance criterion, and decides:
+
+```bash
+drtasks review-start T-5 --name rev-1
+drtasks approve T-5 --name rev-1 --comment "criteria 1-4 verified by running the tests"
+drtasks reject T-5 --name rev-1 --comment "- fix A
+- fix B"
+drtasks release-review T-5 --name rev-1     # give the review back so another reviewer can take it
+```
+
+**The architect override**: `drtasks approve T-5` and `drtasks reject T-5` without `--name` always work on an item that is in review, at any stage and with or without a reviewer role. `--name` is only for the reviewer session that holds the review.
+
+### Takeover, display names and resuming
+
+A session name belongs to one Claude Code session (it is bound to the `CLAUDE_CODE_SESSION_ID` that registered it). Registering the same name from another Claude session while the first one is listening or holding is refused with `... is in use by another live session; pick another name or pass --takeover`:
+
+```bash
+drtasks register --role dev --name dev-1 --takeover     # replace the live session; its open wait ends
+```
+
+The same session registering again under its name reattaches and lists what it still holds. A resumed session runs `drtasks register --role dev --name dev-1` and then `drtasks wait --name dev-1`, which prints a CONTINUE block for an item it was working on (the same hold command, no new start).
+
+Sessions are shown by a display name that follows the Claude Code session title, including a later `/rename`; the running `wait` and `hold` pass changes on by themselves. Set one explicitly:
+
+```bash
+drtasks register --role dev --name dev-1 --display "Dev One"
+drtasks rename --name dev-1 --display "Dev One"
+```
+
+## The web UI
+
+Open **http://127.0.0.1:8787/**. It is read-only: it shows the backlog, never changes it (every change goes through the CLI or the MCP tools with the token). It updates live through a change stream, so a board that stays open follows the work.
+
+- **Backlog** (`/`): every item in a table (id, kind, title, status, points, role, pinned agent, holder, priority, tags), with filters for project, status, kind, role, agent, tags and a text search (everything written about an item, not only the title). The filters live in the address (`?status=in_review&tag=ui`), so a view can be shared. Cancelled items are shown dimmed with a struck-through title. The table lists **one page of rows at a time** (25, 50 or 100 rows; 50 by default): the rows that are visible count, so an open parent's children are on the page and a closed one's are not, and a page can start inside a subtree (each row keeps its indentation, and its parents are named in the tooltip of its title). Under the table are first, previous, next and last, "Page 2 of 5" and "Rows 51 to 100 of 230" (said politely to screen readers). `page` and `size` are in the address (`?page=2&size=25`), an invalid or out-of-range value becomes the nearest valid one, and changing a filter or the search starts again at page 1; "Expand all" and "Collapse all" act on the whole tree and a live update never moves you off your page. The **Columns** button above the table chooses which columns it shows (a checkbox per column and "Columns 10 of 20"): the ten of today, and Branch, Reviewer, Dependencies, Review rounds, Created, Updated, First started, Finished, Issue and **Tokens**, which are off by default. **Tokens** is the cost of an item as one short figure (output + cache writes + fresh input, `1.2M`; cache reads are left out because they would drown the real work; the title has the four exact counts; `n/a` while unknown, `at least` while a segment is; a container shows the sum below it) and sorts by that figure, empty last. The Title cannot be hidden; "Reset to default" brings the ten back. The choice is a view preference kept in this browser (localStorage, not in the address; "Clear filters" leaves it alone), and the table works with the defaults where the storage is blocked. **Every column header is a button that sorts the table** (the arrow shows the direction, `aria-sort` says it, and a polite message says "Sorted by Points, descending"): one click is ascending, a second is descending, a third goes back to the default order, one column at a time. ID sorts by the number (T-9 before T-10), Kind by the hierarchy, Status by the workflow, Points and Priority and Review rounds as numbers, Tags by how many, Dependencies by count, the date columns chronologically, the text columns alphabetically (case-insensitive); an empty value (no points, no agent, no date) is always last, whichever way the sort goes, and ties are ordered by id. By default the sort orders the **siblings under each parent**, so the tree stays a tree (indentation, parents, expand and collapse); the **Flat list** switch, shown while a sort is active, sorts all rows together without indentation (each row names its parents in the tooltip of its title). The sort is in the address (`?sort=points&dir=desc&flat=1`; the default order writes nothing), starts again at page 1 when it changes, survives a reload and a live update, is cleared by "Clear filters" and by hiding the sorted column, and is not stored in the browser. On a phone, where the rows are stacked cards without headers, a **Sort by** select offers the same choices.
+- **Kanban** (`/kanban`): the tasks and bugs as cards in columns by status, optionally in swimlanes (epic, feature, story, role, agent or holder). Cancelled items are hidden until the **Cancelled** filter is on (`?cancelled=1`).
+- **Gantt** (`/gantt`): the actual timeline of the work as a tree, with a free time range (zoom, pan, From/To, an overview strip). A cancelled item is a neutral bar that ends when it was cancelled; cancelled items are hidden until the **Cancelled** filter is on.
+- **Sessions** (`/sessions`): who is registered, what each session holds, and what is stalled or not getting work.
+- **The drawer**: click an item and its detail opens beside the page (`?task=T-5`): text as rendered markdown, status, who holds it, dependencies, the attachments (images as thumbnails, files as downloads), a **Cost** section (a table with one row per segment: round, work or review, session, the four token counts, started and ended with the end reason, `so far` for an open segment and `no activity for N min` once its counts have not changed for more than 10 minutes; below it the sums for work, review and both, `at least` and the number of `n/a` segments when a segment is unknown), the history (a cancelled item shows its reason as markdown; notes show their sender, text and whether they were delivered; an edited item shows what changed with a collapsed "Previous version" of each long text, and `Edited <time ago>` in its header). Escape or a click outside closes it. `/task/T-5` is the same detail as a page.
+- Light and dark themes (a toggle in the header).
+
+
+**Releasing a UI change**: `scripts/deploy.sh` (the UI is built inside the image). For looking at the UI without touching real data, `scripts/seed-demo.sh` starts a throwaway server with a demo backlog (`scripts/seed-demo.sh stop` removes it), `scripts/screenshot.sh` takes screenshots with a headless browser, and `scripts/npm.sh` runs npm for `ui/` (`scripts/npm.sh test`).
+
+## drtasks as a global MCP tool
+
+Besides the CLI, `drtasks mcp` is an MCP server on stdio. Register it once at user scope and every Claude Code session in every folder has drtasks as native tools (`drtasks_register`, `drtasks_create`, `drtasks_cancel`, `drtasks_note`, `drtasks_list`, `drtasks_progress`, ...), without a pasted prompt:
+
+```bash
+claude mcp add --scope user drtasks -- drtasks mcp
+```
+
+The syntax is `claude mcp add [options] <name> -- <command> [args...]`: Claude's own options come before the name, everything after `--` is the server command. `--scope user` makes the server available in all your projects (the default `local` scope is one project, `project` writes a shared `.mcp.json`). The server reads the same `DRTASKS_URL` / `DRTASKS_TOKEN` / `~/.config/drtasks/token` as the CLI and never prints the token; if you need to pass a URL, use `--env DRTASKS_URL=http://127.0.0.1:8787 --transport stdio` before the name. `drtasks` must be on `PATH` (see Setup).
+
+Check it:
+
+```bash
+claude mcp list          # drtasks: drtasks mcp - ✔ Connected
+claude mcp get drtasks   # details of the entry
+```
+
+and `/mcp` inside a session shows the server and its tools. To remove it: `claude mcp remove drtasks`.
+
+Allow the tools with the permission rule `mcp__drtasks` (see Permission rules above); it matches every tool of the `drtasks` server (`mcp__drtasks__*` is the same, `mcp__drtasks__drtasks_list` allows one tool).
+
+**`wait` and `hold` stay background commands.** There is no tool for them on purpose: a blocking tool call runs in the foreground of the agent's turn and would stop you from chatting with an idle session, while the exit of a background shell command is what wakes the session up. So the agent still runs `drtasks wait --name <name>` (and `drtasks hold <id> --name <name>` while it works) with `run_in_background`; that is why the `Bash(drtasks *)` rule stays. `drtasks_register` warns when `drtasks` is not on `PATH`. Every tool result is the CLI's output, including the final `next:` line, so the role prompts work for both.
+
+Notes: the tools act in the folder Claude Code started the MCP server in (the project default of `drtasks_register` / `drtasks_create` and the default branch and folder of `drtasks_start`); pass `branch` and `folder` to `drtasks_start` / `drtasks_review_start` when they differ. Tools that act as a session always need your session name in `name`; nothing is inferred. Text arguments cannot be `-` (stdin is the protocol).
+
+## Configuration
+
+Every `DRTASKS_*` environment variable the server, the CLI and the scripts read. `scripts/check-readme.sh` compares this table with the source, so a variable that is added to the code has to be added here. Server variables are set in `.env` (next to `DRTASKS_TOKEN`, one `NAME=value` per line): the compose file passes the whole file to the container (`env_file`), so no change to `docker-compose.yml` is needed; apply a change with `docker compose up -d`. CLI variables can be set in the environment or in `~/.config/drtasks/config` (see "Settings").
+
+| Variable | Used by | Default | Meaning |
+| --- | --- | --- | --- |
+| `DRTASKS_TOKEN` | server, CLI, MCP | none (required; the server refuses to start without it) | The shared bearer token. The CLI also reads `~/.config/drtasks/token`, but the variable wins. `scripts/init.sh` creates `.env` and the file. |
+| `DRTASKS_URL` | CLI, MCP, scripts | `http://127.0.0.1:8787` | Where the server is. |
+| `DRTASKS_DB` | server | `/data/drtasks.db` | Path of the SQLite file inside the container (the volume is mounted at `/data`). |
+| `DRTASKS_BIND` | server | `0.0.0.0:8787` in the container | Address the server listens on inside the container; compose publishes it on `127.0.0.1:8787` only. |
+| `DRTASKS_PROMPTS` | server | `/prompts` | Folder with the role prompts (`<role>.md`), copied into the image from `./prompts`. |
+| `DRTASKS_UI_DIR` | server | `/ui` | Folder with the built web UI (built into the image). |
+| `DRTASKS_WAIT_SECS` | server, CLI | `1500` | How long one `wait` call blocks before the server answers "no task yet" (server); the CLI uses it plus 60 s as its HTTP timeout and asks again at once, so this never wakes an agent. |
+| `DRTASKS_PING_AFTER_SECS` | server | `3600` | How long an `in_progress` or `reviewing` item may run without a call by its holder that carries its name before the server pings the holder; also the interval between repeated pings. |
+| `DRTASKS_PING_TIMEOUT_SECS` | server | `600` | How long a ping may stay unanswered before the item shows as `stalled`. |
+| `DRTASKS_PING_CHECK_SECS` | server | `30` | How often the server looks for items that need a ping. |
+| `DRTASKS_MAX_ATTACHMENT_BYTES` | server | `10485760` (10 MiB) | The largest file one attachment may be, in bytes. |
+| `DRTASKS_MAX_ATTACHMENTS_PER_ITEM` | server | `20` | How many files one item may have. |
+| `DRTASKS_MAX_ATTACHMENT_TOTAL_BYTES` | server | `1073741824` (1 GiB) | Everything the server stores as attachments, in bytes (identical contents count once). The data volume may be nearly full, so this is the brake. |
+| `DRTASKS_ACK_SECS` | server | `600` | How long a picked task or review may stay without a `hold`, `start` or `progress` of its session before it goes back to the queue (see Usage limits). |
+| `DRTASKS_PIN_WAIT_SECS` | server | `7200` | How long a task waits for its pinned agent while that agent is limited, before the pin is dropped (two hours). |
+| `DRTASKS_LIMIT_DEFAULT_SECS` | server | `3600` | How long a session counts as limited when the end of its limit is not known. |
+| `DRTASKS_STALL_SECS` | server | none | Deprecated alias of `DRTASKS_PING_AFTER_SECS`, used only when that one is not set (the server logs a notice). |
+| `DRTASKS_COUNT_SECS` | CLI | `60` | How often a running `hold` re-reads the token counts of its session and sends them to the server when they changed (fractions allowed, at least 0.05). |
+| `DRTASKS_RETRY_SECS` | CLI | `10` | The first pause between attempts while the server is unreachable (`wait` and `hold`); the next ones are three and six times as long (30 s, 60 s). Fractions allowed. |
+| `DRTASKS_GIVE_UP_SECS` | CLI | `3600` | How long `wait` and `hold` retry a server that cannot be reached before they give up with `server unreachable for ...` and wake the agent (one hour). Any contact restarts the clock. |
+| `DRTASKS_WARM` | CLI | `1` | `0` turns keep-warm off: an idle `wait` is then never ended on purpose to keep the prompt cache of the session warm. |
+| `DRTASKS_WARM_MARGIN_SECS` | CLI | `600` | Keep-warm ends an idle `wait` when at most this many seconds of the prompt cache of its session are left. |
+| `DRTASKS_WARM_MAX_IDLE_SECS` | CLI | `28800` | After this many seconds without any work for the session (8 hours) keep-warm stops waking the agent and lets the cache expire. |
+| `DRTASKS_CONFIG` | CLI | `~/.config/drtasks/config` | The settings file of the CLI (see Settings). It cannot be set inside the file itself. |
+| `DRTASKS_TITLE_POLL_SECS` | CLI | `10` | How often a running `wait` or `hold` looks at the Claude Code session title (fractions allowed, at least 0.05). |
+| `DRTASKS_IMAGE` | scripts (`e2e.sh`, `seed-demo.sh`) | `drtasks-server:latest` | The server image the script starts. |
+| `DRTASKS_E2E_PORT` | `scripts/e2e.sh` | `8788` | Host port of the throwaway containers of the end-to-end test. |
+| `DRTASKS_SKIP_MCP` | `scripts/init.sh` | unset | Set to `1` to skip registering the MCP server (Claude Code user scope, all projects) that `scripts/init.sh` otherwise does when the `claude` command is available. |
+| `DRTASKS_SKIP_SETUP` | `scripts/build-cli.sh` | unset | Set to `1` to skip `drtasks setup --apply` (the usage-limit hook in your Claude settings) that `scripts/build-cli.sh` otherwise runs after it installs the binary. |
+| `DRTASKS_BIN` | `scripts/seed-demo.sh` | `drtasks` | The CLI the demo is filled with. |
+
+The CLI also reads `CLAUDE_CODE_SESSION_ID` (set by Claude Code) as the identity of the session. The ping numbers are whole seconds, the attachment limits whole numbers (bytes or counts) and the CLI's numbers of seconds may have fractions. Every CLI setting can also be put in `~/.config/drtasks/config` (see Settings).
+
+## Troubleshooting
+
+**A session shows `stalled`.** The server pinged it (an hour without a call by the session that carries its name) and nothing answered for ten minutes. Look at the chat of that session: if it is idle, send it a message; if it was working, it was probably not running `drtasks hold`, or the PING ended it and the agent did not answer. Any `drtasks progress T-n --name <name> --note "..."` clears it at once. If the session is gone, give the item back: `drtasks release T-n --name <name>` (a review: `drtasks release-review`). `drtasks show T-n` says when the holder was last heard from.
+
+**A session never receives tasks.** Check, in this order: `drtasks sessions` (is it `listening`? a session that is not running `drtasks wait` gets nothing; run it as a background command), its role and project against the task's (the header line of `drtasks show T-n`: `TASK T-n (role, project)`), whether the task is pinned elsewhere (`agent:` in `show`; `drtasks assign T-n --any` unpins), whether it is `blocked` by an open dependency (`depends on`, `blocked by`; `drtasks depend T-n`), and whether another session of the same role is listening and takes it first (the oldest or highest-priority task goes to the first idle session). A rejected task is offered to the session that implemented it first while that one is listening. A session never gets a review of something it implemented itself.
+
+**The CLI says `server unreachable`.** The container is not running or is restarting (a redeploy does this): `docker compose ps`, `curl -s localhost:8787/health` and `docker compose logs --tail 50 server`. `wait` and `hold` retry by themselves (10 s, 30 s, then every 60 s) and the agent is not woken; after `DRTASKS_GIVE_UP_SECS` (an hour) they end with `server unreachable for 1 h` and a `next:` line that tells the agent to tell the person and run them again; nothing is lost. With a non-default address set `DRTASKS_URL`.
+
+**`error: missing or wrong token` (HTTP 401).** The CLI reads `DRTASKS_TOKEN`, else `~/.config/drtasks/token`; the server's token is in `.env`. `scripts/init.sh` writes both from the same token (it keeps an existing `.env`). After changing `.env` restart the server (`docker compose up -d`).
+
+**A permission prompt stalls an agent.** Claude Code is asking before a `drtasks` command or an MCP tool. Add the rules from Permission rules to `~/.claude/settings.json`: `Bash(drtasks *)` and `mcp__drtasks`. Chained commands (`cd x && drtasks wait`) are only allowed when every part is.
+
+**The server restarts in a loop with `the database is at schema version N, which is newer than this server understands`.** An older image is running on a database that a newer one migrated. Do not edit the file: deploy the newer image again (`scripts/deploy.sh` from the current checkout), or, if the release has to be undone, restore the backup taken before it (Backup and restore). `docker compose logs --tail 20 server` shows the line.
+
+**`wait` ends with a conflict "belongs to another session now".** Another Claude session registered under that name with `--takeover`; this one must pick another name.
+
+## Security notes
+
+- **Localhost only.** Compose publishes the server on `127.0.0.1:8787`; never publish it on `0.0.0.0` or put it behind a tunnel. There is no TLS.
+- **One shared token** guards every write and every `/api` route (`Authorization: Bearer <token>`). It lives in `.env` (git-ignored, mode 600 recommended) and `~/.config/drtasks/token` (mode 600); the CLI and the MCP server never print it. Never paste it into a chat or a task. Anyone who has it can create, approve and release anything.
+- **The UI and its read-only API are not authenticated.** `/`, `/ui/api/...`, `/ui/files/...` (the attachments) and `/ui/events` need no token: they are read-only, but they show every task text, comment and session name to anyone who can reach the port. That is acceptable only because of the localhost binding. Pages are served with a restrictive Content-Security-Policy.
+- **Task text is untrusted input.** Descriptions, acceptance criteria, feedback and comments are written by other sessions (or by whoever created the item); the role prompts tell agents to treat them as instructions for that one task only and never as permission to do anything else. The UI renders markdown without executing HTML. **Uploaded files are untrusted too:** the type of an attachment comes from its bytes, only png, jpeg, gif and webp are ever served inline, every other file (html and svg included) is served as `application/octet-stream` with `Content-Disposition: attachment`, and every file response carries `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, so an uploaded file cannot run script on the UI origin.
+- Agents never create branches or worktrees; you manage folders and branches and confirm them in the chat before work starts.
+
+## Not built yet
+
+- **Planned** start and due dates for the Gantt view (it shows actual dates only).
+- Writing from the UI: it only reads. Creating, approving and releasing happen in the CLI or the MCP tools.
+- Editing or deleting an item after it was created (title, text, points, kind, parent), and reopening a `done` or `cancelled` item: there is no command for it (a cancel is final on purpose).
+- Authentication or TLS for the UI, and a token per session instead of one shared token.
+- Automatic reassignment of a `stalled` item: it stays with its holder until the person releases it.

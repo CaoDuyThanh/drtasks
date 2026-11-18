@@ -1,0 +1,40 @@
+# --- Secrets and local configuration ---------------------------------------
+# DRTASKS_TOKEN lives in .env (created by scripts/init.sh). Never commit it.
+.env
+.env.*
+!.env.example
+
+# --- Build output -----------------------------------------------------------
+# Rust (cargo runs in Docker through scripts/cargo.sh)
+target/
+# Web UI (built inside the Docker image; scripts/npm.sh run build for a local copy)
+ui/dist/
+*.tsbuildinfo
+
+# --- Dependencies and tool caches (kept in the project by scripts/cargo.sh and scripts/npm.sh) ---
+.cargo-home/
+.npm-home/
+ui/node_modules/
+ui/.vite/
+
+# --- Test and review artifacts ----------------------------------------------
+# Regenerate with scripts/screenshot.sh and scripts/seed-demo.sh.
+ui/screenshots/
+ui/coverage/
+ui/test-results/
+ui/playwright-report/
+
+# --- Throwaway work ---------------------------------------------------------
+# The first spike (wake-up mechanism); not part of the product.
+spike/
+*.log
+*.orig
+*.rej
+*.swp
+*~
+
+# --- Editor and OS files ----------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

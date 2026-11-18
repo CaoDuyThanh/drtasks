@@ -1,0 +1,28 @@
+[package]
+name = "drtasks-server"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "drtasks_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "drtasks-server"
+path = "src/main.rs"
+
+[dependencies]
+drtasks-types = { path = "../types" }
+rusqlite = { version = "0.31", features = ["bundled"] }
+axum = "0.7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net", "sync", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# search --regex: the regex crate has no backtracking, so a pattern cannot run for exponential time
+regex = "1"
+# attachments: the sha256 of the bytes is their identity (identical bytes are stored once) and the ETag
+sha2 = "0.10"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
