@@ -35,6 +35,7 @@ pub const SPECS: &[Spec] = &[
     Spec { key: "DRTASKS_GIVE_UP_SECS", default: "3600", kind: Kind::Float { min: 0.1 }, about: "how long wait and hold retry an unreachable server before they give up" },
     Spec { key: "DRTASKS_COUNT_SECS", default: "60", kind: Kind::Float { min: 0.05 }, about: "how often hold sends the token counts of its session when they changed" },
     Spec { key: "DRTASKS_TITLE_POLL_SECS", default: "10", kind: Kind::Float { min: 0.05 }, about: "how often wait and hold look at the Claude Code session title" },
+    Spec { key: "DRTASKS_BRIDGE_TICK_SECS", default: "10", kind: Kind::Float { min: 0.5 }, about: "how often drtasks bridge checks the Codex sessions and reports the reachable ones" },
     Spec { key: "DRTASKS_WARM", default: "1", kind: Kind::Flag, about: "wake an idle session shortly before its prompt cache expires (0 turns it off)" },
     Spec { key: "DRTASKS_WARM_MARGIN_SECS", default: "600", kind: Kind::Float { min: 0.0 }, about: "wake it when at most this many seconds of the prompt cache are left" },
     Spec { key: "DRTASKS_WARM_MAX_IDLE_SECS", default: "28800", kind: Kind::Float { min: 0.0 }, about: "stop waking it after this many seconds without any work (8 hours)" },

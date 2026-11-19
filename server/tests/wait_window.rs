@@ -2,6 +2,8 @@
 //! the CLI can end an idle wait at a moment of its choosing without abandoning a connection that
 //! the server may already be handing a task or a note to.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -22,7 +24,7 @@ fn app(window: Duration) -> axum::Router {
 async fn wait(app: &axum::Router, query: &str) -> (StatusCode, Value, Duration) {
     let started = Instant::now();
     let req = Request::builder().uri(format!("/api/wait?name=dev-1{query}")).header("authorization", format!("Bearer {TOKEN}")).body(Body::empty()).unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req)).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), started.elapsed())

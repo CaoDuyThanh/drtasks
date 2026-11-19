@@ -106,6 +106,20 @@ fn tools() -> Vec<Tool> {
                 arg("name", "--name", Kind::Str, false, true, "Session name to use. Default: generated as <role>-<n>."),
                 arg("display", "--display", Kind::Str, false, true, "A readable name to show. Default: the Claude Code session title, else the session name."),
                 arg("takeover", "--takeover", Kind::Bool, false, false, "Take the name over from another LIVE session that was registered with a different Claude Code session."),
+                arg("codex_thread", "--codex-thread", Kind::Str, false, true, "The Codex thread this session works in. The session is reachable while the host bridge (drtasks bridge) runs and can read the thread."),
+                arg("model", "--model", Kind::Str, false, true, "The model you run on (shown by drtasks sessions; unknown until set)."),
+                arg("effort", "--effort", Kind::Str, false, true, "Your reasoning effort, for example low, medium, high (shown by drtasks sessions; unknown until set)."),
+            ],
+        },
+        Tool {
+            name: "drtasks_sessions_set",
+            sub: "sessions set",
+            read_only: false,
+            desc: "Set the model and/or the effort of a session (drtasks sessions set). Each value is stored with the time it was set; the other one is untouched.",
+            args: vec![
+                arg("name", "--name", Kind::Str, true, false, "The session name."),
+                arg("effort", "--effort", Kind::Str, false, true, "The reasoning effort, for example low, medium, high."),
+                arg("model", "--model", Kind::Str, false, true, "The model name."),
             ],
         },
         Tool {
@@ -183,6 +197,7 @@ fn tools() -> Vec<Tool> {
                 id_arg(),
                 optional_name_arg("The reviewer session that holds the review. Leave it out only as the architect deciding without a reviewer session."),
                 arg("comment", "--comment", Kind::Str, false, false, "Which criteria you verified and how, in markdown."),
+                arg("override", "--override", Kind::Bool, false, false, "The owner role decides a review it does not hold: needs the name of an owner-role session and a comment (not for the reviewer that holds it)."),
             ],
         },
         Tool {
@@ -195,6 +210,7 @@ fn tools() -> Vec<Tool> {
                 id_arg(),
                 optional_name_arg("The reviewer session that holds the review. Leave it out only as the architect deciding without a reviewer session."),
                 arg("comment", "--comment", Kind::Str, true, false, "Exactly what to fix, in markdown: one checkable line per thing."),
+                arg("override", "--override", Kind::Bool, false, false, "The owner role decides a review it does not hold: needs the name of an owner-role session and a comment (not for the reviewer that holds it)."),
             ],
         },
         Tool {
@@ -250,6 +266,16 @@ fn tools() -> Vec<Tool> {
             ],
         },
         Tool {
+            name: "drtasks_ready",
+            sub: "ready",
+            read_only: false,
+            desc: "Release items from backlog to todo: the sessions of their role take them from then on. Only the owner role of an item (give its session name) or the person may release it; an item that is not in backlog is refused.",
+            args: vec![
+                arg("ids", "", Kind::StrList, true, true, "The items to release (T-n), for example [\"T-5\", \"T-6\"]."),
+                optional_name_arg("Your session name when you are the owner role of the items; leave it out for the person."),
+            ],
+        },
+        Tool {
             name: "drtasks_edit",
             sub: "edit",
             read_only: false,
@@ -266,6 +292,7 @@ fn tools() -> Vec<Tool> {
                 arg("points", "--points", Kind::Num, false, false, "New estimate in points (task and bug)."),
                 arg("role", "--role", Kind::Str, false, false, "New role that does the item (task and bug; not while it is in progress or in review)."),
                 arg("reviewer_role", "--reviewer-role", Kind::Str, false, false, "New role of the sessions that review it (task and bug)."),
+                arg("owner_role", "--owner-role", Kind::Str, false, false, "New owner role of the item (its own; an owner inherited from a parent is left alone until it is set)."),
                 arg("priority", "--priority", Kind::Int, false, false, "New routing priority, higher first (task and bug)."),
                 arg("kind", "--kind", Kind::Enum(&["task", "bug"]), false, false, "Switch a work item between task and bug."),
                 arg("parent", "--parent", Kind::Str, false, false, "Move the item under this parent (T-n), following the rules of create."),
@@ -344,6 +371,9 @@ fn tools() -> Vec<Tool> {
                 arg("title", "--title", Kind::Str, true, true, "Short title."),
                 arg("project", "--project", Kind::Str, false, false, "Project. Default: the main git repository folder name of the folder this MCP server was started in."),
                 arg("role", "--role", Kind::Str, false, false, "Role that should do it, for example dev (required for task and bug)."),
+                arg("owner_role", "--owner-role", Kind::Str, false, false, "Owner role: the role responsible for the item. Default: the parent's owner, else the role of the session given as name."),
+                optional_name_arg("Your session name, the one that creates the item: its role becomes the owner when nothing else gives one, and it is recorded as the creator. Without an owner it is required."),
+                arg("ready", "--ready", Kind::Bool, false, false, "Release the item straight to todo: the sessions of its role take it at once. Default: it waits in backlog until drtasks_ready releases it."),
                 arg("kind", "--kind", Kind::Enum(KINDS), false, false, "Kind of item. Default: task."),
                 arg("parent", "--parent", Kind::Str, false, false, "Parent item, for example T-3: a feature goes under an epic, a story under a feature, a task or bug under a story."),
                 arg("description", "--description", Kind::Str, false, false, "What to build, in markdown."),
@@ -367,6 +397,7 @@ fn tools() -> Vec<Tool> {
             desc: "Change the routing of a todo item: pin it to a session, unpin it, set its priority or its reviewer.",
             args: vec![
                 id_arg(),
+                optional_name_arg("The owner-role session that reassigns a review that waits (reviewer_role or reviewer_agent only); leave it out for the person."),
                 arg("agent", "--agent", Kind::Str, false, false, "Pin the item to this session; only it receives the item."),
                 arg("any", "--any", Kind::Bool, false, false, "Remove the pin: any session of the role may take it."),
                 arg("priority", "--priority", Kind::Int, false, false, "Priority, higher first (may be negative)."),
@@ -409,6 +440,7 @@ fn tools() -> Vec<Tool> {
                 arg("tags", "--tag", Kind::StrList, false, false, "Only items with all of these tags."),
                 arg("agent", "--agent", Kind::Str, false, false, "Only items pinned to this session."),
                 arg("role", "--role", Kind::Str, false, false, "Only items for this role."),
+                arg("owner_role", "--owner-role", Kind::Str, false, false, "Only items whose owner role is this one (an owner inherited from a parent counts)."),
                 arg("holder", "--holder", Kind::Str, false, false, "Only items this session worked on (from the history)."),
                 arg("reviewer", "--reviewer", Kind::Str, false, false, "Only items this session reviewed (from the history)."),
                 arg("branch", "--branch", Kind::Str, false, false, "Only items on exactly this branch."),
@@ -524,7 +556,9 @@ fn argv_for(t: &Tool, args: &Map<String, Value>) -> Result<Vec<String>, String> 
             return Err(format!("unknown argument '{key}' for {}", t.name));
         }
     }
-    let mut argv = vec!["drtasks".to_string(), t.sub.to_string()];
+    // `sub` may name two words, for example "sessions set"
+    let mut argv = vec!["drtasks".to_string()];
+    argv.extend(t.sub.split_whitespace().map(String::from));
     let mut flags = Vec::new();
     let mut after_dashes = Vec::new();
     for a in &t.args {

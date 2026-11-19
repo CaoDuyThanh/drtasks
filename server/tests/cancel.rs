@@ -1,6 +1,8 @@
 //! Cancel: a terminal status `cancelled` with a mandatory reason. The stored status is plain text,
 //! so no migration is needed; a database made before this feature must keep working.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -14,7 +16,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn work(title: &str, points: Option<f64>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         assignee_role: "dev".into(),
@@ -24,7 +26,7 @@ fn work(title: &str, points: Option<f64>) -> NewTask {
 }
 
 fn under(kind: &str, title: &str, parent: &str, points: Option<f64>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         assignee_role: if matches!(kind, "task" | "bug") { "dev".into() } else { String::new() },
@@ -36,7 +38,7 @@ fn under(kind: &str, title: &str, parent: &str, points: Option<f64>) -> NewTask 
 }
 
 fn container(kind: &str, title: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         kind: Some(kind.into()),
@@ -527,7 +529,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, body: Option<Value>
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -542,8 +544,8 @@ async fn create(app: &axum::Router, body: Value) -> Value {
 #[tokio::test]
 async fn the_api_cancels_with_a_reason_and_answers_with_the_item_and_everything_cancelled() {
     let app = app();
-    let epic = create(&app, json!({"project": "p1", "title": "E", "kind": "epic"})).await;
-    let task = create(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0})).await;
+    let epic = create(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic"})).await;
+    let task = create(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0})).await;
     let eid = epic["id"].as_str().unwrap();
     let tid = task["id"].as_str().unwrap();
 
@@ -579,9 +581,9 @@ async fn the_api_cancels_with_a_reason_and_answers_with_the_item_and_everything_
 #[tokio::test]
 async fn the_overview_leaves_cancelled_items_out_of_the_points() {
     let app = app();
-    let a = create(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0})).await;
-    create(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "points": 3.0})).await;
-    create(&app, json!({"project": "p1", "title": "C", "assignee_role": "dev"})).await;
+    let a = create(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0})).await;
+    create(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "points": 3.0})).await;
+    create(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "assignee_role": "dev"})).await;
     let (_, before) = call(&app, Method::GET, "/ui/api/overview", None).await;
     assert_eq!(before["totals"]["total_points"], 5.0);
     assert_eq!(before["totals"]["unpointed"], 1);

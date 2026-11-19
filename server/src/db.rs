@@ -9,7 +9,7 @@ pub use search::{SearchFilters, SearchRequest};
 
 use drtasks_types::{Attachment, Cost, Waiting, EditTask, NewTask, Progress, ProgressNote, Segment, Session, Span, Task, TaskEvent, Tokens, UsageReport, KINDS};
 use crate::clock::Clock;
-use crate::settings::{AttachmentLimits, LimitSettings};
+use crate::settings::{AttachmentLimits, CodexSettings, LimitSettings, ReviewSettings};
 use crate::live::LiveSessions;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -54,11 +54,12 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_role, points, \
                          status, holder, worker, branch, folder, created_at, updated_at, \
                          kind, parent_num, agent, priority, reviewer_role, reviewer_agent, reviewer, \
-                         review_branch, review_folder, found_in, confirmed_at, issue";
+                         review_branch, review_folder, found_in, confirmed_at, issue, owner_role, created_by, \
+                         reviewer_defaulted";
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 14] = [
+const MIGRATIONS: [&str; 19] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -308,6 +309,31 @@ const MIGRATIONS: [&str; 14] = [
      ALTER TABLE tasks ADD COLUMN pin_wait_since TEXT;
      UPDATE tasks SET acked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
          WHERE status IN ('in_progress', 'reviewing');",
+    // 15: the owner role of an item and the session that created it. `owner_role` is the item's
+    //     own owner (NULL: it inherits its parent's, see `owner_role` in the read path); existing
+    //     items have none and keep today's behaviour. `created_by` is the creating session's name
+    //     (NULL for the person, or for items created before this was recorded).
+    "ALTER TABLE tasks ADD COLUMN owner_role TEXT;
+     ALTER TABLE tasks ADD COLUMN created_by TEXT;",
+    // 16: a task or bug created under the rule that it always has a reviewer role. `reviewer_required`
+    //     marks such an item (rows from before keep NULL reviewer roles, the manual review, and may clear
+    //     them); `reviewer_defaulted` marks a reviewer role that was taken from the owner role.
+    "ALTER TABLE tasks ADD COLUMN reviewer_required INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE tasks ADD COLUMN reviewer_defaulted INTEGER NOT NULL DEFAULT 0;",
+    // 17: Codex sessions. `codex_thread` is the thread a session works in (`register --codex-thread`);
+    //     `codex_seen_at` is the last heartbeat of the host bridge for it: reachable while it is recent.
+    "ALTER TABLE sessions ADD COLUMN codex_thread TEXT;
+     ALTER TABLE sessions ADD COLUMN codex_seen_at TEXT;",
+    // 18: the `backlog` status, before `todo`, for tasks and bugs. The status is free text (no CHECK),
+    //     so no column changes: existing rows keep their status; new items start in `backlog` unless they
+    //     are created ready (see `ready`). Containers show `backlog` while all their work items are.
+    "SELECT 1;",
+    // 19: the model and the effort of a session, each with the time it was last set (`register --model`
+    //     and `--effort`, `sessions set`). NULL: unknown, never guessed.
+    "ALTER TABLE sessions ADD COLUMN model TEXT;
+     ALTER TABLE sessions ADD COLUMN model_updated_at TEXT;
+     ALTER TABLE sessions ADD COLUMN effort TEXT;
+     ALTER TABLE sessions ADD COLUMN effort_updated_at TEXT;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -340,6 +366,40 @@ pub struct RegisterOptions {
     pub display_name: Option<String>,
     /// Take the name over from another live session that was registered with a different key.
     pub takeover: bool,
+    /// The Codex thread the session works in (`register --codex-thread`); kept when not given again.
+    pub codex_thread: Option<String>,
+    /// The model and the reasoning effort (`register --model`, `--effort`); kept when not given again.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// A model or an effort as the person types it: trimmed, 1 to 40 characters, no control characters.
+/// Nothing else is checked: the values are shown, not interpreted.
+fn normalize_value(what: &str, raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.chars().count() > 40 || v.chars().any(char::is_control) {
+        return Err(DbError::Invalid(format!("{what} must be 1 to 40 characters with no control characters")));
+    }
+    Ok(v.to_string())
+}
+
+/// A value set more than this many seconds ago is stale (24 hours).
+pub const STALE_AFTER_SECS: i64 = 24 * 3600;
+
+const MAX_CODEX_THREAD_LEN: usize = 200;
+
+/// A Codex thread id as the app-server names it (a UUID): trimmed, letters, digits, `-` and `_` only.
+fn normalize_codex_thread(raw: &str) -> Result<String> {
+    let t = raw.trim();
+    let valid = !t.is_empty()
+        && t.chars().count() <= MAX_CODEX_THREAD_LEN
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err(DbError::Invalid(
+            "a Codex thread id is the id of the thread (letters, digits, '-' and '_', at most 200 characters)".into(),
+        ));
+    }
+    Ok(t.to_string())
 }
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
@@ -350,12 +410,21 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         last_seen: r.get(3)?,
         display_name: r.get(4)?,
         limited_until: r.get(5)?,
+        codex_thread: r.get(6)?,
+        codex_reachable: r.get::<_, i64>(7)? != 0,
+        model: r.get(8)?,
+        model_updated_at: r.get(9)?,
+        effort: r.get(10)?,
+        effort_updated_at: r.get(11)?,
+        model_stale: r.get::<_, i64>(12)? != 0,
+        effort_stale: r.get::<_, i64>(13)? != 0,
     })
 }
 
 fn session_by_name(conn: &Connection, name: &str) -> Result<Session> {
     conn.query_row(
-        "SELECT name, project, role, last_seen, COALESCE(display_name, name), limited_until \
+        "SELECT name, project, role, last_seen, COALESCE(display_name, name), limited_until, codex_thread, 0, \
+                model, model_updated_at, effort, effort_updated_at, 0, 0 \
          FROM sessions WHERE name = ?1",
         params![name],
         session_from_row,
@@ -423,6 +492,9 @@ pub struct AssignChange {
     pub priority: Option<i64>,
     pub reviewer_role: Option<Option<String>>,
     pub reviewer_agent: Option<Option<String>>,
+    /// The session that makes the change (an owner-role session reassigns a waiting review); `None`
+    /// is the person. The history records it.
+    pub by: Option<String>,
 }
 
 /// The dependencies of one item with their stored status, oldest first.
@@ -634,6 +706,15 @@ fn normalize_tag(raw: &str) -> Result<String> {
     Ok(tag)
 }
 
+/// The owner role as given: trimmed, and it must not be empty when it is given at all.
+fn normalize_owner(raw: Option<&str>) -> Result<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(r) if r.trim().is_empty() => Err(DbError::Invalid("owner role must not be empty".into())),
+        Some(r) => Ok(Some(r.trim().to_string())),
+    }
+}
+
 /// Normalise a list of tags into a set (duplicates collapse). Every tag must be valid.
 fn normalize_tags(raw: &[String]) -> Result<BTreeSet<String>> {
     raw.iter().map(|t| normalize_tag(t)).collect()
@@ -704,6 +785,8 @@ struct Rollup {
     done: u32,
     active: u32,
     cancelled: u32,
+    /// work items in `backlog` (not released yet); a container is in backlog when all of its work items are
+    backlog: u32,
     /// the latest cancel time among the cancelled work items
     last_cancel: Option<String>,
     /// the earliest first pick, and the latest finish of a done item, among the work items
@@ -737,6 +820,7 @@ impl Rollup {
                 self.done_points += points.unwrap_or(0.0);
             }
             "in_progress" | "in_review" | "reviewing" => self.active += 1,
+            "backlog" => self.backlog += 1,
             _ => {}
         }
     }
@@ -749,6 +833,7 @@ impl Rollup {
         self.done += other.done;
         self.active += other.active;
         self.cancelled += other.cancelled;
+        self.backlog += other.backlog;
         self.last_cancel = later(self.last_cancel.take(), other.last_cancel.clone());
         self.first_start = earlier(self.first_start.take(), other.first_start.clone());
         self.last_finish = later(self.last_finish.take(), other.last_finish.clone());
@@ -772,7 +857,9 @@ impl Rollup {
     /// `cancelled` when every work item below it was cancelled; otherwise `todo` (also with no
     /// children).
     fn status(&self) -> &'static str {
-        if self.work > 0 && self.done == self.work {
+        if self.work > 0 && self.backlog == self.work {
+            "backlog"
+        } else if self.work > 0 && self.done == self.work {
             "done"
         } else if self.active > 0 || self.done > 0 {
             "in_progress"
@@ -949,6 +1036,16 @@ pub const DEFAULT_PING_AFTER_SECS: i64 = 3600;
 
 /// Default time a ping may stay unanswered before the item counts as `stalled`.
 pub const DEFAULT_PING_TIMEOUT_SECS: i64 = 600;
+
+/// One history event of an item, as the dashboard's activity list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentEvent {
+    pub task: String,
+    pub at: String,
+    pub kind: String,
+    pub session: Option<String>,
+    pub text: Option<String>,
+}
 
 /// What `send_note` did: the item, the session the note is for, and the id of the note (the id of
 /// its history event).
@@ -1171,6 +1268,53 @@ pub struct Db {
     search_scan_limit: usize,
     attachment_limits: AttachmentLimits,
     limits: LimitSettings,
+    review: ReviewSettings,
+    /// How long a Codex session stays reachable after its last heartbeat.
+    codex: CodexSettings,
+    /// The review timers, per item (see `review_tick`). Kept in memory: a restart starts them again.
+    review_watch: HashMap<i64, ReviewWatch>,
+}
+
+/// What `review_tick` remembers of one review: the review it is for (its completion event), when
+/// no reviewer could be reached since (None while one can), and whether the owner was told.
+/// What the review timer does for one review on one tick (T-80: the rules as a plain function).
+/// `reason` is the waiting reason of the review now. The note is due once per episode: when the
+/// review is nobody's to take and the wait has passed (or at once, when the implementer is the only
+/// eligible reviewer). A reviewer that can take it stops the timer, and with `timer_reset` a drop
+/// starts it again from zero.
+fn review_timer_due(watch: &mut ReviewWatch, reason: Option<&str>, now: f64, wait: f64, timer_reset: bool) -> bool {
+    match reason {
+        Some("only_implementer") => !std::mem::replace(&mut watch.notified, true),
+        Some("no_reviewer_connected" | "pinned_not_connected") => {
+            let since = *watch.unreachable_since.get_or_insert(now);
+            now - since >= wait && !std::mem::replace(&mut watch.notified, true)
+        }
+        // a reviewer can take it (or it is limited or busy): the timer is not running
+        _ => {
+            if timer_reset {
+                watch.unreachable_since = None;
+            }
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReviewWatch {
+    episode: i64,
+    unreachable_since: Option<f64>,
+    notified: bool,
+}
+
+/// A note that `review_tick` sent to the owner role of an item that waits for a reviewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewNotice {
+    pub task: String,
+    pub owner_role: String,
+    /// The sessions of the owner role (same project) that got the note.
+    pub to: Vec<String>,
+    /// The waiting reason the notice is about (see `Waiting`).
+    pub reason: String,
 }
 
 fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -1200,6 +1344,11 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         holder_seen_at: None,
         depends_on: Vec::new(),
         blocked_by: Vec::new(),
+        // the effective owner is worked out by `apply_owners`, which knows the ancestors
+        owner_role: r.get(26)?,
+        owner_from: None,
+        created_by: r.get(27)?,
+        reviewer_defaulted: r.get::<_, i64>(28)? != 0,
         reviewer_role: r.get(18)?,
         reviewer_agent: r.get(19)?,
         reviewer: r.get(20)?,
@@ -1229,6 +1378,61 @@ fn parse_num(id: &str) -> Option<i64> {
     id.strip_prefix("T-")?.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
+/// Every item's own owner role and its parent, to work out the owner an item inherits.
+type OwnerChain = HashMap<i64, (Option<String>, Option<i64>)>;
+
+fn owner_chain(conn: &Connection) -> Result<OwnerChain> {
+    let mut stmt = conn.prepare("SELECT num, owner_role, parent_num FROM tasks")?;
+    let chain = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, (r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))
+        })?
+        .collect::<rusqlite::Result<OwnerChain>>()?;
+    Ok(chain)
+}
+
+/// Whether an item was created under the rule that a task or bug always has a reviewer role.
+fn required_reviewer(conn: &Connection, num: i64) -> Result<bool> {
+    let flag: i64 = conn.query_row("SELECT reviewer_required FROM tasks WHERE num = ?1", params![num], |r| r.get(0))?;
+    Ok(flag != 0)
+}
+
+/// The owner of an item, evaluated at read time: its own owner role, else its nearest ancestor's
+/// (`owner_from` names that ancestor). An item with neither has no owner.
+fn apply_owners(task: &mut Task, chain: &OwnerChain) {
+    let Some(num) = parse_num(&task.id) else { return };
+    let (owner, from) = inherited_owner(chain, num);
+    task.owner_role = owner;
+    task.owner_from = from;
+}
+
+/// The reviewer role of a new task or bug: the one given, else its effective owner (a default that
+/// `show` marks). `(role, defaulted)`.
+fn reviewer_for_new(given: Option<&str>, owner: Option<&str>) -> (Option<String>, bool) {
+    match given {
+        Some(role) => (Some(role.to_string()), false),
+        None => (owner.map(str::to_string), owner.is_some()),
+    }
+}
+
+fn inherited_owner(chain: &OwnerChain, num: i64) -> (Option<String>, Option<String>) {
+    let mut cur = Some(num);
+    let mut steps = 0;
+    while let Some(n) = cur {
+        let Some((own, parent)) = chain.get(&n) else { break };
+        if let Some(role) = own {
+            return (Some(role.clone()), (n != num).then(|| format!("T-{n}")));
+        }
+        // the hierarchy is never a cycle (an edit refuses it); stop anyway rather than loop
+        steps += 1;
+        if steps > chain.len() {
+            break;
+        }
+        cur = *parent;
+    }
+    (None, None)
+}
+
 /// Load one item. A container comes back with its computed status and progress.
 fn load_task(conn: &Connection, id: &str) -> Result<Task> {
     let num = parse_num(id).ok_or_else(|| DbError::NotFound(id.to_string()))?;
@@ -1243,6 +1447,7 @@ fn load_task(conn: &Connection, id: &str) -> Result<Task> {
     if is_container(&task.kind) {
         apply_rollup(&mut task, rollups(conn)?.get(&num));
     }
+    apply_owners(&mut task, &owner_chain(conn)?);
     apply_timeline(&mut task, timelines(conn, Some(num))?.get(&num));
     task.tags = tags_of(conn, num)?;
     let deps = deps_of(conn, num)?;
@@ -1699,6 +1904,95 @@ fn add_event(
     Ok(())
 }
 
+/// Who may decide a review, and whether it is an override. The reviewer that holds the review decides
+/// it; the person (no session) decides as the architect. The owner role of the item decides a review
+/// it does not hold only with `override_review`, a non-empty comment, and while `DRTASKS_REVIEW_OVERRIDE`
+/// allows it. Returns true for such an override; every other refusal is a plain message.
+fn decide_by(
+    conn: &Connection,
+    allowed: bool,
+    task: &Task,
+    session: Option<&str>,
+    comment: Option<&str>,
+    override_review: bool,
+    action: &str,
+) -> Result<bool> {
+    let Some(name) = session else {
+        Db::check_decider(task, None, action)?;
+        return Ok(false);
+    };
+    if task.status == "reviewing" && task.reviewer.as_deref() == Some(name) {
+        Db::check_decider(task, session, action)?;
+        return Ok(false);
+    }
+    let id = &task.id;
+    if !override_review {
+        let holder = match (task.status.as_str(), task.reviewer.as_deref()) {
+            ("reviewing", Some(r)) => format!("it is under review by {r}"),
+            _ => "it is waiting for its reviewer".to_string(),
+        };
+        return Err(DbError::Conflict(format!(
+            "{name} does not hold the review of {id}: {holder}; the owner role decides it only with --override and --comment"
+        )));
+    }
+    if !allowed {
+        return Err(DbError::Conflict(format!(
+            "{id}: the owner override is off (DRTASKS_REVIEW_OVERRIDE=0); only the reviewer that holds the review decides it"
+        )));
+    }
+    if comment.map_or(true, |c| c.trim().is_empty()) {
+        return Err(DbError::Invalid(format!(
+            "--override needs a --comment: say why the owner role decides the review of {id}"
+        )));
+    }
+    let deciding = session_by_name(conn, name)?;
+    if task.owner_role.is_none() || task.owner_role.as_deref() != Some(deciding.role.as_str()) || deciding.project != task.project {
+        return Err(DbError::Conflict(format!(
+            "{name} is not the owner role ({}) of {id}: only the owner role decides a review it does not hold",
+            task.owner_role.as_deref().unwrap_or("none")
+        )));
+    }
+    if !matches!(task.status.as_str(), "in_review" | "reviewing") {
+        return Err(wrong_state(task, action));
+    }
+    Ok(true)
+}
+
+/// The text of a decision in the history: an override is marked `(override)` before the comment.
+fn override_text(by_override: bool, comment: Option<&str>) -> Option<String> {
+    if by_override {
+        Some(format!("(override) {}", comment.unwrap_or("").trim()))
+    } else {
+        comment.map(str::to_string)
+    }
+}
+
+/// The sender shown on the notice that the server writes itself (not a session, not the person).
+const NOTICE_SENDER: &str = "drtasks";
+
+/// The text of the note to the owner role about a review that waits: the item, why nobody can take
+/// it, and what to do next.
+fn review_notice_text(id: &str, waiting: &Waiting, wait_secs: i64) -> String {
+    let agent = waiting.agent.as_deref().unwrap_or("?");
+    let role = waiting.role.as_str(); // the reviewer role: the one that is missing
+    if waiting.reason == "only_implementer" {
+        format!(
+            "{id} waits in review and has no independent reviewer: the only reviewer is the implementer ({agent}). \
+             Read it with `drtasks show {id}`; a reviewer of role {role} other than the implementer has to connect for it to be reviewed."
+        )
+    } else {
+        let why = if waiting.reason == "pinned_not_connected" {
+            format!("its pinned reviewer {agent} is not connected")
+        } else {
+            format!("no reviewer of role {role} is connected")
+        };
+        format!(
+            "{id} waits in review and nobody can take it: {why}, for {wait_secs} seconds. \
+             Read it with `drtasks show {id}`; it is handed out as soon as a reviewer of role {role} listens."
+        )
+    }
+}
+
 /// The error for acting on an item that was cancelled: the holder (or reviewer) is told to stop.
 fn cancelled_error(task: &Task) -> DbError {
     let reason = task.cancel_reason.as_deref().and_then(|r| r.lines().next()).unwrap_or("");
@@ -1777,6 +2071,9 @@ impl Db {
             search_scan_limit: search::DEFAULT_SCAN_LIMIT,
             attachment_limits: AttachmentLimits::default(),
             limits: LimitSettings::default(),
+            review: ReviewSettings::default(),
+            codex: CodexSettings::default(),
+            review_watch: HashMap::new(),
         })
     }
 
@@ -2055,6 +2352,15 @@ impl Db {
     // ---------- usage limits ----------
 
     /// Settings of the limit rules (the server reads them from the environment at start).
+    pub fn set_codex_settings(&mut self, codex: CodexSettings) {
+        self.codex = codex;
+    }
+
+    pub fn set_review_settings(&mut self, review: ReviewSettings) {
+        self.review = review;
+        self.review_watch.clear();
+    }
+
     pub fn set_limit_settings(&mut self, limits: LimitSettings) {
         self.limits = limits;
     }
@@ -2310,14 +2616,25 @@ impl Db {
             project: String,
             role: String,
             limited_until: Option<String>,
+            /// a Codex session whose bridge heartbeat is recent
+            codex_up: bool,
         }
+        let window = self.codex_window();
         let sessions: Vec<S> = {
             let mut stmt = self.conn.prepare(
-                "SELECT name, project, role, CASE WHEN limited_until > ?1 THEN limited_until END FROM sessions ORDER BY rowid",
+                "SELECT name, project, role, CASE WHEN limited_until > ?1 THEN limited_until END, \
+                        codex_seen_at IS NOT NULL AND codex_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2) \
+                 FROM sessions ORDER BY rowid",
             )?;
             let rows = stmt
-                .query_map(params![now], |r| {
-                    Ok(S { name: r.get(0)?, project: r.get(1)?, role: r.get(2)?, limited_until: r.get(3)? })
+                .query_map(params![now, window], |r| {
+                    Ok(S {
+                        name: r.get(0)?,
+                        project: r.get(1)?,
+                        role: r.get(2)?,
+                        limited_until: r.get(3)?,
+                        codex_up: r.get::<_, i64>(4)? != 0,
+                    })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
@@ -2330,68 +2647,133 @@ impl Db {
             rows
         };
         let listening = self.live.waiting();
+        // connected: an open wait or hold, or a Codex session the bridge can still reach
+        let mut connected = self.live.connected();
+        connected.extend(sessions.iter().filter(|s| s.codex_up).map(|s| s.name.clone()));
+        // the decision is the plain rule in `waiting.rs`; this function only reads its inputs
+        let rules: Vec<crate::waiting::Sess> = sessions
+            .iter()
+            .map(|s| crate::waiting::Sess {
+                name: s.name.clone(),
+                project: s.project.clone(),
+                role: s.role.clone(),
+                limited_until: s.limited_until.clone(),
+            })
+            .collect();
+        let snapshot = crate::waiting::Snapshot { sessions: &rules, listening: &listening, connected: &connected };
         for t in tasks.iter_mut().filter(|t| queued(t)) {
             let review = t.status == "in_review";
             let role = if review { t.reviewer_role.clone().unwrap_or_default() } else { t.assignee_role.clone() };
             let pin = if review { t.reviewer_agent.clone() } else { t.agent.clone() };
-            let waiting = if let Some(agent) = pin {
-                let pinned = sessions.iter().find(|s| s.name == agent);
-                match pinned {
-                    Some(s) if s.limited_until.is_some() => {
-                        let drops = parse_num(&t.id).and_then(|n| waits.get(&n)).and_then(|since| {
-                            self.conn
-                                .query_row(
-                                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2)",
-                                    params![since, format!("+{} seconds", self.limits.pin_wait_secs)],
-                                    |r| r.get::<_, Option<String>>(0),
-                                )
-                                .ok()
-                                .flatten()
-                        });
-                        Some(Waiting {
-                            reason: "pinned_limited".into(),
-                            role: role.clone(),
-                            agent: Some(agent),
-                            first_reset: s.limited_until.clone(),
-                            pin_drops_at: drops,
-                        })
-                    }
-                    Some(s) if listening.contains(&s.name) => None,
-                    _ => Some(Waiting {
-                        reason: "pinned_not_listening".into(),
-                        role: role.clone(),
-                        agent: Some(agent),
-                        first_reset: None,
-                        pin_drops_at: None,
-                    }),
-                }
-            } else {
-                let eligible: Vec<&S> = sessions
-                    .iter()
-                    .filter(|s| {
-                        s.project == t.project && s.role == role && !(review && t.worker.as_deref() == Some(s.name.as_str()))
-                    })
-                    .collect();
-                let listen: Vec<&&S> = eligible.iter().filter(|s| listening.contains(&s.name)).collect();
-                let first_reset = || eligible.iter().filter_map(|s| s.limited_until.clone()).min();
-                let limited = |first_reset: Option<String>| Waiting {
-                    reason: "limited".into(),
-                    role: role.clone(),
-                    agent: None,
-                    first_reset,
-                    pin_drops_at: None,
-                };
-                if listen.iter().any(|s| s.limited_until.is_none()) {
-                    None
-                } else if !listen.is_empty() || (!eligible.is_empty() && eligible.iter().all(|s| s.limited_until.is_some())) {
-                    Some(limited(first_reset()))
-                } else {
-                    Some(Waiting { reason: "not_listening".into(), role: role.clone(), agent: None, first_reset: None, pin_drops_at: None })
-                }
+            let item = crate::waiting::Queued {
+                review,
+                project: &t.project,
+                role: &role,
+                pin: pin.as_deref(),
+                worker: t.worker.as_deref(),
             };
+            let mut waiting = crate::waiting::waiting_reason(&item, &snapshot);
+            if let Some(w) = waiting.as_mut().filter(|w| w.reason == "pinned_limited") {
+                // when the pin is dropped, if the agent is still limited then (the pin-wait rule)
+                w.pin_drops_at = parse_num(&t.id).and_then(|n| waits.get(&n)).and_then(|since| {
+                    self.conn
+                        .query_row(
+                            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2)",
+                            params![since, format!("+{} seconds", self.limits.pin_wait_secs)],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten()
+                });
+            }
             t.waiting = waiting;
         }
         Ok(())
+    }
+
+    /// The review timers (`DRTASKS_REVIEW_WAIT_SECS`): tell the owner role of every item that waits
+    /// in review with no reachable reviewer. The server's ping timer calls it. A review is
+    /// unreachable while no session of its reviewer role (or its pinned reviewer) is connected; a
+    /// connected but busy reviewer is reachable and never triggers a notice.
+    /// - `only_implementer`: the only eligible session is the implementer: the owner is told at once.
+    /// - `no_reviewer_connected` / `pinned_not_connected`: the owner is told after `wait_secs` of it.
+    ///   A reviewer that connects stops the timer; with `timer_reset` a drop starts it from zero,
+    ///   without it the timer is never reset and runs on from its first start.
+    /// Each review is announced once: a rejected item that is completed again is a new review.
+    /// The notes are stored like any note, so an owner session that is not connected gets it at its
+    /// next `hold`, `wait` or `register`. An item without an owner role has nobody to tell.
+    pub fn review_tick(&mut self) -> Result<Vec<ReviewNotice>> {
+        if self.review.wait_secs == 0 {
+            self.review_watch.clear();
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now_epoch();
+        let reviews: Vec<Task> = self
+            .list_tasks_query(&TaskFilter::default())?
+            .into_iter()
+            .filter(|t| t.status == "in_review" && t.reviewer_role.is_some())
+            .collect();
+        let open: HashSet<i64> = reviews.iter().filter_map(|t| parse_num(&t.id)).collect();
+        self.review_watch.retain(|num, _| open.contains(num));
+        let wait = self.review.wait_secs as f64;
+        let mut notices = Vec::new();
+        for t in &reviews {
+            let num = parse_num(&t.id).expect("ids are T-<n>");
+            // the review this is: the completion that put the item in review
+            let episode: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_num = ?1 AND kind = 'completed'",
+                params![num],
+                |r| r.get(0),
+            )?;
+            let due = {
+                let watch = self
+                    .review_watch
+                    .entry(num)
+                    .or_insert(ReviewWatch { episode, unreachable_since: None, notified: false });
+                if watch.episode != episode {
+                    *watch = ReviewWatch { episode, unreachable_since: None, notified: false };
+                }
+                review_timer_due(watch, t.waiting.as_ref().map(|w| w.reason.as_str()), now, wait, self.review.timer_reset)
+            };
+            if due {
+                if let (Some(waiting), Some(role)) = (t.waiting.as_ref(), t.owner_role.as_deref()) {
+                    notices.push(self.notify_owner(t, num, role, waiting)?);
+                }
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Store the review note for every session of the owner role `role` in the item's project.
+    fn notify_owner(&mut self, t: &Task, num: i64, role: &str, waiting: &Waiting) -> Result<ReviewNotice> {
+        let recipients: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM sessions WHERE project = ?1 AND role = ?2 ORDER BY name")?;
+            let rows = stmt
+                .query_map(params![t.project, role], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let text = review_notice_text(&t.id, waiting, self.review.wait_secs);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for name in &recipients {
+            add_event(&tx, num, "note", Some(NOTICE_SENDER), Some(&text))?;
+            let event_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)",
+                params![event_id, num, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ReviewNotice {
+            task: t.id.clone(),
+            owner_role: role.to_string(),
+            to: recipients,
+            reason: waiting.reason.clone(),
+        })
     }
 
     /// Seconds an item may run without an agent response of its holder before the holder is
@@ -2662,6 +3044,18 @@ impl Db {
             None => None,
         };
         let key = opts.session_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+        let codex = match opts.codex_thread.as_deref() {
+            Some(raw) => Some(normalize_codex_thread(raw)?),
+            None => None,
+        };
+        let model = match opts.model.as_deref() {
+            Some(raw) => Some(normalize_value("the model", raw)?),
+            None => None,
+        };
+        let effort = match opts.effort.as_deref() {
+            Some(raw) => Some(normalize_value("the effort", raw)?),
+            None => None,
+        };
         let now = self.now()?;
         let tx = self
             .conn
@@ -2700,15 +3094,21 @@ impl Db {
         }
         tx.execute(
             &format!(
-                "INSERT INTO sessions (name, project, role, last_seen, session_key, display_name, agent_seen_at) \
-                 VALUES (?1, ?2, ?3, {NOW}, ?4, ?5, ?6) \
+                "INSERT INTO sessions (name, project, role, last_seen, session_key, display_name, agent_seen_at, codex_thread, \
+                                       model, model_updated_at, effort, effort_updated_at) \
+                 VALUES (?1, ?2, ?3, {NOW}, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?8 IS NULL THEN NULL ELSE ?6 END, ?9, CASE WHEN ?9 IS NULL THEN NULL ELSE ?6 END) \
                  ON CONFLICT(name) DO UPDATE SET \
                  project = excluded.project, role = excluded.role, last_seen = excluded.last_seen, \
                  agent_seen_at = excluded.agent_seen_at, \
                  session_key = COALESCE(excluded.session_key, sessions.session_key), \
-                 display_name = COALESCE(excluded.display_name, sessions.display_name)"
+                 display_name = COALESCE(excluded.display_name, sessions.display_name), \
+                 codex_thread = COALESCE(excluded.codex_thread, sessions.codex_thread), \
+                 model = COALESCE(excluded.model, sessions.model), \
+                 model_updated_at = CASE WHEN excluded.model IS NULL THEN sessions.model_updated_at ELSE excluded.model_updated_at END, \
+                 effort = COALESCE(excluded.effort, sessions.effort), \
+                 effort_updated_at = CASE WHEN excluded.effort IS NULL THEN sessions.effort_updated_at ELSE excluded.effort_updated_at END"
             ),
-            params![name, project, role, key, display, now],
+            params![name, project, role, key, display, now, codex, model, effort],
         )?;
         let session = session_by_name(&tx, &name)?;
         tx.commit()?;
@@ -2857,6 +3257,7 @@ impl Db {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut parent_has_owner = false;
         let parent_num: Option<i64> = match new.parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             None => None,
             Some(pid) => {
@@ -2883,6 +3284,8 @@ impl Db {
                         parent.project, new.project
                     )));
                 }
+                // `owner_role` is the parent's effective owner, its own or inherited
+                parent_has_owner = parent.owner_role.is_some();
                 match parent_kind_for(&kind) {
                     None => {
                         return Err(DbError::Invalid(format!(
@@ -2917,12 +3320,33 @@ impl Db {
             Some(raw) => Some(check_found_in(&tx, raw, &new.project)?),
             None => None,
         };
+        // The owner: the one given; else nothing is stored when the parent has one (it is
+        // inherited at read time); else the role of the creating session; else refused.
+        let given_owner = normalize_owner(new.owner_role.as_deref())?;
+        let creator = match new.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => Some(session_by_name(&tx, name)?),
+            None => None,
+        };
+        let created_by = creator.as_ref().map(|s| s.name.clone());
+        // a new item waits in backlog, unless it is created ready (then it is todo at once)
+        let status = if new.ready { "todo" } else { "backlog" };
+        let owner_role: Option<String> = match (given_owner, parent_has_owner, &creator) {
+            (Some(role), _, _) => Some(role),
+            (None, true, _) => None,
+            (None, false, Some(session)) => Some(session.role.clone()),
+            (None, false, None) => {
+                return Err(DbError::Invalid(format!(
+                    "no owner role for the new {kind}: give --owner-role <role>, or --name <your session> \
+                     to take the owner from its role (no parent has an owner to inherit)"
+                )))
+            }
+        };
         tx.execute(
             &format!(
                 "INSERT INTO tasks (project, title, description, acceptance, assignee_role, \
                  points, status, created_at, updated_at, kind, parent_num, agent, priority, \
-                 reviewer_role, reviewer_agent, found_in, issue) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'todo', {NOW}, {NOW}, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+                 reviewer_role, reviewer_agent, found_in, issue, owner_role, created_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?17, {NOW}, {NOW}, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
             ),
             params![
                 new.project,
@@ -2938,11 +3362,24 @@ impl Db {
                 reviewer_role,
                 new.reviewer_agent,
                 found_in,
-                issue
+                issue,
+                owner_role,
+                created_by,
+                status,
             ],
         )?;
         let num = tx.last_insert_rowid();
         add_event(&tx, num, "created", None, None)?;
+        if !container {
+            // a task or bug always has a reviewer role: the one given, else the owner role (the owner
+            // may be inherited, so it is worked out with the ancestors)
+            let owner = inherited_owner(&owner_chain(&tx)?, num).0;
+            let (role, defaulted) = reviewer_for_new(reviewer_role.as_deref(), owner.as_deref());
+            tx.execute(
+                "UPDATE tasks SET reviewer_role = ?1, reviewer_required = 1, reviewer_defaulted = ?2 WHERE num = ?3",
+                params![role, defaulted, num],
+            )?;
+        }
         if let Some(url) = issue.as_deref() {
             add_event(&tx, num, "issue", None, Some(&format!("none -> {url}")))?;
         }
@@ -3031,6 +3468,7 @@ impl Db {
             && edit.points.is_none()
             && edit.assignee_role.is_none()
             && edit.reviewer_role.is_none()
+            && edit.owner_role.is_none()
             && edit.priority.is_none()
             && edit.kind.is_none()
             && given_parent.is_none()
@@ -3038,7 +3476,7 @@ impl Db {
         {
             return Err(DbError::Invalid(
                 "nothing to change: give at least one of title, description, acceptance, points, role, \
-                 reviewer role, priority, kind, parent"
+                 reviewer role, owner role, priority, kind, parent"
                     .into(),
             ));
         }
@@ -3124,6 +3562,22 @@ impl Db {
                     "reviewer_role",
                     "reviewer_role",
                     serde_json::json!(task.reviewer_role),
+                    serde_json::json!(role),
+                ));
+            }
+        }
+        if let Some(role) = normalize_owner(edit.owner_role.as_deref())? {
+            // compared with the item's own owner: setting the inherited value still stores it
+            let own: Option<String> = tx.query_row(
+                "SELECT owner_role FROM tasks WHERE num = ?1",
+                params![num],
+                |r| r.get(0),
+            )?;
+            if own.as_deref() != Some(role.as_str()) {
+                changes.push((
+                    "owner_role",
+                    "owner_role",
+                    serde_json::json!(own),
                     serde_json::json!(role),
                 ));
             }
@@ -3429,6 +3883,12 @@ impl Db {
         let new_priority = change.priority.unwrap_or(task.priority);
         let new_reviewer_role: Option<String> = match &change.reviewer_role {
             None => task.reviewer_role.clone(),
+            Some(None) if task.reviewer_role.is_some() && required_reviewer(&tx, num)? => {
+                return Err(DbError::Invalid(format!(
+                    "{id} needs a reviewer role: a new task or bug always has one (the owner role by default); \
+                     give another one with --reviewer-role <role>"
+                )))
+            }
             Some(None) => None,
             Some(Some(r)) => {
                 let r = r.trim();
@@ -3468,7 +3928,31 @@ impl Db {
                 check_reviewer_agent(&tx, name, &task.project, role)?;
             }
         }
-        if task.status != "todo" && task.status != "blocked" {
+        if let Some(by) = change.by.as_deref() {
+            // an owner-role session reassigns a review that waits, and only that
+            let session = session_by_name(&tx, by)?;
+            if task.owner_role.is_none() || task.owner_role.as_deref() != Some(session.role.as_str()) || session.project != task.project {
+                return Err(DbError::Conflict(format!(
+                    "{by} is not the owner role ({}) of {id}: only the owner role reassigns its review (or the person, without --name)",
+                    task.owner_role.as_deref().unwrap_or("none")
+                )));
+            }
+            if agent_changed || priority_changed {
+                return Err(DbError::Conflict(format!(
+                    "{by} can reassign the review of {id} only: the pin and the priority are the person's to set"
+                )));
+            }
+            if task.status != "in_review" {
+                return Err(DbError::Conflict(format!(
+                    "{id} is {}; a session can reassign only a review that waits (in review and not held)",
+                    task.status
+                )));
+            }
+        }
+        // a review that waits (in review, nobody holds it) can be given to another reviewer, by the
+        // owner role or the person; the pin and the priority change only while it is todo
+        let review_waits = task.status == "in_review" && !agent_changed && !priority_changed;
+        if task.status != "todo" && task.status != "blocked" && task.status != "backlog" && !review_waits {
             return Err(match &task.holder {
                 Some(holder) => DbError::Conflict(format!(
                     "{id} is held by {holder}; the holder must release it first"
@@ -3500,10 +3984,10 @@ impl Db {
             add_event(&tx, num, "priority", None, Some(&new_priority.to_string()))?;
         }
         if role_changed {
-            add_event(&tx, num, "reviewer_role", None, Some(new_reviewer_role.as_deref().unwrap_or("none")))?;
+            add_event(&tx, num, "reviewer_role", change.by.as_deref(), Some(new_reviewer_role.as_deref().unwrap_or("none")))?;
         }
         if ragent_changed {
-            add_event(&tx, num, "reviewer_agent", None, Some(new_reviewer_agent.as_deref().unwrap_or("none")))?;
+            add_event(&tx, num, "reviewer_agent", change.by.as_deref(), Some(new_reviewer_agent.as_deref().unwrap_or("none")))?;
         }
         let task = load_task(&tx, id)?;
         tx.commit()?;
@@ -3818,6 +4302,55 @@ impl Db {
         Ok(task)
     }
 
+    /// `backlog` → `todo`: the item is released to the sessions of its role. As the owner role of the
+    /// item (`session`, same project) or as the person (`None`). Only a backlog task or bug can be
+    /// released; a history event `ready` records who did it.
+    pub fn ready(&mut self, id: &str, session: Option<&str>) -> Result<Task> {
+        let now = self.now()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = load_task(&tx, id)?;
+        if is_container(&task.kind) {
+            return Err(DbError::Invalid(format!(
+                "{id} is {}: ready the tasks and bugs below it; {} is in backlog while all of them are",
+                with_article(&task.kind),
+                task.id
+            )));
+        }
+        if task.status == "cancelled" {
+            return Err(cancelled_error(&task));
+        }
+        if task.status != "backlog" {
+            return Err(DbError::Conflict(format!(
+                "{id} is {}; only an item in backlog is released with ready",
+                task.status
+            )));
+        }
+        if let Some(name) = session {
+            let by = session_by_name(&tx, name)?;
+            if task.owner_role.is_none() || task.owner_role.as_deref() != Some(by.role.as_str()) || by.project != task.project {
+                return Err(DbError::Conflict(format!(
+                    "{name} is not the owner role ({}) of {id}: only the owner role releases its backlog (or the person, without --name)",
+                    task.owner_role.as_deref().unwrap_or("none")
+                )));
+            }
+        }
+        let num = parse_num(id).expect("validated by load_task");
+        tx.execute(
+            &format!("UPDATE tasks SET status = 'todo', updated_at = {NOW} WHERE num = ?1"),
+            params![num],
+        )?;
+        add_event(&tx, num, "ready", session, None)?;
+        if let Some(name) = session {
+            touch(&tx, name)?;
+            touch_agent(&tx, name, &now)?;
+        }
+        let task = load_task(&tx, id)?;
+        tx.commit()?;
+        self.decorate(task)
+    }
+
     /// Give a held task (`in_progress`, confirmed or not) back to the queue.
     pub fn release(&mut self, id: &str, session: &str) -> Result<Task> {
         let now = self.now()?;
@@ -3885,18 +4418,26 @@ impl Db {
 
     /// `approve` as `session` (the reviewer, with `Some`) or as the architect (`None`): `done`.
     pub fn approve_as(&mut self, id: &str, session: Option<&str>, comment: Option<&str>) -> Result<Task> {
+        self.approve_as_with(id, session, comment, false)
+    }
+
+    /// `approve` as `session` or the architect; with `override_review` the owner role of the item may
+    /// approve a review it does not hold (see `decide_by`). The history says it was an override.
+    pub fn approve_as_with(&mut self, id: &str, session: Option<&str>, comment: Option<&str>, override_review: bool) -> Result<Task> {
         let now = self.now()?;
+        let allowed = self.review.override_allowed;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = load_task(&tx, id)?;
-        Self::check_decider(&task, session, "approve it")?;
+        let by_override = decide_by(&tx, allowed, &task, session, comment, override_review, "approve it")?;
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!("UPDATE tasks SET status = 'done', {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
             params![num],
         )?;
-        add_event(&tx, num, "approved", session, comment)?;
+        let text = override_text(by_override, comment);
+        add_event(&tx, num, "approved", session, text.as_deref())?;
         close_segments(&tx, num, Some("review"), "completed")?;
         if let Some(name) = session {
             touch(&tx, name)?;
@@ -3910,12 +4451,19 @@ impl Db {
     /// `reject` as `session` (the reviewer) or as the architect (`None`): back to `todo`, the
     /// review is over and the item is remembered as the implementer's to take back first.
     pub fn reject_as(&mut self, id: &str, session: Option<&str>, comment: &str) -> Result<Task> {
+        self.reject_as_with(id, session, comment, false)
+    }
+
+    /// `reject` as `session` or the architect; with `override_review` the owner role of the item may
+    /// reject a review it does not hold (see `decide_by`). The history says it was an override.
+    pub fn reject_as_with(&mut self, id: &str, session: Option<&str>, comment: &str, override_review: bool) -> Result<Task> {
         let now = self.now()?;
+        let allowed = self.review.override_allowed;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = load_task(&tx, id)?;
-        Self::check_decider(&task, session, "reject it")?;
+        let by_override = decide_by(&tx, allowed, &task, session, Some(comment), override_review, "reject it")?;
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
@@ -3925,7 +4473,8 @@ impl Db {
             ),
             params![num],
         )?;
-        add_event(&tx, num, "rejected", session, Some(comment))?;
+        let text = override_text(by_override, Some(comment));
+        add_event(&tx, num, "rejected", session, text.as_deref())?;
         close_segments(&tx, num, Some("review"), "completed")?;
         if let Some(name) = session {
             touch(&tx, name)?;
@@ -4242,8 +4791,10 @@ impl Db {
         let mut attachment_map = all_attachments(&self.conn)?;
         let mut cost_map = all_costs(&self.conn)?;
         let lines = timelines(&self.conn, None)?;
+        let owners = owner_chain(&self.conn)?;
         for t in &mut tasks {
             let num = parse_num(&t.id).expect("ids are T-<n>");
+            apply_owners(t, &owners);
             apply_rollup(t, rollups.get(&num));
             apply_timeline(t, lines.get(&num));
             t.tags = tag_map.remove(&num).unwrap_or_default();
@@ -4308,15 +4859,102 @@ impl Db {
         Ok((task, events))
     }
 
+    /// `-N seconds`: the window back from now in which a heartbeat keeps a Codex session reachable.
+    fn codex_window(&self) -> String {
+        format!("-{} seconds", self.codex.heartbeat_timeout_secs)
+    }
+
+    /// The settings of the Codex sessions (the heartbeat timeout).
+    pub fn codex_settings(&self) -> CodexSettings {
+        self.codex
+    }
+
+    /// A heartbeat of the host bridge for the Codex session `name`: it stays reachable until the
+    /// heartbeat timeout passes without another one. A session without a Codex thread is refused.
+    pub fn codex_heartbeat(&mut self, name: &str, session_key: Option<&str>) -> Result<Session> {
+        self.check_session_key(name, session_key)?;
+        let thread: Option<String> = self.conn.query_row(
+            "SELECT codex_thread FROM sessions WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )?;
+        if thread.is_none() {
+            return Err(DbError::Invalid(format!(
+                "{name} has no Codex thread: register it with --codex-thread <thread id>"
+            )));
+        }
+        let now = self.now()?;
+        self.conn.execute(
+            "UPDATE sessions SET codex_seen_at = ?1 WHERE name = ?2",
+            params![now, name],
+        )?;
+        let mut session = session_by_name(&self.conn, name)?;
+        session.codex_reachable = true;
+        Ok(session)
+    }
+
+    /// The last `limit` history events of the items of `project` (all projects when `None`), newest
+    /// first. Read-only; the dashboard's activity list.
+    pub fn recent_events(&self, project: Option<&str>, limit: i64) -> Result<Vec<RecentEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.num, e.at, e.kind, e.session, e.text FROM task_events e \
+             JOIN tasks t ON t.num = e.task_num \
+             WHERE (?1 IS NULL OR t.project = ?1) \
+             ORDER BY e.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![project, limit], |r| {
+                Ok(RecentEvent {
+                    task: format!("T-{}", r.get::<_, i64>(0)?),
+                    at: r.get(1)?,
+                    kind: r.get(2)?,
+                    session: r.get(3)?,
+                    text: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The sessions with their values, and whether each set value is stale (set more than
+    /// `STALE_AFTER_SECS` ago).
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let now = self.now()?;
+        let window = self.codex_window();
+        let stale_before = format!("-{STALE_AFTER_SECS} seconds");
         let mut stmt = self.conn.prepare(
             "SELECT name, project, role, last_seen, COALESCE(display_name, name), \
-                    CASE WHEN limited_until > ?1 THEN limited_until END \
+                    CASE WHEN limited_until > ?1 THEN limited_until END, codex_thread, \
+                    codex_seen_at IS NOT NULL AND codex_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2), \
+                    model, model_updated_at, effort, effort_updated_at, \
+                    model_updated_at IS NOT NULL AND model_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3), \
+                    effort_updated_at IS NOT NULL AND effort_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3) \
              FROM sessions ORDER BY rowid",
         )?;
-        let rows = stmt.query_map(params![now], session_from_row)?;
+        let rows = stmt.query_map(params![now, window, stale_before], session_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `sessions set`: change the model and/or the effort of a session, each with the time it was set.
+    /// The other value is untouched. Nothing to set is refused.
+    pub fn set_values(&mut self, name: &str, model: Option<&str>, effort: Option<&str>, session_key: Option<&str>) -> Result<Session> {
+        self.check_session_key(name, session_key)?;
+        if model.is_none() && effort.is_none() {
+            return Err(DbError::Invalid("nothing to set: give --effort <level> or --model <name>".into()));
+        }
+        let model = model.map(|m| normalize_value("the model", m)).transpose()?;
+        let effort = effort.map(|e| normalize_value("the effort", e)).transpose()?;
+        let now = self.now()?;
+        self.conn.execute(
+            "UPDATE sessions SET \
+                 model = COALESCE(?1, model), \
+                 model_updated_at = CASE WHEN ?1 IS NULL THEN model_updated_at ELSE ?3 END, \
+                 effort = COALESCE(?2, effort), \
+                 effort_updated_at = CASE WHEN ?2 IS NULL THEN effort_updated_at ELSE ?3 END \
+             WHERE name = ?4",
+            params![model, effort, now, name],
+        )?;
+        session_by_name(&self.conn, name)
     }
 }
 
@@ -4327,6 +4965,7 @@ mod tests {
 
     fn nt(project: &str, title: &str, role: &str) -> NewTask {
         NewTask {
+            ready: true,
             project: project.into(),
             title: title.into(),
             description: format!("desc of {title}"),
@@ -4343,6 +4982,8 @@ mod tests {
             reviewer_agent: None,
             found_in: None,
             issue: None,
+            owner_role: Some("architect".into()),
+            name: None,
         }
     }
 
@@ -4583,5 +5224,129 @@ mod tests {
         assert_eq!(a.name, "dev-1");
         assert_eq!(b.name, "dev-2");
         assert_eq!(c.name, "reviewer-1");
+    }
+}
+
+/// Plain unit tests of the review timer and the owner and reviewer-role rules (T-80): no database,
+/// no server, no clock but the numbers passed in.
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    fn fresh() -> ReviewWatch {
+        ReviewWatch { episode: 1, unreachable_since: None, notified: false }
+    }
+
+    const WAIT: f64 = 100.0;
+
+    #[test]
+    fn the_implementer_as_only_reviewer_is_due_at_once_and_only_once() {
+        let mut w = fresh();
+        assert!(review_timer_due(&mut w, Some("only_implementer"), 0.0, WAIT, true));
+        assert!(!review_timer_due(&mut w, Some("only_implementer"), 1.0, WAIT, true), "one note per review");
+    }
+
+    #[test]
+    fn no_reviewer_connected_is_due_when_the_wait_has_passed_and_not_before() {
+        let mut w = fresh();
+        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1000.0, WAIT, true), "the timer starts now");
+        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1099.0, WAIT, true), "not yet");
+        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 1100.0, WAIT, true), "the wait has passed");
+        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1200.0, WAIT, true), "one note per review");
+    }
+
+    #[test]
+    fn a_pinned_reviewer_that_is_not_connected_counts_like_no_reviewer() {
+        let mut w = fresh();
+        assert!(!review_timer_due(&mut w, Some("pinned_not_connected"), 0.0, WAIT, true));
+        assert!(review_timer_due(&mut w, Some("pinned_not_connected"), 100.0, WAIT, true));
+    }
+
+    #[test]
+    fn a_busy_or_limited_or_free_review_never_starts_the_timer() {
+        for reason in [None, Some("all_reviewers_busy"), Some("pinned_busy"), Some("limited"), Some("pinned_limited")] {
+            let mut w = fresh();
+            assert!(!review_timer_due(&mut w, reason, 0.0, WAIT, true), "{reason:?}");
+            assert!(w.unreachable_since.is_none(), "{reason:?}: the timer is not running");
+            assert!(!review_timer_due(&mut w, reason, 1000.0, WAIT, true), "{reason:?}: never due");
+        }
+    }
+
+    #[test]
+    fn a_reviewer_that_takes_the_review_stops_the_timer_with_the_reset_and_not_without() {
+        let mut with_reset = fresh();
+        review_timer_due(&mut with_reset, Some("no_reviewer_connected"), 0.0, WAIT, true);
+        review_timer_due(&mut with_reset, None, 50.0, WAIT, true);
+        assert!(with_reset.unreachable_since.is_none(), "the reset clears the start");
+
+        let mut without = fresh();
+        review_timer_due(&mut without, Some("no_reviewer_connected"), 0.0, WAIT, false);
+        review_timer_due(&mut without, None, 50.0, WAIT, false);
+        assert_eq!(without.unreachable_since, Some(0.0), "without the reset the start stays");
+    }
+
+    #[test]
+    fn a_new_drop_after_a_reset_starts_the_timer_from_zero() {
+        let mut w = fresh();
+        review_timer_due(&mut w, Some("no_reviewer_connected"), 0.0, WAIT, true);
+        review_timer_due(&mut w, None, 50.0, WAIT, true); // a reviewer connects: the timer stops
+        // the reviewer drops at 500: due only a full wait later
+        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 500.0, WAIT, true));
+        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 599.0, WAIT, true));
+        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 600.0, WAIT, true));
+    }
+
+    #[test]
+    fn without_the_reset_a_drop_keeps_the_old_start_and_is_due_at_once() {
+        let mut w = fresh();
+        review_timer_due(&mut w, Some("no_reviewer_connected"), 0.0, WAIT, false);
+        review_timer_due(&mut w, None, 50.0, WAIT, false);
+        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 500.0, WAIT, false), "the old start has passed");
+    }
+
+    type Chain = HashMap<i64, (Option<String>, Option<i64>)>;
+
+    fn chain(entries: &[(i64, Option<&str>, Option<i64>)]) -> Chain {
+        entries.iter().map(|(n, own, parent)| (*n, (own.map(str::to_string), *parent))).collect()
+    }
+
+    #[test]
+    fn an_items_own_owner_wins_over_its_ancestors() {
+        let c = chain(&[(3, Some("qa"), Some(2)), (2, Some("lead"), None)]);
+        assert_eq!(inherited_owner(&c, 3), (Some("qa".into()), None));
+    }
+
+    #[test]
+    fn an_inherited_owner_comes_from_the_nearest_ancestor_and_is_named() {
+        let c = chain(&[(4, None, Some(3)), (3, None, Some(2)), (2, Some("lead"), Some(1)), (1, Some("root"), None)]);
+        assert_eq!(inherited_owner(&c, 4), (Some("lead".into()), Some("T-2".into())));
+    }
+
+    #[test]
+    fn an_item_with_no_owner_on_its_chain_has_none() {
+        let c = chain(&[(2, None, Some(1)), (1, None, None)]);
+        assert_eq!(inherited_owner(&c, 2), (None, None));
+    }
+
+    #[test]
+    fn a_cycle_in_the_chain_stops_instead_of_looping() {
+        let c = chain(&[(1, None, Some(2)), (2, None, Some(1))]);
+        assert_eq!(inherited_owner(&c, 1), (None, None));
+    }
+
+    #[test]
+    fn a_model_or_effort_is_trimmed_and_limited_in_length_and_characters() {
+        assert_eq!(normalize_value("the effort", "  high ").unwrap(), "high");
+        assert_eq!(normalize_value("the model", &"m".repeat(40)).unwrap().len(), 40);
+        assert!(normalize_value("the model", &"m".repeat(41)).is_err());
+        assert!(normalize_value("the model", "   ").is_err());
+        assert!(normalize_value("the effort", "hi\nthere").is_err(), "no control characters");
+    }
+
+    #[test]
+    fn a_new_items_reviewer_role_is_the_given_one_or_else_its_owner_marked_as_a_default() {
+        assert_eq!(reviewer_for_new(Some("qa"), Some("lead")), (Some("qa".into()), false));
+        assert_eq!(reviewer_for_new(None, Some("lead")), (Some("lead".into()), true));
+        assert_eq!(reviewer_for_new(None, None), (None, false));
     }
 }

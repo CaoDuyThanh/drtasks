@@ -1,6 +1,8 @@
 //! The web UI platform: token-free read-only JSON under `/ui/api`, the change stream under
 //! `/ui/events`, and static serving of the built UI with an SPA fallback.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
@@ -55,7 +57,7 @@ async fn send(app: &Router, method: Method, uri: &str, token: Option<&str>, body
         }
         None => Body::empty(),
     };
-    app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+    common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap()
 }
 
 async fn text_of(resp: Response) -> String {
@@ -86,7 +88,7 @@ async fn create(app: &Router, project: &str, title: &str, points: Option<f64>, t
     let (s, v) = api_post(
         app,
         "/api/tasks",
-        json!({"project": project, "title": title, "description": "d", "acceptance": "a",
+        json!({"ready": true, "owner_role": "architect", "project": project, "title": title, "description": "d", "acceptance": "a",
                "assignee_role": "dev", "points": points, "tags": tags}),
     )
     .await;
@@ -159,7 +161,7 @@ async fn ui_api_returns_the_same_data_as_api_without_a_token() {
 async fn overview_sums_work_items_and_counts_by_status() {
     let app = seeded().await;
     // a container does not count: only task and bug do
-    api_post(&app, "/api/tasks", json!({"project": "p1", "title": "epic", "kind": "epic"})).await;
+    api_post(&app, "/api/tasks", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "epic", "kind": "epic"})).await;
 
     let (s, v) = ui_get(&app, "/ui/api/overview").await;
     assert_eq!(s, StatusCode::OK, "{v}");

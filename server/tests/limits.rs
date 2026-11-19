@@ -2,6 +2,8 @@
 //! task or a review; a pick that was not acknowledged goes back; a pinned task waits for its limited
 //! agent for at most two hours. Everything runs on the test clock.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -15,7 +17,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn item(title: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), reviewer_role: Some("reviewer".into()), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), reviewer_role: Some("reviewer".into()), ..Default::default() }
 }
 
 fn tmp_path(tag: &str) -> PathBuf {
@@ -555,7 +557,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -651,12 +653,12 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     }
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE sessions DROP COLUMN limited_until; ALTER TABLE sessions DROP COLUMN limit_reported_at; ALTER TABLE tasks DROP COLUMN acked_at; ALTER TABLE tasks DROP COLUMN pin_wait_since;").unwrap();
+        conn.execute_batch("ALTER TABLE tasks DROP COLUMN owner_role; ALTER TABLE tasks DROP COLUMN created_by; ALTER TABLE sessions DROP COLUMN limited_until; ALTER TABLE sessions DROP COLUMN limit_reported_at; ALTER TABLE sessions DROP COLUMN codex_thread; ALTER TABLE sessions DROP COLUMN codex_seen_at; ALTER TABLE tasks DROP COLUMN acked_at; ALTER TABLE tasks DROP COLUMN pin_wait_since; ALTER TABLE tasks DROP COLUMN reviewer_required; ALTER TABLE tasks DROP COLUMN reviewer_defaulted; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at;").unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 19);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str(), t.holder.as_deref()), ("Old item", "in_progress", Some("dev-1")));
     assert!(db.list_sessions().unwrap()[0].limited_until.is_none());
@@ -667,7 +669,7 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('limited_until', 'limit_reported_at')"), 2);
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('acked_at', 'pin_wait_since')"), 2);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 15).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 20).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }

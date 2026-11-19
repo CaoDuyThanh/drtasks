@@ -100,8 +100,11 @@ d() { "$BIN" "$@"; }
 
 # mk <create options...>  prints the new id
 mk() {
-  local out id
-  out="$(d create "$@")" || die "create failed: $*"
+  local out id args=("$@")
+  # since T-53 an item needs an owner, and since the backlog status an item waits there unless it is ready
+  printf "%s\n" "$@" | grep -qx -e "--owner-role" -e "--name" || args+=(--owner-role architect)
+  printf "%s\n" "$@" | grep -qx -e "--ready" || args+=(--ready)
+  out="$(d create "${args[@]}")" || die "create failed: $*"
   id="$(printf '%s\n' "$out" | sed -n 's/^created \(T-[0-9]*\).*/\1/p')"
   [ -n "$id" ] || die "could not read an id from: $out"
   printf '%s' "$id"

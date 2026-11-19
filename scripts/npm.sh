@@ -7,7 +7,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$ROOT/.npm-home" "$ROOT/ui"
-exec docker run --rm \
+exec docker run --rm --init \
   --user "$(id -u):$(id -g)" \
   -v "$ROOT":/work \
   -w /work/ui \

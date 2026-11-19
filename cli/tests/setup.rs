@@ -7,6 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+use common::CommandWithin;
+
 struct Env {
     root: PathBuf,
     config: PathBuf,
@@ -37,8 +40,7 @@ impl Env {
             .env("CLAUDE_CONFIG_DIR", &self.config)
             .arg("setup")
             .args(args)
-            .output()
-            .unwrap()
+            .output_within()
     }
     fn write(&self, text: &str) {
         std::fs::create_dir_all(&self.config).unwrap();
@@ -350,13 +352,13 @@ fn it_only_reports_whether_the_mcp_server_is_registered_and_never_registers_it()
 #[test]
 fn it_needs_neither_a_server_nor_a_token_and_help_describes_it() {
     let e = env("help");
-    let o = Command::new(env!("CARGO_BIN_EXE_drtasks")).env_clear().env("PATH", &e.bin).args(["setup", "--help"]).output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_drtasks")).env_clear().env("PATH", &e.bin).args(["setup", "--help"]).output_within();
     let h = out(&o);
     for word in ["--apply", "--remove", "--allow-tools", "dry run", "backup", "mcp__drtasks", "DRTASKS_SKIP_SETUP", "StopFailure"] {
         assert!(h.to_lowercase().contains(&word.to_lowercase()), "setup --help mentions {word}: {h}");
     }
     // no CLAUDE_CONFIG_DIR and no HOME: a clear message, nothing written
-    let o = Command::new(env!("CARGO_BIN_EXE_drtasks")).env_clear().env("PATH", &e.bin).arg("setup").output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_drtasks")).env_clear().env("PATH", &e.bin).arg("setup").output_within();
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("CLAUDE_CONFIG_DIR") && last_line(&out(&o)).starts_with("next: "));
 }

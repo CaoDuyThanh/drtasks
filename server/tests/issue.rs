@@ -1,6 +1,8 @@
 //! `issue`: one optional link per item to the problem it tracks in an outside system. Only a label
 //! with a link: nothing is ever fetched, nothing is synced, nothing is inherited (migration 11).
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -13,11 +15,11 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn item(title: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
 }
 
 fn container(kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask { project: "p1".into(), title: kind.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: kind.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
 }
 
 fn tmp_path(tag: &str) -> PathBuf {
@@ -404,14 +406,14 @@ fn a_database_made_by_migration_10_gets_the_column_and_keeps_its_data_and_its_se
              INSERT INTO task_search (rowid, title, description, acceptance) SELECT num, title, description, acceptance FROM tasks WHERE num = 2;",
         )
         .unwrap();
-        for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 10).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 19);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.issue.clone(), t.issue_label.clone()), ("Old item about an okapi", None, None));
     for (word, field) in [("okapi", "title"), ("tapir", "progress"), ("ocelot", "feedback")] {
@@ -447,7 +449,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -456,11 +458,11 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
 #[tokio::test]
 async fn the_api_sets_clears_and_shows_the_issue_in_every_payload() {
     let app = app();
-    let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev", "issue": GITHUB}))).await;
+    let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "issue": GITHUB}))).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["issue"], GITHUB);
     assert_eq!(v["issue_label"], "acme/widgets#123");
-    let (_, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "B", "assignee_role": "dev"}))).await;
+    let (_, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev"}))).await;
     assert!(v["issue"].is_null() && v["issue_label"].is_null());
 
     let (s, v) = call(&app, Method::POST, "/api/tasks/T-2/issue", true, Some(json!({"issue": "https://acme.atlassian.net/browse/PROJ-9"}))).await;
@@ -490,7 +492,7 @@ async fn the_api_sets_clears_and_shows_the_issue_in_every_payload() {
 #[tokio::test]
 async fn the_api_refuses_a_bad_link_with_400_and_an_unknown_item_with_404() {
     let app = app();
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev"}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"}))).await;
     for bad in ["javascript:alert(1)", "https://user:pw@example.com/x", "https://example.com/a b", "ftp://x.org/y", ""] {
         let (s, v) = call(&app, Method::POST, "/api/tasks/T-1/issue", true, Some(json!({"issue": bad}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad:?}: {v}");
@@ -502,15 +504,15 @@ async fn the_api_refuses_a_bad_link_with_400_and_an_unknown_item_with_404() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _) = call(&app, Method::POST, "/ui/api/tasks/T-1/issue", false, Some(json!({"issue": GITHUB}))).await;
     assert!(s == StatusCode::NOT_FOUND || s == StatusCode::METHOD_NOT_ALLOWED, "the read-only UI API has no write route: {s}");
-    let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "X", "assignee_role": "dev", "issue": "javascript:alert(1)"}))).await;
+    let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "X", "assignee_role": "dev", "issue": "javascript:alert(1)"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
 
 #[tokio::test]
 async fn list_and_search_take_the_issue_filters_over_the_api() {
     let app = app();
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "With", "assignee_role": "dev", "issue": GITHUB}))).await;
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "Without", "assignee_role": "dev"}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "With", "assignee_role": "dev", "issue": GITHUB}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Without", "assignee_role": "dev"}))).await;
     for base in ["/api/tasks", "/api/search"] {
         let hits = |v: &Value| -> Vec<String> {
             let list = if base == "/api/tasks" { v.clone() } else { v["hits"].clone() };

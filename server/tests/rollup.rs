@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 
 fn container(kind: &str, title: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         project: "p1".into(),
         title: title.into(),
         description: String::new(),
@@ -22,12 +22,14 @@ fn container(kind: &str, title: &str, parent: Option<&str>) -> NewTask {
         reviewer_role: None,
         reviewer_agent: None,
         found_in: None,
+        owner_role: Some("architect".into()),
+        name: None,
         issue: None,
     }
 }
 
 fn work(kind: &str, title: &str, parent: &str, points: Option<f64>) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         project: "p1".into(),
         title: title.into(),
         description: String::new(),
@@ -43,6 +45,8 @@ fn work(kind: &str, title: &str, parent: &str, points: Option<f64>) -> NewTask {
         reviewer_role: None,
         reviewer_agent: None,
         found_in: None,
+        owner_role: Some("architect".into()),
+        name: None,
         issue: None,
     }
 }
@@ -292,7 +296,7 @@ fn rollup_works_across_unrelated_projects_and_unparented_items() {
     let mut db = Db::open(":memory:").unwrap();
     db.register(Some("dev-1"), "p1", "dev").unwrap();
     // a loose task outside any container does not count anywhere
-    db.create_task(NewTask { parent: None, ..work("task", "loose", "T-0", Some(9.0)) }).unwrap();
+    db.create_task(NewTask { ready: true, parent: None, ..work("task", "loose", "T-0", Some(9.0)) }).unwrap();
     let e = db.create_task(container("epic", "E", None)).unwrap().id;
     let f = db.create_task(container("feature", "F", Some(&e))).unwrap().id;
     let s = db.create_task(container("story", "S", Some(&f))).unwrap().id;

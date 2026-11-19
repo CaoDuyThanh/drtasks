@@ -190,6 +190,11 @@ pub fn limit_sentence(t: &Task) -> Option<String> {
             w.pin_drops_at.as_deref().map(|d| format!("; the pin is dropped at {}", utc_text(d))).unwrap_or_default()
         ),
         "pinned_not_listening" => format!("waiting: pinned to {agent}, which is not listening"),
+        "no_reviewer_connected" => format!("waiting: no reviewer of role {} is connected", w.role),
+        "all_reviewers_busy" => format!("waiting: all reviewers of role {} are busy", w.role),
+        "pinned_not_connected" => format!("waiting: pinned agent {agent} is not connected"),
+        "pinned_busy" => format!("waiting: pinned agent {agent} is busy"),
+        "only_implementer" => format!("waiting: only reviewer is the implementer ({agent})"),
         other => format!("waiting: {other}"),
     })
 }
@@ -213,6 +218,11 @@ pub fn status_cell(t: &Task, waiting: bool) -> String {
                     return format!("{} (limited until {})", t.status, short_utc(reset));
                 }
             }
+            "no_reviewer_connected" => return format!("{} (no reviewer connected)", t.status),
+            "all_reviewers_busy" => return format!("{} (reviewers busy)", t.status),
+            "pinned_not_connected" => return format!("{} (waiting for {}, not connected)", t.status, w.agent.as_deref().unwrap_or("?")),
+            "pinned_busy" => return format!("{} (waiting for {}, busy)", t.status, w.agent.as_deref().unwrap_or("?")),
+            "only_implementer" => return format!("{} (only the implementer)", t.status),
             _ => {}
         }
     }
@@ -231,9 +241,19 @@ pub fn status_width(cells: &[String]) -> usize {
 /// The header line of `list` for a STATUS column of `status_width`.
 pub fn list_header(status_width: usize) -> String {
     format!(
-        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} TITLE",
-        "ID", "KIND", "STATUS", "POINTS", "ROLE", "PROJECT", "HOLDER", "AGENT", "PRIO", "TAGS"
+        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} TITLE",
+        "ID", "KIND", "STATUS", "POINTS", "ROLE", "OWNER", "PROJECT", "HOLDER", "AGENT", "PRIO", "TAGS"
     )
+}
+
+/// The owner of an item: `owner: lead`, or `owner: lead (from T-3)` when it is inherited from the
+/// ancestor T-3; `owner: -` when the item and its ancestors have none.
+pub fn owner_line(t: &Task) -> String {
+    match (t.owner_role.as_deref(), t.owner_from.as_deref()) {
+        (Some(role), Some(from)) => format!("owner: {role} (from {from})"),
+        (Some(role), None) => format!("owner: {role}"),
+        (None, _) => "owner: -".to_string(),
+    }
 }
 
 /// A review as the reviewer sees it when it is delivered: the task, where it was implemented and
@@ -254,12 +274,13 @@ pub fn review_block(t: &Task, feedback: &str) -> String {
 pub fn task_row_with(t: &Task, waiting: bool, status_width: usize) -> String {
     let status = status_cell(t, waiting);
     format!(
-        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} {}",
+        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} {}",
         t.id,
         t.kind,
         status,
         points_cell(t),
         if t.assignee_role.is_empty() { "-" } else { &t.assignee_role },
+        t.owner_role.as_deref().unwrap_or("-"),
         t.project,
         t.holder.as_deref().unwrap_or("-"),
         t.agent.as_deref().unwrap_or("-"),
@@ -583,9 +604,16 @@ pub fn task_detail(
         ));
     }
     // the review routing and the item this one was found in
+    let reviewer_role = match t.reviewer_role.as_deref() {
+        Some(role) if t.reviewer_defaulted => format!("{role} (default: owner)"),
+        Some(role) => role.to_string(),
+        None => "-".to_string(),
+    };
     let mut reviewing = format!(
-        "\nreviewer role: {}\nreviewer agent: {}\nreviewer: {}\nfound in: {}\nissue: {}\nattachments: {}",
-        t.reviewer_role.as_deref().unwrap_or("-"),
+        "\n{}\ncreated by: {}\nreviewer role: {}\nreviewer agent: {}\nreviewer: {}\nfound in: {}\nissue: {}\nattachments: {}",
+        owner_line(t),
+        t.created_by.as_deref().unwrap_or("-"),
+        reviewer_role,
         t.reviewer_agent.as_deref().unwrap_or("-"),
         t.reviewer.as_deref().unwrap_or("-"),
         t.found_in.as_deref().unwrap_or("-"),
@@ -684,6 +712,9 @@ pub fn task_detail(
                 (None, _) => "?".to_string(),
             };
             format!("note to {} ({state})", e.to.as_deref().unwrap_or("?"))
+        } else if matches!(e.kind.as_str(), "approved" | "rejected") && e.text.as_deref().is_some_and(|t| t.starts_with("(override)")) {
+            // the owner role decided a review it did not hold: say so in the kind
+            format!("{} (override)", e.kind)
         } else {
             e.kind.clone()
         };
@@ -725,6 +756,7 @@ fn field_label(field: &str) -> &str {
         "cancel" => "cancel reason",
         "progress" => "progress note",
         "issue" => "issue link",
+        "owner_role" => "owner role",
         other => other,
     }
 }
@@ -838,22 +870,49 @@ fn shorten(text: &str, width: usize) -> String {
     }
 }
 
+/// The MODEL or EFFORT cell of `sessions`: the value with the time it was set (`high (2 h ago)`),
+/// `unknown` when it was never set, and `stale` after 24 hours. Pure: the time is passed in.
+pub fn value_cell(value: Option<&str>, updated_at: Option<&str>, stale: bool, now: i64) -> String {
+    let Some(v) = value else { return "unknown".to_string() };
+    let when = match updated_at.and_then(epoch_secs).map(|t| (now - t).max(0)) {
+        Some(d) if d < 60 => "just now".to_string(),
+        Some(d) if d < 3600 => format!("{} min ago", d / 60),
+        Some(d) if d < 86400 => format!("{} h ago", d / 3600),
+        Some(d) => format!("{} d ago", d / 86400),
+        None => "time unknown".to_string(),
+    };
+    if stale {
+        format!("{v} ({when}, stale)")
+    } else {
+        format!("{v} ({when})")
+    }
+}
+
 pub fn session_row(v: &Value, display_width: usize) -> String {
     let s = |k: &str| v[k].as_str().unwrap_or("-").to_string();
     let held: Vec<&str> = v["held"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
+    let now = now_epoch();
+    let model = value_cell(v["model"].as_str(), v["model_updated_at"].as_str(), v["model_stale"] == Value::Bool(true), now);
+    let effort = value_cell(v["effort"].as_str(), v["effort_updated_at"].as_str(), v["effort_stale"] == Value::Bool(true), now);
     format!(
-        "{:<14} {:<display_width$} {:<10} {:<12} {:<10} {:<12} {}",
+        "{:<14} {:<display_width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} {}",
         s("name"),
         shorten(&v["display_name"].as_str().filter(|d| !d.is_empty()).unwrap_or_else(|| v["name"].as_str().unwrap_or("-")).to_string(), display_width),
         s("role"),
         s("project"),
         s("state"),
         if held.is_empty() { "-".to_string() } else { held.join(",") },
+        model,
+        effort,
         s("last_seen")
     ) + &v["limited_until"].as_str().map(|u| format!(" (limit reached, resets {})", utc_text(u))).unwrap_or_default()
+        + &v["codex_thread"].as_str().map(|t| {
+            let up = if v["codex_reachable"] == Value::Bool(true) { "reachable" } else { "unreachable" };
+            format!(" (codex thread {t}, {up})")
+        }).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -880,6 +939,9 @@ mod tests {
             found_in: None,
             issue: None,
             issue_label: None,
+            owner_role: None,
+            owner_from: None,
+            created_by: None,
             holder_seen_at: None,
             confirmed: false,
             last_progress: None,
@@ -892,6 +954,7 @@ mod tests {
             cost: None,
             waiting: None,
             paused_until: None,
+            reviewer_defaulted: false,
             review_rounds: 0,
             wait_seconds: None,
             span: None,
@@ -908,6 +971,56 @@ mod tests {
             folder: None,
             created_at: "2026-11-17T00:00:00.000Z".into(),
             updated_at: "2026-11-17T00:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn a_model_or_effort_cell_says_unknown_just_now_hours_and_stale() {
+        let now = epoch_secs("2026-11-19T12:00:00.000Z").unwrap();
+        assert_eq!(value_cell(None, None, false, now), "unknown");
+        assert_eq!(value_cell(Some("high"), Some("2026-11-19T12:00:00.000Z"), false, now), "high (just now)");
+        assert_eq!(value_cell(Some("high"), Some("2026-11-19T10:00:00.000Z"), false, now), "high (2 h ago)");
+        assert_eq!(value_cell(Some("high"), Some("2026-11-19T11:30:00.000Z"), false, now), "high (30 min ago)");
+        assert_eq!(value_cell(Some("high"), Some("2026-11-16T12:00:00.000Z"), true, now), "high (3 d ago, stale)");
+        assert_eq!(value_cell(Some("high"), None, false, now), "high (time unknown)");
+    }
+
+    #[test]
+    fn show_says_when_the_reviewer_role_is_the_owner_default() {
+        let mut t = task(None);
+        t.reviewer_role = Some("architect".into());
+        t.reviewer_defaulted = true;
+        assert!(task_detail(&t, &[], &[], &[], &[], &[]).contains("\nreviewer role: architect (default: owner)\n"));
+        t.reviewer_defaulted = false;
+        assert!(task_detail(&t, &[], &[], &[], &[], &[]).contains("\nreviewer role: architect\n"));
+    }
+
+    fn waiting_task(reason: &str, role: &str, agent: Option<&str>) -> Task {
+        let mut t = task(None);
+        t.status = "in_review".into();
+        t.waiting = Some(drtasks_types::Waiting {
+            reason: reason.into(),
+            role: role.into(),
+            agent: agent.map(str::to_string),
+            first_reset: None,
+            pin_drops_at: None,
+        });
+        t
+    }
+
+    #[test]
+    fn a_review_reason_is_one_sentence_in_show_and_a_short_cell_in_list() {
+        let cases = [
+            ("no_reviewer_connected", None, "waiting: no reviewer of role qa is connected", "in_review (no reviewer connected)"),
+            ("all_reviewers_busy", None, "waiting: all reviewers of role qa are busy", "in_review (reviewers busy)"),
+            ("pinned_not_connected", Some("rev-1"), "waiting: pinned agent rev-1 is not connected", "in_review (waiting for rev-1, not connected)"),
+            ("pinned_busy", Some("rev-1"), "waiting: pinned agent rev-1 is busy", "in_review (waiting for rev-1, busy)"),
+            ("only_implementer", Some("dev-1"), "waiting: only reviewer is the implementer (dev-1)", "in_review (only the implementer)"),
+        ];
+        for (reason, agent, sentence, cell) in cases {
+            let t = waiting_task(reason, "qa", agent);
+            assert_eq!(limit_sentence(&t).as_deref(), Some(sentence), "{reason}");
+            assert_eq!(status_cell(&t, false), cell, "{reason}");
         }
     }
 

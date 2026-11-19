@@ -1,6 +1,8 @@
 //! T-19: picking means `in_progress` (reviews: `reviewing`); `stalled` only after a ping that the
 //! agent did not answer. Everything runs on a controllable clock: no test sleeps for minutes.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
@@ -18,7 +20,7 @@ const AFTER: f64 = 3600.0;
 const TIMEOUT: f64 = 600.0;
 
 fn work(title: &str, reviewer_role: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         assignee_role: "dev".into(),
@@ -267,7 +269,7 @@ fn build_v7_file(path: &PathBuf) {
            (1,{now},'assigned','dev-1'), (2,{now},'started','dev-2'), (3,{now},'review_assigned','rev-1');"
     ))
     .unwrap();
-    for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 7).unwrap();
@@ -313,7 +315,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         due.sort();
         assert_eq!(due, ["T-1", "T-2", "T-3", "T-4"]);
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     let conn = Connection::open(&path).unwrap();
     let old: i64 = conn
         .query_row(
@@ -330,7 +332,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         assert_eq!(db.get_task("T-1").unwrap().0.status, "in_progress");
         assert!(db.get_task("T-2").unwrap().0.confirmed);
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     cleanup(&path);
 }
 
@@ -613,7 +615,7 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
@@ -638,7 +640,7 @@ async fn http_setup(s: &AppState) -> Router {
     let (st, _) = post(
         &app,
         "/api/tasks",
-        json!({"project": "p1", "title": "A", "description": "d", "acceptance": "a",
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "description": "d", "acceptance": "a",
                "assignee_role": "dev", "points": 2.0, "reviewer_role": "reviewer"}),
     )
     .await;
@@ -679,7 +681,7 @@ async fn http_wait_delivers_an_in_progress_item_again_until_it_is_confirmed() {
     post(
         &app,
         "/api/tasks",
-        json!({"project": "p1", "title": "A", "assignee_role": "dev", "points": 1.0}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "points": 1.0}),
     )
     .await;
     let (_, first) = get(&app, "/api/wait?name=dev-1").await;
@@ -722,7 +724,7 @@ async fn http_the_ping_ends_an_open_hold_with_a_ping_answer() {
     let app = http_setup(&s).await;
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await }))
     };
     connected(&s, "dev-1").await;
     assert!(!hold.is_finished(), "the hold is a long connection");
@@ -746,7 +748,7 @@ async fn http_the_ping_ends_an_open_hold_with_a_ping_answer() {
     assert_eq!(st, StatusCode::OK);
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!hold.is_finished(), "an answered ping is not delivered again");
@@ -780,7 +782,7 @@ async fn http_a_ping_without_an_open_hold_is_not_delivered_later_and_still_stall
     // a hold opened afterwards does not receive the old ping
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!hold.is_finished(), "an undelivered ping is not queued for a later hold");
@@ -800,7 +802,7 @@ async fn http_a_ping_for_a_reviewer_goes_to_its_hold() {
     post(&app, "/api/tasks/T-1/review-start", json!({"name": "rev-1", "branch": "m", "folder": "/w"})).await;
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=rev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=rev-1&task=T-1").await }))
     };
     connected(&s, "rev-1").await;
     advance(&s, AFTER + 1.0);
@@ -815,7 +817,7 @@ async fn http_the_background_timer_sends_the_pings_by_itself() {
     let app = http_setup(&s).await;
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=dev-1&task=T-1").await }))
     };
     connected(&s, "dev-1").await;
     s.spawn_ping_timer(Duration::from_millis(50));

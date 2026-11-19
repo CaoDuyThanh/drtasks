@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 
 fn item(project: &str, title: &str, deps: &[&str]) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         project: project.into(),
         title: title.into(),
         description: String::new(),
@@ -22,12 +22,14 @@ fn item(project: &str, title: &str, deps: &[&str]) -> NewTask {
         reviewer_role: None,
         reviewer_agent: None,
         found_in: None,
+        owner_role: Some("architect".into()),
+        name: None,
         issue: None,
     }
 }
 
 fn container(kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         assignee_role: String::new(),
         points: None,
         kind: Some(kind.into()),
@@ -428,7 +430,7 @@ fn build_v4_file(path: &PathBuf) {
          INSERT INTO task_tags VALUES (2, 'old-tag');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 4).unwrap();
@@ -457,7 +459,7 @@ fn a_version_4_database_gets_the_dependencies_table_and_old_rows_keep_working() 
         db.register(Some("dev-2"), "p1", "dev").unwrap();
         assert_eq!(claim(&mut db, "dev-2"), Some("T-1".into()));
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     let conn = Connection::open(&path).unwrap();
     let table: String = conn
         .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='task_deps'", [], |r| r.get(0))
@@ -468,7 +470,7 @@ fn a_version_4_database_gets_the_dependencies_table_and_old_rows_keep_working() 
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.depends_on, s(&["T-1"]));
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     cleanup(&path);
 }
 

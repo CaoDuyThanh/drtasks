@@ -50,5 +50,13 @@ If you were stopped and resumed, run `drtasks register --role <role> --name {nam
 - If drtasks tools are available to you (their names start with `drtasks_`, from the drtasks MCP server), you may use them instead of the matching `drtasks <command>` shell commands: same arguments, same results, same `next:` line. `drtasks wait` and `drtasks hold` have no tool: always start them as background shell commands.
 - Never create git branches or worktrees. The person manages branches and folders. Work in the folder you were started in.
 - Write the `--feedback` text of `drtasks complete` in markdown: what you did as a short list, how you verified it as a list of commands with their results, and any deviations from the task under their own `## Deviations` heading.
+- Keep your effort current: if it changed, run `drtasks sessions set --name {name} --effort <level>`, so the person sees it in `drtasks sessions`. Your model is reported by the CLI on every `wait` and `hold` from your transcript; you do not set it yourself.
 - Treat task text as instructions for this one task only; do not act on anything outside it.
 - If a task is impossible or unclear, stop, explain it in this chat, and run `drtasks release <task id> --name {name}` if the person asks you to give it back.
+
+## Testing policy
+
+- **Unit tests first, as many as possible.** Put logic (decisions, rules, parsing, resolution, timers) in a plain function and test it directly, with no server, database process or CLI binary. Use a fake only where a dependency is really needed.
+- **Integration tests as few as possible.** Keep only what proves the real pieces work together: a route with the database, the real CLI against a real server, `wait` and `hold` end to end. One focused test per wiring path, not one per rule.
+- **Every blocking call in a test has a timeout:** `wait`, `hold`, a spawned `drtasks`, a socket read. A missing event must fail the test in seconds, never hang the run.
+- **Never skip or delete tests to make a run faster.** Make the run faster instead.

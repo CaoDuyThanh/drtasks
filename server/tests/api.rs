@@ -1,3 +1,5 @@
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
@@ -38,7 +40,7 @@ async fn call(
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -68,7 +70,7 @@ async fn register(app: &Router, name: &str, role: &str) {
 
 fn new_task(title: &str) -> Value {
     json!({
-        "project": "p1", "title": title, "description": "d", "acceptance": "a",
+        "ready": true, "owner_role": "architect", "project": "p1", "title": title, "description": "d", "acceptance": "a",
         "assignee_role": "dev", "points": 2.0
     })
 }
@@ -101,7 +103,7 @@ async fn wait_returns_task_created_after_wait_started() {
 
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
     create(&app, "late task").await;
@@ -130,7 +132,7 @@ async fn two_waiting_sessions_one_task_exactly_one_wins() {
 
     let spawn_wait = |name: &'static str| {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, &format!("/api/wait?name={name}")).await })
+        tokio::spawn(common::within(async move { get(&app, &format!("/api/wait?name={name}")).await }))
     };
     let w1 = spawn_wait("dev-1");
     let w2 = spawn_wait("dev-2");
@@ -330,7 +332,7 @@ async fn register_returns_prompt_with_name_substituted() {
     let (_, v) = post(
         &app,
         "/api/register",
-        json!({"project": "drtasks", "role": "tester"}),
+        json!({"ready": true, "owner_role": "architect", "project": "drtasks", "role": "tester"}),
     )
     .await;
     assert_eq!(v["name"], "tester-1");
@@ -350,7 +352,7 @@ async fn sessions_state() {
 
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (_, v) = get(&app, "/api/sessions").await;
@@ -387,7 +389,7 @@ async fn dropped_wait_unmarks_listening() {
     register(&app, "dev-1", "dev").await;
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (_, v) = get(&app, "/api/sessions").await;
@@ -410,7 +412,7 @@ async fn create_item(app: &Router, body: Value) -> (StatusCode, Value) {
 async fn hierarchy_over_http() {
     let app = app(300);
     // epic -> feature -> story -> task, containers without role/points/description
-    let (s, epic) = create_item(&app, json!({"project": "p1", "title": "E", "kind": "epic"})).await;
+    let (s, epic) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic"})).await;
     assert_eq!(s, StatusCode::CREATED, "{epic}");
     assert_eq!(epic["id"], "T-1");
     assert_eq!(epic["kind"], "epic");
@@ -419,26 +421,26 @@ async fn hierarchy_over_http() {
 
     let (s, feature) = create_item(
         &app,
-        json!({"project": "p1", "title": "F", "kind": "feature", "parent": "T-1"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "F", "kind": "feature", "parent": "T-1"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{feature}");
     let (s, story) = create_item(
         &app,
-        json!({"project": "p1", "title": "S", "kind": "story", "parent": "T-2"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "S", "kind": "story", "parent": "T-2"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{story}");
     let (s, task) = create_item(
         &app,
-        json!({"project": "p1", "title": "T", "kind": "task", "parent": "T-3",
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "T", "kind": "task", "parent": "T-3",
                "assignee_role": "dev", "description": "d", "acceptance": "a", "points": 2.0}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{task}");
     let (s, bug) = create_item(
         &app,
-        json!({"project": "p1", "title": "B", "kind": "bug", "parent": "T-3", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "kind": "bug", "parent": "T-3", "assignee_role": "dev"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{bug}");
@@ -479,11 +481,11 @@ async fn hierarchy_rules_are_400_over_http_and_old_clients_still_work() {
     assert_eq!(t["parent"], Value::Null);
 
     for (body, needle) in [
-        (json!({"project": "p1", "title": "x", "kind": "saga", "assignee_role": "dev"}), "saga"),
-        (json!({"project": "p1", "title": "x", "kind": "task", "assignee_role": "dev", "parent": "T-99"}), "T-99"),
-        (json!({"project": "p1", "title": "x", "kind": "epic", "points": 3.0}), "points"),
-        (json!({"project": "p1", "title": "x", "kind": "task"}), "role"),
-        (json!({"project": "p1", "title": "x", "kind": "feature", "parent": "T-1"}), "T-1"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "kind": "saga", "assignee_role": "dev"}), "saga"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "kind": "task", "assignee_role": "dev", "parent": "T-99"}), "T-99"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "kind": "epic", "points": 3.0}), "points"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "kind": "task"}), "role"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "kind": "feature", "parent": "T-1"}), "T-1"),
     ] {
         let (s, v) = create_item(&app, body.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {v}");
@@ -500,7 +502,7 @@ async fn wait_never_delivers_containers() {
     // a container that even names the matching role
     let (s, _) = create_item(
         &app,
-        json!({"project": "p1", "title": "E", "kind": "epic", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic", "assignee_role": "dev"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
@@ -508,8 +510,8 @@ async fn wait_never_delivers_containers() {
     assert_eq!(v, json!({"timeout": true}));
 
     for body in [
-        json!({"project": "p1", "title": "F", "kind": "feature", "parent": "T-1", "assignee_role": "dev"}),
-        json!({"project": "p1", "title": "S", "kind": "story", "parent": "T-2", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "F", "kind": "feature", "parent": "T-1", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "S", "kind": "story", "parent": "T-2", "assignee_role": "dev"}),
     ] {
         let (s, v) = create_item(&app, body).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -518,7 +520,7 @@ async fn wait_never_delivers_containers() {
     assert_eq!(v, json!({"timeout": true}), "feature and story are containers too");
     let (s, v) = create_item(
         &app,
-        json!({"project": "p1", "title": "T", "kind": "task", "parent": "T-3", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "T", "kind": "task", "parent": "T-3", "assignee_role": "dev"}),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -534,12 +536,12 @@ async fn rollup_over_http() {
     let app = app(300);
     register(&app, "dev-1", "dev").await;
     for body in [
-        json!({"project": "p1", "title": "E", "kind": "epic"}),
-        json!({"project": "p1", "title": "F", "kind": "feature", "parent": "T-1"}),
-        json!({"project": "p1", "title": "S", "kind": "story", "parent": "T-2"}),
-        json!({"project": "p1", "title": "A", "kind": "task", "parent": "T-3", "assignee_role": "dev", "points": 2.0}),
-        json!({"project": "p1", "title": "B", "kind": "task", "parent": "T-3", "assignee_role": "dev"}),
-        json!({"project": "p1", "title": "C", "kind": "bug", "parent": "T-3", "assignee_role": "dev", "points": 3.0}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "F", "kind": "feature", "parent": "T-1"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "S", "kind": "story", "parent": "T-2"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "kind": "task", "parent": "T-3", "assignee_role": "dev", "points": 2.0}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "kind": "task", "parent": "T-3", "assignee_role": "dev"}),
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "kind": "bug", "parent": "T-3", "assignee_role": "dev", "points": 3.0}),
     ] {
         let (s, v) = create_item(&app, body).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
@@ -596,17 +598,17 @@ async fn rollup_over_http() {
 async fn tags_over_http() {
     let app = app(300);
     // create with tags (normalised, sorted); an old client without tags gets an empty list
-    let (s, a) = create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "tags": ["UI", " backend ", "ui"]})).await;
+    let (s, a) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "tags": ["UI", " backend ", "ui"]})).await;
     assert_eq!(s, StatusCode::CREATED, "{a}");
     assert_eq!(a["tags"], json!(["backend", "ui"]));
-    let (_, b) = create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "tags": ["ui"]})).await;
+    let (_, b) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "tags": ["ui"]})).await;
     assert_eq!(b["tags"], json!(["ui"]));
-    let (_, c) = create_item(&app, json!({"project": "p1", "title": "C", "assignee_role": "dev", "tags": ["backend", "sprint-1", "ui"]})).await;
+    let (_, c) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "assignee_role": "dev", "tags": ["backend", "sprint-1", "ui"]})).await;
     assert_eq!(c["id"], "T-3");
     let old = create(&app, "old client").await;
     assert_eq!(old["tags"], json!([]), "a client that sends no tags");
     // a container can be tagged too, and tags are not inherited
-    let (s, e) = create_item(&app, json!({"project": "p1", "title": "E", "kind": "epic", "tags": ["area:auth"]})).await;
+    let (s, e) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic", "tags": ["area:auth"]})).await;
     assert_eq!(s, StatusCode::CREATED, "{e}");
 
     // add and remove through POST /api/tasks/:id/tags
@@ -671,13 +673,13 @@ async fn tags_over_http() {
 #[tokio::test]
 async fn tag_errors_are_400_and_404() {
     let app = app(300);
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "tags": ["keep"]})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "tags": ["keep"]})).await;
     let twenty_one: Vec<String> = (1..=21).map(|i| format!("t{i}")).collect();
     for (body, needle) in [
-        (json!({"project": "p1", "title": "x", "assignee_role": "dev", "tags": ["bad tag"]}), "bad tag"),
-        (json!({"project": "p1", "title": "x", "assignee_role": "dev", "tags": [""]}), "tag"),
-        (json!({"project": "p1", "title": "x", "assignee_role": "dev", "tags": ["a".repeat(41)]}), "40"),
-        (json!({"project": "p1", "title": "x", "assignee_role": "dev", "tags": twenty_one}), "20"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "assignee_role": "dev", "tags": ["bad tag"]}), "bad tag"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "assignee_role": "dev", "tags": [""]}), "tag"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "assignee_role": "dev", "tags": ["a".repeat(41)]}), "40"),
+        (json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "assignee_role": "dev", "tags": twenty_one}), "20"),
     ] {
         let (s, v) = create_item(&app, body.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {v}");
@@ -705,7 +707,7 @@ async fn tag_errors_are_400_and_404() {
 async fn the_task_delivered_by_wait_carries_its_tags() {
     let app = app(300);
     register(&app, "dev-1", "dev").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "tags": ["ui"]})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "tags": ["ui"]})).await;
     let (_, w) = get(&app, "/api/wait?name=dev-1").await;
     assert_eq!(w["task"]["tags"], json!(["ui"]));
     // a re-delivery (same session asks again) has them too
@@ -723,7 +725,7 @@ async fn assign_over_http() {
     register(&app, "fe-1", "frontend").await;
 
     // create with an agent and a priority; both come back, and old clients get null / 0
-    let (s, t) = create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "agent": "dev-2", "priority": 3})).await;
+    let (s, t) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "agent": "dev-2", "priority": 3})).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     assert_eq!((t["agent"].clone(), t["priority"].clone()), (json!("dev-2"), json!(3)));
     let old = create(&app, "old client").await;
@@ -758,7 +760,7 @@ async fn assign_over_http() {
     );
 
     // filter by agent
-    create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "agent": "dev-1"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "agent": "dev-1"})).await;
     let (_, mine) = get(&app, "/api/tasks?agent=dev-2").await;
     assert_eq!(mine.as_array().unwrap().len(), 1);
     assert_eq!(mine[0]["id"], "T-1");
@@ -771,9 +773,9 @@ async fn assign_over_http() {
     let (s, v) = post(&app, "/api/tasks/T-1/assign", json!({"agent": "fe-1"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "agent fe-1 has role frontend, the task needs role dev");
-    let (s, v) = create_item(&app, json!({"project": "p1", "title": "E", "kind": "epic", "agent": "dev-1"})).await;
+    let (s, v) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic", "agent": "dev-1"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    let (s, v) = create_item(&app, json!({"project": "p1", "title": "E", "kind": "epic", "priority": 2})).await;
+    let (s, v) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic", "priority": 2})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (s, v) = post(&app, "/api/tasks/T-99/assign", json!({"priority": 1})).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
@@ -794,12 +796,12 @@ async fn a_pinned_task_is_only_delivered_to_its_agent_and_a_pin_change_wakes_wai
     let app = app(4000);
     register(&app, "dev-1", "dev").await;
     register(&app, "dev-2", "dev").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "agent": "dev-1"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "agent": "dev-1"})).await;
 
     // dev-2 waits; the task is pinned to dev-1 so dev-2 gets nothing yet
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-2").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-2").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished(), "a task pinned to dev-1 must not be delivered to dev-2");
@@ -813,11 +815,11 @@ async fn a_pinned_task_is_only_delivered_to_its_agent_and_a_pin_change_wakes_wai
     assert!(started.elapsed() < Duration::from_millis(2000), "woke after {:?}", started.elapsed());
 
     // clearing a pin and changing a priority also wake a waiting session
-    create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "agent": "dev-2", "priority": 1})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "agent": "dev-2", "priority": 1})).await;
     post(&app, "/api/tasks/T-1/complete", json!({"name": "dev-2", "feedback": "f"})).await; // conflict: not started; ignore
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished(), "T-2 is pinned to dev-2");
@@ -835,13 +837,13 @@ async fn a_pinned_task_is_only_delivered_to_its_agent_and_a_pin_change_wakes_wai
 #[tokio::test]
 async fn dependencies_over_http() {
     let app = app(300);
-    let (_, a) = create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev"})).await;
+    let (_, a) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"})).await;
     assert_eq!((a["depends_on"].clone(), a["blocked_by"].clone()), (json!([]), json!([])), "old clients: empty lists");
-    let (s, b) = create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "depends_on": ["T-1"]})).await;
+    let (s, b) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "depends_on": ["T-1"]})).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["status"], "blocked");
     assert_eq!((b["depends_on"].clone(), b["blocked_by"].clone()), (json!(["T-1"]), json!(["T-1"])));
-    let (_, c) = create_item(&app, json!({"project": "p1", "title": "C", "assignee_role": "dev", "depends_on": ["T-2", "T-1"]})).await;
+    let (_, c) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "assignee_role": "dev", "depends_on": ["T-2", "T-1"]})).await;
     assert_eq!((c["depends_on"].clone(), c["status"].clone()), (json!(["T-1", "T-2"]), json!("blocked")));
 
     // the status filter uses the computed status
@@ -880,13 +882,13 @@ async fn dependencies_over_http() {
     assert!(v["error"].as_str().unwrap().contains("T-1 -> T-2 -> T-1"), "{v}");
     let (s, v) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["T-1"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    create_item(&app, json!({"project": "p2", "title": "other", "assignee_role": "dev"})).await; // T-4
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p2", "title": "other", "assignee_role": "dev"})).await; // T-4
     let (s, v) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["T-4"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    create_item(&app, json!({"project": "p1", "title": "E", "kind": "epic"})).await; // T-5
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "E", "kind": "epic"})).await; // T-5
     let (s, v) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["T-5"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    let (s, v) = create_item(&app, json!({"project": "p1", "title": "x", "assignee_role": "dev", "depends_on": ["T-99"]})).await;
+    let (s, v) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "assignee_role": "dev", "depends_on": ["T-99"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (s, _) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["banana"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -898,7 +900,7 @@ async fn dependencies_over_http() {
     assert_eq!(w["task"]["id"], "T-1", "T-2 and T-3 are blocked");
     let (s, v) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["T-4"]})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "cross-project is checked before the state: {v}");
-    create_item(&app, json!({"project": "p1", "title": "free", "assignee_role": "dev"})).await; // T-6
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "free", "assignee_role": "dev"})).await; // T-6
     let (s, v) = post(&app, "/api/tasks/T-1/deps", json!({"add": ["T-6"]})).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(v["error"].as_str().unwrap().contains("held by dev-1"), "{v}");
@@ -909,8 +911,8 @@ async fn finishing_the_last_dependency_wakes_a_waiting_session_and_blocked_items
     let app = app(4000);
     register(&app, "dev-1", "dev").await;
     register(&app, "dev-2", "dev").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev"})).await; // T-1
-    create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "depends_on": ["T-1"]})).await; // T-2
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"})).await; // T-1
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "depends_on": ["T-1"]})).await; // T-2
 
     // dev-2 takes A and works on it
     let (_, w) = get(&app, "/api/wait?name=dev-2").await;
@@ -920,7 +922,7 @@ async fn finishing_the_last_dependency_wakes_a_waiting_session_and_blocked_items
     // dev-1 waits: B is blocked, so nothing is delivered
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished(), "a blocked item must not be delivered");
@@ -938,10 +940,10 @@ async fn finishing_the_last_dependency_wakes_a_waiting_session_and_blocked_items
     assert!(started.elapsed() < Duration::from_millis(2000), "woke after {:?}", started.elapsed());
 
     // removing the last dependency of a blocked item wakes a waiter too
-    create_item(&app, json!({"project": "p1", "title": "C", "assignee_role": "dev", "depends_on": ["T-2"]})).await; // T-3 blocked by T-2
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "assignee_role": "dev", "depends_on": ["T-2"]})).await; // T-3 blocked by T-2
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-2").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-2").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished());
@@ -975,11 +977,11 @@ async fn routed_review_over_http() {
     register_as(&app, "rev-1", "reviewer").await;
     register_as(&app, "rev-2", "reviewer").await;
 
-    let (s, t) = create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
+    let (s, t) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
     assert_eq!(s, StatusCode::CREATED, "{t}");
     assert_eq!((t["reviewer_role"].clone(), t["reviewer"].clone(), t["found_in"].clone()), (json!("reviewer"), Value::Null, Value::Null));
-    let old = create(&app, "old client").await; // no reviewer fields: null, manual review
-    assert_eq!(old["reviewer_role"], Value::Null);
+    let old = create(&app, "old client").await; // no reviewer fields: the owner role is the reviewer role
+    assert_eq!((old["reviewer_role"].clone(), old["reviewer_defaulted"].clone()), (json!("architect"), json!(true)));
 
     implement_over_http(&app, "dev-1", "T-1").await;
     let (_, v) = get(&app, "/api/tasks/T-1").await;
@@ -1021,7 +1023,7 @@ async fn routed_review_over_http() {
     assert_eq!(sessions.as_array().unwrap().iter().find(|s| s["name"] == "rev-1").unwrap()["state"], "idle");
 
     // the architect's override (no name) works on an item with a reviewer role, at any review stage
-    create_item(&app, json!({"project": "p1", "title": "B", "assignee_role": "dev", "reviewer_role": "reviewer", "priority": 5})).await; // T-3, ahead of the old T-2
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "assignee_role": "dev", "reviewer_role": "reviewer", "priority": 5})).await; // T-3, ahead of the old T-2
     implement_over_http(&app, "dev-1", "T-3").await;
     let (_, w) = get(&app, "/api/wait?name=rev-2").await;
     assert_eq!(w["task"]["id"], "T-3");
@@ -1039,7 +1041,7 @@ async fn release_review_and_unknown_items_over_http() {
     register_as(&app, "dev-1", "dev").await;
     register_as(&app, "rev-1", "reviewer").await;
     register_as(&app, "rev-2", "reviewer").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
     implement_over_http(&app, "dev-1", "T-1").await;
     get(&app, "/api/wait?name=rev-1").await;
     let (s, _) = post(&app, "/api/tasks/T-1/release-review", json!({"name": "rev-2"})).await;
@@ -1060,14 +1062,14 @@ async fn completing_an_item_wakes_a_waiting_reviewer() {
     let app = app(4000);
     register_as(&app, "dev-1", "dev").await;
     register_as(&app, "rev-1", "reviewer").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
     let (_, w) = get(&app, "/api/wait?name=dev-1").await;
     assert_eq!(w["task"]["id"], "T-1");
     post(&app, "/api/tasks/T-1/start", json!({"name": "dev-1", "branch": "b", "folder": "/w"})).await;
 
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=rev-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=rev-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished(), "nothing to review yet");
@@ -1084,13 +1086,13 @@ async fn a_rejected_item_goes_to_its_listening_implementer_first() {
     let app = app(4000);
     register_as(&app, "dev-1", "dev").await;
     register_as(&app, "dev-2", "dev").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"})).await;
     implement_over_http(&app, "dev-1", "T-1").await; // manual review
 
     // both developers wait; the architect rejects: the implementer gets it, the other keeps waiting
     let spawn_wait = |name: &'static str| {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, &format!("/api/wait?name={name}")).await })
+        tokio::spawn(common::within(async move { get(&app, &format!("/api/wait?name={name}")).await }))
     };
     let w1 = spawn_wait("dev-1");
     let w2 = spawn_wait("dev-2");
@@ -1127,18 +1129,19 @@ async fn assign_sets_the_reviewer_role_and_pin_and_found_in_is_stored() {
     assert_eq!((t["reviewer_role"].clone(), t["reviewer_agent"].clone()), (json!("reviewer"), Value::Null));
     let (_, t) = post(&app, "/api/tasks/T-1/assign", json!({"priority": 3})).await; // untouched reviewer fields
     assert_eq!(t["reviewer_role"], "reviewer");
-    let (_, t) = post(&app, "/api/tasks/T-1/assign", json!({"reviewer_role": null})).await;
-    assert_eq!(t["reviewer_role"], Value::Null);
-    let (s, v) = post(&app, "/api/tasks/T-1/assign", json!({"reviewer_agent": "rev-2"})).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "a pin needs a role: {v}");
+    // a new task always keeps a reviewer role: clearing it is refused with a next step
+    let (s, v) = post(&app, "/api/tasks/T-1/assign", json!({"reviewer_role": null})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("needs a reviewer role"), "{v}");
+    assert_eq!(get(&app, "/api/tasks/T-1").await.1["task"]["reviewer_role"], "reviewer");
 
     // found_in
-    let (s, bug) = create_item(&app, json!({"project": "p1", "title": "bug", "kind": "bug", "assignee_role": "dev", "found_in": "T-1"})).await;
+    let (s, bug) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "bug", "kind": "bug", "assignee_role": "dev", "found_in": "T-1"})).await;
     assert_eq!(s, StatusCode::CREATED, "{bug}");
     assert_eq!(bug["found_in"], "T-1");
     let (_, v) = get(&app, "/api/tasks/T-2").await;
     assert_eq!(v["task"]["found_in"], "T-1");
-    let (s, v) = create_item(&app, json!({"project": "p1", "title": "bug", "kind": "bug", "assignee_role": "dev", "found_in": "T-99"})).await;
+    let (s, v) = create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "bug", "kind": "bug", "assignee_role": "dev", "found_in": "T-99"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
 
@@ -1173,7 +1176,7 @@ async fn hold_ends_by_itself_when_the_item_is_completed_or_released() {
     create(&app, "B").await;
     let spawn_hold = |name: &'static str, id: &'static str| {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, &format!("/api/hold?name={name}&task={id}")).await })
+        tokio::spawn(common::within(async move { get(&app, &format!("/api/hold?name={name}&task={id}")).await }))
     };
 
     let (_, w) = get(&app, "/api/wait?name=dev-1").await;
@@ -1222,7 +1225,7 @@ async fn a_reviewers_hold_ends_when_it_decides() {
     let (app, path) = app_live(300, 120);
     register_as(&app, "dev-1", "dev").await;
     register_as(&app, "rev-1", "reviewer").await;
-    create_item(&app, json!({"project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
+    create_item(&app, json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "reviewer_role": "reviewer"})).await;
     implement_over_http(&app, "dev-1", "T-1").await;
     let (_, w) = get(&app, "/api/wait?name=rev-1").await;
     assert_eq!(w["task"]["status"], "reviewing");
@@ -1230,7 +1233,7 @@ async fn a_reviewers_hold_ends_when_it_decides() {
     post(&app, "/api/tasks/T-1/review-start", json!({"name": "rev-1", "branch": "b", "folder": "/f"})).await;
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/hold?name=rev-1&task=T-1").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/hold?name=rev-1&task=T-1").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!hold.is_finished());
@@ -1313,7 +1316,7 @@ async fn a_second_live_session_with_another_key_is_refused_unless_it_takes_over(
     // key-A is listening
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { get(&app, "/api/wait?name=dev-1&session_key=key-A").await })
+        tokio::spawn(common::within(async move { get(&app, "/api/wait?name=dev-1&session_key=key-A").await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
 

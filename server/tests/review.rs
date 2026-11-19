@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 fn work(title: &str, reviewer_role: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         project: "p1".into(),
         title: title.into(),
         description: "d".into(),
@@ -23,6 +23,8 @@ fn work(title: &str, reviewer_role: Option<&str>) -> NewTask {
         reviewer_role: reviewer_role.map(String::from),
         reviewer_agent: None,
         found_in: None,
+        owner_role: Some("architect".into()),
+        name: None,
         issue: None,
     }
 }
@@ -469,7 +471,7 @@ fn reviewer_fields_are_validated_on_create() {
     assert_eq!(invalid(db.create_task(n)), "agent dev-2 has role dev, the review needs role reviewer");
     // a blank reviewer role is no reviewer role; an unregistered pin is accepted
     let blank = db.create_task(work("blank", Some("   "))).unwrap();
-    assert_eq!(blank.reviewer_role, None);
+    assert_eq!(blank.reviewer_role.as_deref(), Some("architect"), "a blank role is no role: the owner role is the default");
     let mut n = work("later", Some("reviewer"));
     n.reviewer_agent = Some("rev-9".into());
     assert!(db.create_task(n).is_ok());
@@ -486,9 +488,10 @@ fn assign_can_set_and_clear_the_reviewer_role_and_pin_while_todo_only() {
     assert_eq!(a.reviewer_agent.as_deref(), Some("rev-2"));
     let m = invalid(db.assign_with(&t, &AssignChange { reviewer_agent: Some(Some("dev-1".into())), ..Default::default() }));
     assert_eq!(m, "agent dev-1 has role dev, the review needs role reviewer");
-    // clearing the role clears the pin too
-    let a = db.assign_with(&t, &AssignChange { reviewer_role: Some(None), ..Default::default() }).unwrap();
-    assert_eq!((a.reviewer_role, a.reviewer_agent), (None, None));
+    // a new task always keeps a reviewer role: clearing it is refused and the pin stays
+    let m = invalid(db.assign_with(&t, &AssignChange { reviewer_role: Some(None), ..Default::default() }));
+    assert!(m.contains("needs a reviewer role") && m.contains("--reviewer-role"), "{m}");
+    assert_eq!(db.get_task(&t).unwrap().0.reviewer_agent.as_deref(), Some("rev-2"));
     let kinds: Vec<(String, Option<String>)> = db
         .get_task(&t)
         .unwrap()
@@ -498,11 +501,11 @@ fn assign_can_set_and_clear_the_reviewer_role_and_pin_while_todo_only() {
         .map(|e| (e.kind, e.text))
         .collect();
     let ev = |k: &str, t: &str| (k.to_string(), Some(t.to_string()));
-    assert_eq!(kinds, vec![ev("reviewer_role", "reviewer"), ev("reviewer_agent", "rev-2"), ev("reviewer_role", "none"), ev("reviewer_agent", "none")]);
+    assert_eq!(kinds, vec![ev("reviewer_role", "reviewer"), ev("reviewer_agent", "rev-2")]);
     // a held task cannot change them; the plain assign() wrapper still works for agent and priority
     db.assign(&t, None, Some(2)).unwrap();
     assert_eq!(claim(&mut db, "dev-1"), Some(t.clone()));
-    let m = conflict(db.assign_with(&t, &AssignChange { reviewer_role: Some(Some("reviewer".into())), ..Default::default() }));
+    let m = conflict(db.assign_with(&t, &AssignChange { reviewer_role: Some(Some("qa".into())), reviewer_agent: Some(None), ..Default::default() }));
     assert!(m.contains("held by dev-1"), "{m}");
     // containers cannot have one
     let mut c = work("E", None);
@@ -533,7 +536,7 @@ fn found_in_is_stored_and_validated_and_changes_no_behaviour() {
     bad.found_in = Some("banana".into());
     assert!(invalid(db.create_task(bad)).contains("banana"));
     db.register(Some("other"), "p2", "dev").unwrap();
-    let other = db.create_task(NewTask { project: "p2".into(), ..work("other project", None) }).unwrap().id;
+    let other = db.create_task(NewTask { ready: true, project: "p2".into(), ..work("other project", None) }).unwrap().id;
     let mut bad = work("x", None);
     bad.found_in = Some(other);
     assert!(invalid(db.create_task(bad)).contains("p2"));
@@ -578,7 +581,7 @@ fn build_v5_file(path: &PathBuf) {
          INSERT INTO task_events (task_num, at, kind) VALUES (1,'2026-11-17T00:00:00.000Z','created'),(2,'2026-11-17T00:00:02.000Z','created'),(3,'2026-11-17T00:00:03.000Z','created');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 5).unwrap();
@@ -589,7 +592,7 @@ fn user_version(path: &PathBuf) -> i64 {
 }
 
 #[test]
-fn a_version_5_database_gets_the_review_columns_and_old_items_keep_manual_review() {
+fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_role() {
     let path = tmp_path("v5");
     build_v5_file(&path);
     let p = path.to_string_lossy().to_string();
@@ -611,7 +614,7 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_manual_review
         let n = db.create_task(work("new reviewed", Some("reviewer"))).unwrap();
         assert_eq!(n.id, "T-4");
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -628,6 +631,6 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_manual_review
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.reviewer_role.as_deref(), Some("reviewer"));
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     cleanup(&path);
 }

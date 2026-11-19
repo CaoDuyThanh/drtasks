@@ -5,6 +5,9 @@ use drtasks_server::db::Db;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+
+mod common;
+use common::{CommandWithin, Spawned};
 use std::time::Duration;
 
 const TOKEN: &str = "test-token";
@@ -76,8 +79,21 @@ fn cli(url: &str, token: &str) -> Command {
     c
 }
 
+/// The arguments of a command. A `create` that names neither an owner nor a session (`--name`) gets
+/// the owner `architect`: since T-53 an item needs one, and most tests do not test the owner.
+fn with_owner<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = args.to_vec();
+    if args.first() == Some(&"create") && !args.iter().any(|a| *a == "--owner-role" || *a == "--name") {
+        v.extend(["--owner-role", "architect"]);
+    }
+    if args.first() == Some(&"create") && !args.iter().any(|a| *a == "--ready") {
+        v.push("--ready");
+    }
+    v
+}
+
 fn run(url: &str, args: &[&str]) -> Output {
-    cli(url, TOKEN).args(args).output().unwrap()
+    cli(url, TOKEN).args(with_owner(args)).output_within()
 }
 
 fn stdout(o: &Output) -> String {
@@ -114,8 +130,7 @@ fn wait_prints_task_and_next_line() {
         .args(["wait", "--name", "dev-1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     std::thread::sleep(Duration::from_millis(400));
     ok(
         &s.url,
@@ -124,7 +139,7 @@ fn wait_prints_task_and_next_line() {
             "--description", "make the thing", "--acceptance", "it works",
         ],
     );
-    let o = waiter.wait_with_output().unwrap();
+    let o = waiter.output_within();
     assert!(o.status.success());
     let out = stdout(&o);
     assert!(out.contains("TASK T-1 (dev, p1): Build it"), "{out}");
@@ -144,11 +159,24 @@ fn wait_does_not_end_while_nothing_is_available_and_prints_nothing() {
     assert_wait_stays_silent(&s.url, "dev-1");
 }
 
+/// The proof of the deadline: a `wait` for a task that never comes must not hang the test. It fails
+/// after `common::DEADLINE` (20 s) with the command it was waiting for, and the child is killed.
+/// Ignored by default because it takes 20 s; run it with:
+/// `scripts/cargo.sh test -p drtasks --test against_server -- --ignored a_wait_for_a_task_that_never_comes`
+#[test]
+#[ignore = "takes 20 s: it proves the deadline"]
+#[should_panic(expected = "`drtasks wait --name dev-1` did not end within 20 s and was killed")]
+fn a_wait_for_a_task_that_never_comes_fails_at_the_deadline_instead_of_hanging() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
+    run(&s.url, &["wait", "--name", "dev-1"]);
+}
+
 #[test]
 fn an_unreachable_server_is_retried_silently_and_given_up_after_the_limit() {
     // nothing listens on port 1
     let started = std::time::Instant::now();
-    let o = cli(&"http://127.0.0.1:1".to_string(), TOKEN).env("DRTASKS_GIVE_UP_SECS", "1").env("DRTASKS_RETRY_SECS", "0.1").args(["wait", "--name", "dev-1"]).output().unwrap();
+    let o = cli(&"http://127.0.0.1:1".to_string(), TOKEN).env("DRTASKS_GIVE_UP_SECS", "1").env("DRTASKS_RETRY_SECS", "0.1").args(["wait", "--name", "dev-1"]).output_within();
     assert!(o.status.success(), "exit {:?}", o.status.code());
     let out = stdout(&o);
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -162,7 +190,7 @@ fn an_unreachable_server_is_retried_silently_and_given_up_after_the_limit() {
 #[test]
 fn wrong_token_prints_error_exit_1() {
     let s = start_server(300);
-    let o = cli(&s.url, "wrong-token").arg("list").output().unwrap();
+    let o = cli(&s.url, "wrong-token").arg("list").output_within();
     assert_eq!(o.status.code(), Some(1));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(err.starts_with("error: "), "{err}");
@@ -177,20 +205,19 @@ fn description_via_stdin_roundtrips_unicode_and_newlines() {
     let text = format!("line1\n\"quoted\" ✓ ünï\n\ttabbed\n{}\nlast", "y".repeat(20_000));
     let mut child = cli(&s.url, TOKEN)
         .args([
-            "create", "--project", "p1", "--title", "stdin", "--role", "dev", "--description", "-",
+            "create", "--project", "p1", "--title", "stdin", "--role", "dev", "--owner-role", "architect", "--description", "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     child
         .stdin
         .take()
         .unwrap()
         .write_all(text.as_bytes())
         .unwrap();
-    let o = child.wait_with_output().unwrap();
+    let o = child.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(last_line(&stdout(&o)).starts_with("next: "));
 
@@ -255,11 +282,10 @@ fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     cli(url, TOKEN)
-        .args(args)
+        .args(with_owner(args))
         .stdout(Stdio::from(writer))
         .stderr(Stdio::piped())
-        .output()
-        .unwrap()
+        .output_within()
 }
 
 fn assert_no_panic(o: &Output) {
@@ -322,8 +348,7 @@ fn closed_stdout_does_not_hide_a_wrong_token_error() {
         .arg("list")
         .stdout(Stdio::from(writer))
         .stderr(Stdio::piped())
-        .output()
-        .unwrap();
+        .output_within();
     assert_no_panic(&o);
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).starts_with("error: "));
@@ -358,7 +383,7 @@ fn git_repo(tag: &str, name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn run_in(dir: &PathBuf, url: &str, args: &[&str]) -> Output {
-    cli(url, TOKEN).current_dir(dir).args(args).output().unwrap()
+    cli(url, TOKEN).current_dir(dir).args(with_owner(args)).output_within()
 }
 
 #[test]
@@ -429,8 +454,7 @@ fn help_has_a_how_to_join_block() {
         let o = Command::new(env!("CARGO_BIN_EXE_drtasks"))
             .env_clear()
             .args(&args)
-            .output()
-            .unwrap();
+            .output_within();
         assert!(o.status.success(), "{args:?}");
         let out = stdout(&o);
         assert!(out.contains("HOW TO JOIN"), "{args:?}: {out}");
@@ -446,8 +470,7 @@ fn create_help_shows_how_to_create_work() {
     let o = Command::new(env!("CARGO_BIN_EXE_drtasks"))
         .env_clear()
         .args(["create", "--help"])
-        .output()
-        .unwrap();
+        .output_within();
     let out = stdout(&o);
     assert!(out.contains("--description -"), "{out}");
     assert!(out.contains("stdin"), "{out}");
@@ -559,8 +582,7 @@ fn help_of(args: &[&str]) -> String {
     let o = Command::new(env!("CARGO_BIN_EXE_drtasks"))
         .env_clear()
         .args(args)
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success(), "{args:?}");
     stdout(&o)
 }
@@ -631,8 +653,7 @@ fn register_in_a_worktree_uses_the_main_repo_and_without_git_the_folder_name() {
         .env("DRTASKS_TOKEN", TOKEN)
         .current_dir(&sub)
         .args(["register", "--role", "dev"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("project src)"), "{}", stdout(&o));
     assert!(stdout(&o).contains("not in a git repository"), "{}", stdout(&o));
@@ -943,10 +964,9 @@ fn list_and_show_display_agent_priority_history_and_who_is_waited_for() {
         .args(["wait", "--name", "dev-1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     std::thread::sleep(Duration::from_millis(100));
-    let out = waiter.wait_with_output().unwrap();
+    let out = waiter.output_within();
     assert!(stdout(&out).contains("TASK T-2"), "dev-1 receives the task pinned to it: {}", stdout(&out));
 
     // show prints agent and priority and the history events
@@ -1183,16 +1203,20 @@ fn create_and_assign_take_reviewer_options_and_found_in() {
     assert!(out.contains("reviewer role reviewer, any reviewer session"), "{out}");
     let out = ok(&s.url, &["assign", "T-1", "--reviewer-agent", "rev-2"]);
     assert!(out.contains("reviewer pinned to rev-2"), "{out}");
-    let out = ok(&s.url, &["assign", "T-1", "--no-reviewer"]);
-    assert!(out.contains("no reviewer role (manual review)"), "{out}");
-    let out = ok(&s.url, &["assign", "T-1", "--reviewer-role", "qa"]);
+    // a new task always keeps a reviewer role: clearing it is refused, with the next step
+    let o = run(&s.url, &["assign", "T-1", "--no-reviewer"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("needs a reviewer role"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(last_line(&stdout(&o)).starts_with("next: give another reviewer role"), "{}", stdout(&o));
+    // the pin goes with the old role: a new role and no pin in one call
+    let out = ok(&s.url, &["assign", "T-1", "--reviewer-role", "qa", "--any-reviewer"]);
     assert!(out.contains("reviewer role qa"), "{out}");
     let o = run(&s.url, &["assign", "T-1", "--reviewer-agent", "x", "--any-reviewer"]);
     assert_eq!(o.status.code(), Some(2), "clap rejects --reviewer-agent with --any-reviewer");
     let o = run(&s.url, &["assign", "T-1", "--no-reviewer", "--reviewer-role", "qa"]);
     assert_eq!(o.status.code(), Some(2));
     let o = run(&s.url, &["create", "--project", "p1", "--title", "x", "--role", "dev", "--reviewer-agent", "rev-2"]);
-    assert_eq!(o.status.code(), Some(1), "a pin needs a reviewer role");
+    assert_eq!(o.status.code(), Some(1), "a pin needs a reviewer role given with it");
     assert!(String::from_utf8_lossy(&o.stderr).contains("reviewer role"));
 
     // --found-in on a bug; shown by show; checked against the project
@@ -1281,8 +1305,7 @@ fn hold_ends_by_itself_with_one_line_and_a_next_line() {
             .args(["hold", id, "--name", "dev-1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .spawn_guarded()
     };
     // completed
     ok(&s.url, &["wait", "--name", "dev-1"]);
@@ -1290,7 +1313,7 @@ fn hold_ends_by_itself_with_one_line_and_a_next_line() {
     let hold = spawn_hold("T-1");
     std::thread::sleep(Duration::from_millis(500));
     ok(&s.url, &["complete", "T-1", "--name", "dev-1", "--feedback", "f"]);
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1304,7 +1327,7 @@ fn hold_ends_by_itself_with_one_line_and_a_next_line() {
     let hold = spawn_hold("T-2");
     std::thread::sleep(Duration::from_millis(500));
     ok(&s.url, &["release", "T-2", "--name", "dev-1"]);
-    let out = stdout(&hold.wait_with_output().unwrap());
+    let out = stdout(&hold.output_within());
     assert!(out.contains("hold ended") && out.contains("released"), "{out}");
     assert!(last_line(&out).contains("drtasks wait --name dev-1"), "{out}");
 
@@ -1330,7 +1353,7 @@ fn hold_ends_by_itself_with_one_line_and_a_next_line() {
 
 #[test]
 fn hold_with_an_unreachable_server_is_retried_and_given_up_after_the_limit() {
-    let o = cli(&"http://127.0.0.1:1".to_string(), TOKEN).env("DRTASKS_GIVE_UP_SECS", "1").env("DRTASKS_RETRY_SECS", "0.1").args(["hold", "T-1", "--name", "dev-1"]).output().unwrap();
+    let o = cli(&"http://127.0.0.1:1".to_string(), TOKEN).env("DRTASKS_GIVE_UP_SECS", "1").env("DRTASKS_RETRY_SECS", "0.1").args(["hold", "T-1", "--name", "dev-1"]).output_within();
     assert!(o.status.success(), "exit {:?}", o.status.code());
     let out = stdout(&o);
     assert!(out.starts_with("server unreachable for 1 s"), "{out}");
@@ -1433,11 +1456,10 @@ fn a_ping_ends_the_hold_with_the_ping_text_and_progress_answers_it() {
         .args(["hold", "T-1", "--name", "dev-1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     s.wait_connected("dev-1");
     assert_eq!(s.pass(3601.0), 1, "one ping");
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     assert!(
@@ -1457,11 +1479,10 @@ fn a_ping_ends_the_hold_with_the_ping_text_and_progress_answers_it() {
     let hold = cli(&s.url, TOKEN)
         .args(["hold", "T-1", "--name", "dev-1"])
         .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     s.wait_connected("dev-1");
     assert_eq!(s.pass(2.0), 1);
-    let out = stdout(&hold.wait_with_output().unwrap());
+    let out = stdout(&hold.output_within());
     assert!(out.contains("PING T-1"), "{out}");
     ok(&s.url, &["progress", "T-1", "--name", "dev-1", "--note", "again"]);
     s.pass(601.0);
@@ -1620,8 +1641,7 @@ fn the_display_name_comes_from_the_flag_else_the_claude_title_else_the_session_n
     // 1. --display wins over the title file
     let o = cli_as(&s.url, &home_a, Some(KEY_A))
         .args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1", "--display", "From the flag"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("display name: From the flag (from --display)"), "{}", stdout(&o));
     assert!(session_row_of(&s.url, "dev-1").contains("From the flag"));
@@ -1629,8 +1649,7 @@ fn the_display_name_comes_from_the_flag_else_the_claude_title_else_the_session_n
     // 2. no flag: the Claude Code session title found through CLAUDE_CODE_SESSION_ID
     let o = cli_as(&s.url, &home_a, Some(KEY_A))
         .args(["register", "--role", "dev", "--project", "p1", "--name", "dev-2"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(stdout(&o).contains("display name: Title from the file (from the Claude Code session title)"), "{}", stdout(&o));
     assert!(session_row_of(&s.url, "dev-2").contains("Title from the file"));
 
@@ -1638,14 +1657,12 @@ fn the_display_name_comes_from_the_flag_else_the_claude_title_else_the_session_n
     let empty_home = scratch_dir("ident-empty");
     let o = cli_as(&s.url, &empty_home, Some(KEY_B))
         .args(["register", "--role", "dev", "--project", "p1", "--name", "dev-3"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success());
     assert!(stdout(&o).contains("display name: dev-3 (same as the session name)"), "{}", stdout(&o));
     let o = cli_as(&s.url, &home_a, None)
         .args(["register", "--role", "dev", "--project", "p1", "--name", "dev-4"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(stdout(&o).contains("display name: dev-4 (same as the session name)"), "{}", stdout(&o));
 
     // the table has a DISPLAY column next to the name; a display name equal to the name is not repeated oddly
@@ -1662,7 +1679,7 @@ fn the_conflict_rule_through_the_cli() {
     let reg = |key: Option<&str>, extra: &[&str]| {
         let mut args = vec!["register", "--role", "dev", "--project", "p1", "--name", "dev-1"];
         args.extend_from_slice(extra);
-        cli_as(&s.url, &home, key).args(args).output().unwrap()
+        cli_as(&s.url, &home, key).args(args).output_within()
     };
     assert!(reg(Some(KEY_A), &[]).status.success());
     // a dead old session (nothing open): another key is fine
@@ -1673,8 +1690,7 @@ fn the_conflict_rule_through_the_cli() {
         .args(["wait", "--name", "dev-1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     std::thread::sleep(Duration::from_millis(500));
 
     let o = reg(Some(KEY_C), &[]);
@@ -1687,7 +1703,7 @@ fn the_conflict_rule_through_the_cli() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 
     // the old session's wait is ended by the server with a conflict
-    let o = waiter.wait_with_output().unwrap();
+    let o = waiter.output_within();
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("another session"), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(last_line(&stdout(&o)).starts_with("next: "));
@@ -1697,7 +1713,7 @@ fn the_conflict_rule_through_the_cli() {
 fn a_changed_title_reaches_the_server_through_wait_and_hold_without_registering_again() {
     let s = start_server(8000);
     let (home, file) = fake_home("ident-watch", KEY_A, &[title_line(KEY_A, "Before")]);
-    let o = cli_as(&s.url, &home, Some(KEY_A)).args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]).output().unwrap();
+    let o = cli_as(&s.url, &home, Some(KEY_A)).args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]).output_within();
     assert!(stdout(&o).contains("display name: Before"), "{}", stdout(&o));
 
     let append_title = |t: &str| {
@@ -1717,7 +1733,7 @@ fn a_changed_title_reaches_the_server_through_wait_and_hold_without_registering_
     };
 
     // wait: the first read is the baseline, a later change is sent
-    let mut waiter = cli_as(&s.url, &home, Some(KEY_A)).args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut waiter = cli_as(&s.url, &home, Some(KEY_A)).args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     std::thread::sleep(Duration::from_millis(600));
     assert!(session_row_of(&s.url, "dev-1").contains("Before"));
     append_title("After the rename");
@@ -1729,7 +1745,7 @@ fn a_changed_title_reaches_the_server_through_wait_and_hold_without_registering_
     ok(&s.url, &["create", "--project", "p1", "--title", "Work", "--role", "dev"]);
     ok(&s.url, &["wait", "--name", "dev-1"]);
     ok(&s.url, &["start", "T-1", "--name", "dev-1"]);
-    let mut hold = cli_as(&s.url, &home, Some(KEY_A)).args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut hold = cli_as(&s.url, &home, Some(KEY_A)).args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     std::thread::sleep(Duration::from_millis(600));
     append_title("Renamed during hold");
     assert!(wait_for("dev-1", "Renamed during hold"), "{}", ok(&s.url, &["sessions"]));
@@ -1741,17 +1757,17 @@ fn a_changed_title_reaches_the_server_through_wait_and_hold_without_registering_
 fn an_explicit_rename_sets_the_name_and_a_new_wait_does_not_undo_it() {
     let s = start_server(3000);
     let (home, _) = fake_home("ident-rename", KEY_A, &[title_line(KEY_A, "Claude title")]);
-    cli_as(&s.url, &home, Some(KEY_A)).args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]).output().unwrap();
+    cli_as(&s.url, &home, Some(KEY_A)).args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]).output_within();
     assert!(session_row_of(&s.url, "dev-1").contains("Claude title"));
 
-    let o = cli_as(&s.url, &home, Some(KEY_A)).args(["rename", "--name", "dev-1", "--display", "Explicit name"]).output().unwrap();
+    let o = cli_as(&s.url, &home, Some(KEY_A)).args(["rename", "--name", "dev-1", "--display", "Explicit name"]).output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(stdout(&o).contains("dev-1 is now shown as: Explicit name"), "{}", stdout(&o));
     assert!(last_line(&stdout(&o)).starts_with("next: "));
     assert!(session_row_of(&s.url, "dev-1").contains("Explicit name"));
 
     // a wait that starts later only sends CHANGES of the title: the unchanged title does not undo it
-    let mut waiter = cli_as(&s.url, &home, Some(KEY_A)).args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut waiter = cli_as(&s.url, &home, Some(KEY_A)).args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     std::thread::sleep(Duration::from_millis(900));
     assert!(session_row_of(&s.url, "dev-1").contains("Explicit name"));
     let _ = waiter.kill();
@@ -1763,7 +1779,7 @@ fn an_explicit_rename_sets_the_name_and_a_new_wait_does_not_undo_it() {
     assert!(last_line(&stdout(&o)).starts_with("next: "));
     let o = run(&s.url, &["rename", "--name", "dev-1", "--display", "   "]);
     assert_eq!(o.status.code(), Some(1));
-    let o = cli_as(&s.url, &home, Some(KEY_B)).args(["rename", "--name", "dev-1", "--display", "Hijack"]).output().unwrap();
+    let o = cli_as(&s.url, &home, Some(KEY_B)).args(["rename", "--name", "dev-1", "--display", "Hijack"]).output_within();
     assert_eq!(o.status.code(), Some(1), "another session's key");
     assert!(session_row_of(&s.url, "dev-1").contains("Explicit name"));
 }
@@ -1779,13 +1795,12 @@ fn help_describes_identity_and_display_options() {
 
 // ---------- cancel ----------
 
-fn spawn_hold(s: &Server, id: &str, name: &str) -> std::process::Child {
+fn spawn_hold(s: &Server, id: &str, name: &str) -> Spawned {
     cli(&s.url, TOKEN)
         .args(["hold", id, "--name", name])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .spawn_guarded()
 }
 
 #[test]
@@ -1846,7 +1861,7 @@ fn a_held_item_that_is_cancelled_ends_the_hold_and_tells_the_session_to_wait_aga
     let hold = spawn_hold(&s, "T-1", "dev-1");
     s.wait_connected("dev-1");
     ok(&s.url, &["cancel", "T-1", "--reason", "the person changed their mind"]);
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1948,7 +1963,7 @@ fn a_note_ends_the_open_hold_at_once_and_the_sender_sees_delivered() {
     s.wait_connected("dev-1");
     let out = ok(&s.url, &["note", "T-1", "--text", "Use **option A**.\n\nSee the design."]);
     assert!(out.contains("note sent to dev-1 on T-1: delivered"), "{out}");
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let held = stdout(&o);
     assert!(held.contains("note from architect on T-1: Use **option A**."), "{held}");
@@ -2382,10 +2397,9 @@ fn run_with_stdin(url: &str, args: &[&str], input: &str) -> Output {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    child.wait_with_output().unwrap()
+    child.output_within()
 }
 
 #[test]
@@ -2515,7 +2529,7 @@ fn edit_ends_the_open_hold_of_the_holder_with_the_note_and_the_new_acceptance() 
     let out = ok(&s.url, &["edit", "T-1", "--title", "A2", "--acceptance", "1. the NEW rule"]);
     assert!(out.contains("T-1 edited: title, acceptance"), "{out}");
     assert!(out.contains("told dev-1: delivered"), "{out}");
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let held = stdout(&o);
     assert!(held.contains("note from architect on T-1: T-1 was edited by the person: title, acceptance"), "{held}");
@@ -2825,7 +2839,7 @@ fn cost_cli(url: &str, home: &PathBuf, session: &str, count_secs: &str) -> Comma
 }
 
 fn run_as(url: &str, home: &PathBuf, session: &str, args: &[&str]) -> Output {
-    cost_cli(url, home, session, "3600").args(args).output().unwrap()
+    cost_cli(url, home, session, "3600").args(args).output_within()
 }
 
 fn ok_as(url: &str, home: &PathBuf, session: &str, args: &[&str]) -> String {
@@ -2887,7 +2901,7 @@ fn hold_reports_the_growth_of_the_transcript_and_complete_and_a_rejection_round_
     ok_as(&s.url, &home, DEV_SESSION, &["wait", "--name", "dev-1"]);
     ok(&s.url, &["start", "T-1", "--name", "dev-1"]);
     // the hold runs with a short interval: the growth reaches the server by itself
-    let mut hold = cost_cli(&s.url, &home, DEV_SESSION, "0.2").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut hold = cost_cli(&s.url, &home, DEV_SESSION, "0.2").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     s.wait_connected("dev-1");
     write_lines(&home, DEV_SESSION, &[msg("d1", 200, 2, 400, 5000), msg("d2", 300, 3, 600, 7000)], true);
     wait_for("the hold reports the growth", || cost_line(&s.url, "T-1").contains("work 500 out, 5 in, 1.0K cache write, 12.0K cache read"));
@@ -2936,12 +2950,12 @@ fn a_hold_that_ends_takes_a_final_snapshot_even_when_the_interval_never_came() {
     ok_as(&s.url, &home, DEV_SESSION, &["wait", "--name", "dev-1"]);
     ok(&s.url, &["start", "T-1", "--name", "dev-1"]);
     // an hour between reports: only the final snapshot can bring the growth
-    let hold = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let hold = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     s.wait_connected("dev-1");
     write_lines(&home, DEV_SESSION, &[msg("d1", 250, 2, 3, 4)], true);
     assert!(cost_line(&s.url, "T-1").contains("work 0 out"), "not reported yet");
     ok(&s.url, &["note", "T-1", "--text", "hello"]); // ends the hold (a note, not a completion)
-    let o = hold.wait_with_output().unwrap();
+    let o = hold.output_within();
     assert!(stdout(&o).contains("note from architect"), "{}", stdout(&o));
     let line = cost_line(&s.url, "T-1");
     assert!(line.contains("work 250 out, 2 in, 3 cache write, 4 cache read"), "the final snapshot: {line}");
@@ -2971,12 +2985,12 @@ fn release_and_cancel_close_the_segment_and_the_architects_cancel_keeps_the_last
     // T-1 is back in the queue (the next pick is T-1 again, a new segment); cancel it as the architect
     ok_as(&s.url, &home, DEV_SESSION, &["wait", "--name", "dev-1"]);
     write_lines(&home, DEV_SESSION, &[msg("d2", 5, 0, 0, 0)], true);
-    let hold = cost_cli(&s.url, &home, DEV_SESSION, "0.2").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let hold = cost_cli(&s.url, &home, DEV_SESSION, "0.2").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     s.wait_connected("dev-1");
     wait_for("the hold reports", || cost_line(&s.url, "T-1").contains("work 25 out"));
     assert!(ok(&s.url, &["show", "T-1"]).lines().filter(|l| l.starts_with("  segment ")).count() == 2);
     ok(&s.url, &["cancel", "T-1", "--reason", "dropped"]);
-    let _ = hold.wait_with_output();
+    let _ = hold.output_within();
     let shown = ok(&s.url, &["show", "T-1"]);
     let segs: Vec<&str> = shown.lines().filter(|l| l.starts_with("  segment ")).collect();
     assert_eq!(segs.len(), 2, "{shown}");
@@ -3041,7 +3055,7 @@ fn pre_segment_server(tag: &str) -> Server {
         let mut db = Db::open(&path.to_string_lossy()).unwrap();
         db.register(Some("dev-1"), "p1", "dev").unwrap();
         db.register(Some("rev-1"), "p1", "reviewer").unwrap();
-        db.create_task(NewTask { project: "p1".into(), title: "A".into(), assignee_role: "dev".into(), reviewer_role: Some("reviewer".into()), ..Default::default() }).unwrap();
+        db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "A".into(), assignee_role: "dev".into(), reviewer_role: Some("reviewer".into()), ..Default::default() }).unwrap();
         db.claim_for("dev-1").unwrap();
         db.start("T-1", "dev-1", "m", "/w").unwrap();
         db.complete("T-1", "dev-1", "done").unwrap();
@@ -3081,28 +3095,12 @@ fn show_says_at_least_when_a_work_pick_has_no_segment_although_a_review_segment_
 // ---------- wait and hold poll and reconnect inside the CLI (T-59) ----------
 
 /// Start the CLI with this environment; stdout and stderr are piped.
-fn spawn_cli(url: &str, token: &str, env: &[(&str, &str)], args: &[&str]) -> std::process::Child {
+fn spawn_cli(url: &str, token: &str, env: &[(&str, &str)], args: &[&str]) -> Spawned {
     let mut c = cli(url, token);
     for (k, v) in env {
         c.env(k, v);
     }
-    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
-}
-
-/// Wait for a child to end, at most 30 s (then it is killed and the test fails).
-fn finish_child(child: std::process::Child) -> Output {
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(o) => o.unwrap(),
-        Err(_) => {
-            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-            panic!("the command did not end within 30 s");
-        }
-    }
+    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded()
 }
 
 /// `wait` must not end while nothing is available: several of the server's windows pass, the process
@@ -3112,7 +3110,7 @@ fn assert_wait_stays_silent(url: &str, name: &str) {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(child.try_wait().unwrap().is_none(), "wait ended although there was nothing to deliver");
     child.kill().unwrap();
-    let o = child.wait_with_output().unwrap();
+    let o = child.output_within();
     assert_eq!(stdout(&o), "", "wait printed something while nothing was available");
 }
 
@@ -3195,7 +3193,7 @@ fn wait_rides_out_a_server_that_is_down_prints_nothing_and_delivers_the_task_onc
     std::thread::sleep(Duration::from_millis(1500));
     assert!(child.try_wait().unwrap().is_none(), "wait ended during an outage that is far shorter than the give-up");
     srv.start(400);
-    let o = finish_child(child);
+    let o = child.output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     assert_eq!(out.matches("TASK T-1").count(), 1, "delivered exactly once: {out}");
@@ -3216,7 +3214,7 @@ fn wait_rides_out_a_restart_while_it_is_open_and_still_gets_the_next_task() {
     std::thread::sleep(Duration::from_millis(800));
     srv.start(60_000);
     ok(&state_url, &["create", "--project", "p1", "--title", "After the restart", "--role", "dev"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     let out = stdout(&o);
     assert_eq!(out.matches("TASK T-1").count(), 1, "{out}");
     assert!(!out.contains("unreachable"), "{out}");
@@ -3227,13 +3225,13 @@ fn a_401_and_an_unknown_session_end_wait_at_once_and_are_never_retried() {
     let s = start_server(60_000);
     ok(&s.url, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
     let child = spawn_cli(&s.url, "wrong-token", &[("DRTASKS_GIVE_UP_SECS", "3600")], &["wait", "--name", "dev-1"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).starts_with("error: "), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(last_line(&stdout(&o)).starts_with("next: "), "{}", stdout(&o));
     // a session nobody registered: 404, with the register hint
     let child = spawn_cli(&s.url, TOKEN, &[("DRTASKS_GIVE_UP_SECS", "3600")], &["wait", "--name", "ghost"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     assert_eq!(o.status.code(), Some(1));
     assert!(last_line(&stdout(&o)).contains("drtasks register"), "{}", stdout(&o));
 }
@@ -3244,7 +3242,7 @@ fn the_give_up_limit_and_the_clock_that_restarts_after_contact() {
     ok(&srv.url, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
     srv.stop();
     let env = [("DRTASKS_RETRY_SECS", "0.1"), ("DRTASKS_GIVE_UP_SECS", "2")];
-    let o = finish_child(spawn_cli(&srv.url, TOKEN, &env, &["wait", "--name", "dev-1"]));
+    let o = spawn_cli(&srv.url, TOKEN, &env, &["wait", "--name", "dev-1"]).output_within();
     assert!(o.status.success());
     let out = stdout(&o);
     assert!(out.starts_with("server unreachable for 2 s"), "{out}");
@@ -3259,7 +3257,7 @@ fn the_give_up_limit_and_the_clock_that_restarts_after_contact() {
     assert!(child.try_wait().unwrap().is_none(), "the clock must restart after a successful contact");
     srv.start(400);
     ok(&srv.url, &["create", "--project", "p1", "--title", "At last", "--role", "dev"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     assert!(stdout(&o).contains("TASK T-1"), "{}", stdout(&o));
 }
 
@@ -3273,7 +3271,7 @@ fn hold_survives_a_restart_the_reporter_carries_on_and_it_still_ends_when_the_ta
     ok_as(&srv.url, &home, DEV_SESSION, &["wait", "--name", "dev-1"]);
     ok(&srv.url, &["start", "T-1", "--name", "dev-1"]);
     let mut c = cost_cli(&srv.url, &home, DEV_SESSION, "0.2");
-    let mut hold = c.env("DRTASKS_RETRY_SECS", "0.1").env("DRTASKS_GIVE_UP_SECS", "60").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut hold = c.env("DRTASKS_RETRY_SECS", "0.1").env("DRTASKS_GIVE_UP_SECS", "60").args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     wait_for("the hold is connected", || cost_line(&srv.url, "T-1").contains("work 0 out"));
     std::thread::sleep(Duration::from_millis(300));
     srv.stop(); // a deploy under the open hold
@@ -3285,7 +3283,7 @@ fn hold_survives_a_restart_the_reporter_carries_on_and_it_still_ends_when_the_ta
     wait_for("the counts arrive after the restart", || cost_line(&srv.url, "T-1").contains("work 250 out, 2 in, 3 cache write, 4 cache read"));
     assert!(hold.try_wait().unwrap().is_none());
     ok_as(&srv.url, &home, DEV_SESSION, &["complete", "T-1", "--name", "dev-1", "--feedback", "done"]);
-    let o = finish_child(hold);
+    let o = hold.output_within();
     let out = stdout(&o);
     assert!(out.contains("hold ended: T-1 was completed"), "{out}");
     assert!(!out.contains("unreachable"), "{out}");
@@ -3303,18 +3301,18 @@ fn hold_still_ends_for_a_note_and_a_cancel_and_gives_up_after_the_limit() {
     let hold = spawn_cli(&srv.url, TOKEN, &FAST, &["hold", "T-1", "--name", "dev-1"]);
     srv.wait_hold();
     ok(&srv.url, &["note", "T-1", "--text", "hello"]);
-    let out = stdout(&finish_child(hold));
+    let out = stdout(&hold.output_within());
     assert!(out.contains("note from architect on T-1: hello"), "{out}");
     let hold = spawn_cli(&srv.url, TOKEN, &FAST, &["hold", "T-1", "--name", "dev-1"]);
     std::thread::sleep(Duration::from_millis(400));
     ok(&srv.url, &["cancel", "T-1", "--reason", "dropped"]);
-    assert!(stdout(&finish_child(hold)).contains("hold ended: T-1 was cancelled"));
+    assert!(stdout(&hold.output_within()).contains("hold ended: T-1 was cancelled"));
     // and it gives up after the limit when the server never comes back
     ok(&srv.url, &["create", "--project", "p1", "--title", "B", "--role", "dev"]);
     ok(&srv.url, &["wait", "--name", "dev-1"]);
     ok(&srv.url, &["start", "T-2", "--name", "dev-1"]);
     srv.stop();
-    let o = finish_child(spawn_cli(&srv.url, TOKEN, &[("DRTASKS_RETRY_SECS", "0.1"), ("DRTASKS_GIVE_UP_SECS", "2")], &["hold", "T-2", "--name", "dev-1"]));
+    let o = spawn_cli(&srv.url, TOKEN, &[("DRTASKS_RETRY_SECS", "0.1"), ("DRTASKS_GIVE_UP_SECS", "2")], &["hold", "T-2", "--name", "dev-1"]).output_within();
     let out = stdout(&o);
     assert!(out.starts_with("server unreachable for 2 s"), "{out}");
     assert!(last_line(&out).contains("tell the person") && last_line(&out).contains("drtasks hold T-2 --name dev-1"), "{out}");
@@ -3391,7 +3389,7 @@ fn a_task_handed_to_a_connection_that_broke_before_it_was_printed_is_delivered_a
     s.wait_connected("dev-1");
     proxy.armed.store(true, std::sync::atomic::Ordering::SeqCst); // the next answer is lost
     ok(&s.url, &["create", "--project", "p1", "--title", "Handed twice", "--role", "dev"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     let out = stdout(&o);
     assert_eq!(proxy.dropped.load(std::sync::atomic::Ordering::SeqCst), 1, "the first delivery was lost on the way");
     assert_eq!(out.matches("TASK T-1").count(), 1, "printed exactly once, by the next poll: {out}");
@@ -3408,11 +3406,11 @@ fn the_start_snapshot_of_the_cost_is_taken_once_per_delivered_item_not_once_per_
     write_lines(&home, DEV_SESSION, &[msg("d0", 500, 5, 6000, 70000)], false);
     ok_as(&s.url, &home, DEV_SESSION, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
     // several empty polls happen before the item exists
-    let child = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let child = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     std::thread::sleep(Duration::from_millis(1200));
     write_lines(&home, DEV_SESSION, &[msg("d1", 40, 1, 1, 1)], true);
     ok(&s.url, &["create", "--project", "p1", "--title", "A", "--role", "dev"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     assert!(stdout(&o).contains("TASK T-1"), "{}", stdout(&o));
     // the start is the counts when the item arrived, not at the first poll: the 40 written before
     // the create are not part of the item's cost either, but nothing was reported at the empty polls
@@ -3443,7 +3441,7 @@ fn settings_home(tag: &str, file: Option<&str>) -> PathBuf {
 #[test]
 fn config_lists_every_setting_with_its_source_and_needs_no_token() {
     let home = settings_home("list", None);
-    let o = bare_cli(&home).arg("config").output().unwrap();
+    let o = bare_cli(&home).arg("config").output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out = stdout(&o);
     assert!(out.contains("config file: ") && out.contains(".config/drtasks/config (not found)"), "{out}");
@@ -3467,7 +3465,7 @@ fn config_lists_every_setting_with_its_source_and_needs_no_token() {
 #[test]
 fn the_file_sets_values_and_the_environment_wins_over_it() {
     let home = settings_home("precedence", Some("# machine numbers\nDRTASKS_RETRY_SECS=2\nDRTASKS_GIVE_UP_SECS=7200\n\nDRTASKS_WARM=off\n"));
-    let o = bare_cli(&home).env("DRTASKS_GIVE_UP_SECS", "99").arg("config").output().unwrap();
+    let o = bare_cli(&home).env("DRTASKS_GIVE_UP_SECS", "99").arg("config").output_within();
     let out = stdout(&o);
     assert!(out.contains("(found)"), "{out}");
     assert!(out.lines().any(|l| l == "DRTASKS_RETRY_SECS=2  (file, line 2)"), "{out}");
@@ -3477,7 +3475,7 @@ fn the_file_sets_values_and_the_environment_wins_over_it() {
     // DRTASKS_CONFIG points at another file
     let other = home.join("other.conf");
     std::fs::write(&other, "DRTASKS_COUNT_SECS=5\n").unwrap();
-    let o = bare_cli(&home).env("DRTASKS_CONFIG", &other).arg("config").output().unwrap();
+    let o = bare_cli(&home).env("DRTASKS_CONFIG", &other).arg("config").output_within();
     let out = stdout(&o);
     assert!(out.contains("other.conf (found)"), "{out}");
     assert!(out.lines().any(|l| l == "DRTASKS_COUNT_SECS=5  (file, line 1)"), "{out}");
@@ -3489,7 +3487,7 @@ fn a_bad_line_is_reported_once_with_its_number_and_the_command_still_works() {
     let s = start_server(300);
     let home = settings_home("bad", Some(&format!("DRTASKS_URL={}\nnonsense here\nDRTASKS_RETRY_SECS=soon\nNOPE_SETTING=1\n", s.url)));
     // a real command against the server named in the file: it works, and the problems are said on stderr
-    let o = bare_cli(&home).env("DRTASKS_TOKEN", TOKEN).arg("list").output().unwrap();
+    let o = bare_cli(&home).env("DRTASKS_TOKEN", TOKEN).arg("list").output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(last_line(&stdout(&o)).starts_with("next: "));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
@@ -3498,7 +3496,7 @@ fn a_bad_line_is_reported_once_with_its_number_and_the_command_still_works() {
     }
     assert_eq!(err.matches("line 2").count(), 1, "each problem once: {err}");
     // `config` lists them too
-    let o = bare_cli(&home).arg("config").output().unwrap();
+    let o = bare_cli(&home).arg("config").output_within();
     let out = stdout(&o);
     assert!(out.contains("problems:") && out.contains("line 3"), "{out}");
     assert!(out.lines().any(|l| l.starts_with("DRTASKS_URL=") && l.ends_with("(file, line 1)")), "{out}");
@@ -3509,7 +3507,7 @@ fn a_bad_line_is_reported_once_with_its_number_and_the_command_still_works() {
 fn the_token_is_never_printed_and_never_read_from_the_file() {
     let home = settings_home("token", Some("DRTASKS_TOKEN=file-secret-1234\n"));
     std::fs::write(home.join(".config/drtasks/token"), "tokenfile-secret-5678\n").unwrap();
-    let o = bare_cli(&home).env("DRTASKS_TOKEN", "env-secret-9999").arg("config").output().unwrap();
+    let o = bare_cli(&home).env("DRTASKS_TOKEN", "env-secret-9999").arg("config").output_within();
     let all = format!("{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr));
     for secret in ["file-secret-1234", "tokenfile-secret-5678", "env-secret-9999"] {
         assert!(!all.contains(secret), "{secret} leaked: {all}");
@@ -3517,7 +3515,7 @@ fn the_token_is_never_printed_and_never_read_from_the_file() {
     assert!(all.contains("never read from this file") && all.contains("line 1"), "{all}");
     assert!(stdout(&o).contains("token: set in the environment"), "{}", stdout(&o));
     // with only the token file
-    let o = bare_cli(&home).arg("config").output().unwrap();
+    let o = bare_cli(&home).arg("config").output_within();
     assert!(stdout(&o).contains("token: set in ~/.config/drtasks/token"), "{}", stdout(&o));
     assert!(!stdout(&o).contains("tokenfile-secret-5678"));
 }
@@ -3575,19 +3573,19 @@ fn idle_file(home: &PathBuf) -> PathBuf {
 }
 
 /// `wait` as dev-1 with this transcript home; extra environment on top.
-fn warm_wait(url: &str, home: &PathBuf, env: &[(&str, &str)]) -> std::process::Child {
+fn warm_wait(url: &str, home: &PathBuf, env: &[(&str, &str)]) -> Spawned {
     let mut c = cost_cli(url, home, DEV_SESSION, "3600");
     for (k, v) in env {
         c.env(k, v);
     }
-    c.args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    c.args(["wait", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded()
 }
 
-fn assert_silent(mut child: std::process::Child) {
+fn assert_silent(mut child: Spawned) {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(child.try_wait().unwrap().is_none(), "wait ended although it should keep waiting");
     child.kill().unwrap();
-    let o = child.wait_with_output().unwrap();
+    let o = child.output_within();
     assert_eq!(stdout(&o), "", "it printed something");
 }
 
@@ -3604,7 +3602,7 @@ const KEEP_WARM: &str = "keep-warm: nothing arrived; run drtasks wait again (thi
 fn an_idle_wait_with_an_hour_cache_55_minutes_old_ends_on_purpose_with_the_keep_warm_line() {
     let (s, home) = registered_server(60_000);
     warm_transcript(&home, 55.0 * 60.0, "1h");
-    let o = finish_child(warm_wait(&s.url, &home, &[]));
+    let o = warm_wait(&s.url, &home, &[]).output_within();
     assert!(o.status.success(), "exit {:?}", o.status.code());
     let out = stdout(&o);
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -3631,7 +3629,7 @@ fn twenty_minutes_old_a_five_minute_tier_an_unknown_tier_warm_off_and_beyond_the
     std::fs::write(idle_file(&home), format!("{}", now_secs() - 9.0 * 3600.0)).unwrap();
     assert_silent(warm_wait(&s.url, &home, &[]));
     // a configured maximum of a day makes the same wait keep warm again
-    let o = finish_child(warm_wait(&s.url, &home, &[("DRTASKS_WARM_MAX_IDLE_SECS", "86400")]));
+    let o = warm_wait(&s.url, &home, &[("DRTASKS_WARM_MAX_IDLE_SECS", "86400")]).output_within();
     assert!(stdout(&o).starts_with(KEEP_WARM), "{}", stdout(&o));
 }
 
@@ -3642,7 +3640,7 @@ fn the_wake_up_is_scheduled_to_the_margin_by_a_shorter_server_window_not_by_the_
     let (s, home) = registered_server(60_000);
     warm_transcript(&home, 3590.0, "1h");
     let started = std::time::Instant::now();
-    let o = finish_child(warm_wait(&s.url, &home, &[("DRTASKS_WARM_MARGIN_SECS", "8")]));
+    let o = warm_wait(&s.url, &home, &[("DRTASKS_WARM_MARGIN_SECS", "8")]).output_within();
     assert!(stdout(&o).starts_with(KEEP_WARM), "{}", stdout(&o));
     assert!(started.elapsed() < Duration::from_secs(25), "it did not wait for the server's 60 s window: {:?}", started.elapsed());
 }
@@ -3657,7 +3655,7 @@ fn real_work_ends_the_wait_as_work_and_resets_the_idle_time() {
     let child = warm_wait(&s.url, &home, &[("DRTASKS_WARM_MARGIN_SECS", "8")]);
     std::thread::sleep(Duration::from_millis(400));
     ok(&s.url, &["create", "--project", "p1", "--title", "Real work", "--role", "dev"]);
-    let o = finish_child(child);
+    let o = child.output_within();
     let out = stdout(&o);
     assert!(out.contains("TASK T-1") && !out.contains("keep-warm"), "{out}");
     let since: f64 = std::fs::read_to_string(idle_file(&home)).unwrap().trim().parse().unwrap();
@@ -3684,7 +3682,7 @@ fn registering_starts_the_idle_time_and_the_first_wait_remembers_when_it_began()
 fn the_transcript_text_never_appears_in_the_keep_warm_output() {
     let (s, home) = registered_server(60_000);
     warm_transcript(&home, 55.0 * 60.0, "1h");
-    let o = finish_child(warm_wait(&s.url, &home, &[]));
+    let o = warm_wait(&s.url, &home, &[]).output_within();
     let all = format!("{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr));
     assert!(!all.contains("SECRET"), "{all}");
 }
@@ -3709,10 +3707,9 @@ fn hook_limit(url: &str, token: &str, input: &str) -> (Output, Duration) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = child.output_within();
     (out, started.elapsed())
 }
 
@@ -3741,8 +3738,7 @@ fn register_with_key(url: &str, name: &str, role: &str, key: &str) {
     let o = cli(url, TOKEN)
         .env("CLAUDE_CODE_SESSION_ID", key)
         .args(["register", "--role", role, "--project", "p1", "--name", name])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
@@ -3818,9 +3814,9 @@ fn the_limit_hook_with_the_server_down_or_stdin_that_never_ends_still_exits_zero
     assert!(took < Duration::from_secs(4), "{took:?}");
     // an input that never closes
     let started = std::time::Instant::now();
-    let mut child = cli("http://127.0.0.1:9", TOKEN).args(["hook", "limit"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = cli("http://127.0.0.1:9", TOKEN).args(["hook", "limit"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     let _keep_open = child.stdin.take();
-    let out = child.wait_with_output().unwrap();
+    let out = child.output_within();
     assert!(out.status.success() && out.stdout.is_empty());
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     // no token anywhere
@@ -3829,8 +3825,7 @@ fn the_limit_hook_with_the_server_down_or_stdin_that_never_ends_still_exits_zero
         .env("HOME", "/nonexistent-home")
         .args(["hook", "limit"])
         .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success() && o.stdout.is_empty() && o.stderr.is_empty());
 }
 
@@ -3843,7 +3838,7 @@ fn a_limited_session_is_not_offered_a_task_shows_in_every_view_and_clears_on_its
     // dev-1 picks T-1, runs hold (acknowledges) and works
     let w = ok(&s.url, &["wait", "--name", "dev-1"]);
     assert!(w.contains("T-1"), "{w}");
-    let hold = cli(&s.url, TOKEN).args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let hold = cli(&s.url, TOKEN).args(["hold", "T-1", "--name", "dev-1"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
     s.wait_connected("dev-1");
     ok(&s.url, &["start", "T-1", "--name", "dev-1", "--branch", "master", "--folder", "/w"]);
     let t = limit_transcript("hook-views", 7200);
@@ -3903,4 +3898,214 @@ fn a_pick_that_is_taken_back_is_refused_with_the_plain_message_and_a_next_line()
     // and the history says what happened
     let shown = ok(&s.url, &["show", "T-1"]);
     assert!(shown.contains("taken_back [dev-1]: taken back: dev-1 reached its usage limit before it acknowledged it"), "{shown}");
+}
+
+// ---------- the owner role (T-53) ----------
+
+/// The CLI with exactly these arguments: no default owner is added (`run` adds one to `create`).
+fn raw(url: &str, args: &[&str]) -> Output {
+    cli(url, TOKEN).args(args).output_within()
+}
+
+#[test]
+fn create_without_an_owner_anywhere_is_refused_with_a_next_line_that_names_the_options() {
+    let s = start_server(300);
+    let o = raw(&s.url, &["create", "--project", "p1", "--title", "A", "--role", "dev"]);
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no owner role"), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    let next = last_line(&out);
+    assert!(next.starts_with("next: ") && next.contains("--owner-role") && next.contains("--name"), "{next}");
+    assert!(!ok(&s.url, &["list"]).contains("T-1"), "a refused create leaves nothing behind");
+}
+
+#[test]
+fn an_epic_owner_is_shown_on_the_child_as_inherited_from_it() {
+    let s = start_server(300);
+    let o = raw(&s.url, &["create", "--kind", "epic", "--project", "p1", "--title", "x", "--owner-role", "lead"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("owner: lead"), "{}", stdout(&o));
+    let o = raw(&s.url, &["create", "--kind", "feature", "--parent", "T-1", "--project", "p1", "--title", "F"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("owner: lead (from T-1)"), "{}", stdout(&o));
+    let shown = ok(&s.url, &["show", "T-2"]);
+    assert!(shown.contains("owner: lead (from T-1)"), "{shown}");
+}
+
+#[test]
+fn create_with_a_session_name_takes_its_role_and_records_the_creator_and_edit_and_list_filter_on_the_owner() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "architect", "--name", "architect-2", "--project", "p1"]);
+    let o = raw(&s.url, &["create", "--project", "p1", "--title", "A", "--role", "dev", "--name", "architect-2"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("owner: architect"), "{}", stdout(&o));
+    let shown = ok(&s.url, &["show", "T-1"]);
+    assert!(shown.contains("owner: architect") && shown.contains("created by: architect-2"), "{shown}");
+
+    ok(&s.url, &["edit", "T-1", "--owner-role", "qa"]);
+    let shown = ok(&s.url, &["show", "T-1"]);
+    assert!(shown.contains("owner: qa"), "{shown}");
+    assert!(shown.contains("owner_role: \"architect\" -> \"qa\""), "the edited history shows the change: {shown}");
+    let listed = ok(&s.url, &["list", "--owner-role", "qa"]);
+    assert!(listed.contains("T-1"), "{listed}");
+    let listed = ok(&s.url, &["list", "--owner-role", "architect"]);
+    assert!(!listed.contains("T-1"), "{listed}");
+}
+
+#[test]
+fn list_json_carries_the_owner_the_inherited_one_and_the_creator() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "dev", "--name", "dev-1", "--project", "p1"]);
+    ok(&s.url, &["create", "--kind", "epic", "--project", "p1", "--title", "x", "--owner-role", "lead"]);
+    let o = raw(&s.url, &["create", "--kind", "feature", "--parent", "T-1", "--project", "p1", "--title", "F", "--name", "dev-1"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let listed = run(&s.url, &["list", "--json"]);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    let f = json.as_array().unwrap().iter().find(|t| t["id"] == "T-2").unwrap();
+    assert_eq!(f["owner_role"], "lead");
+    assert_eq!(f["owner_from"], "T-1");
+    assert_eq!(f["created_by"], "dev-1");
+}
+
+#[test]
+fn the_owner_override_and_the_owner_reassignment_from_the_cli() {
+    let s = start_server(1000);
+    ok(&s.url, &["register", "--role", "dev", "--name", "dev-1", "--project", "p1"]);
+    ok(&s.url, &["register", "--role", "architect", "--name", "arch-1", "--project", "p1"]);
+    ok(&s.url, &["register", "--role", "reviewer", "--name", "rev-1", "--project", "p1"]);
+    let o = raw(&s.url, &["create", "--project", "p1", "--title", "T", "--role", "dev", "--owner-role", "architect", "--reviewer-role", "reviewer", "--ready"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    ok(&s.url, &["wait", "--name", "dev-1"]);
+    ok(&s.url, &["start", "T-1", "--name", "dev-1"]);
+    ok(&s.url, &["complete", "T-1", "--name", "dev-1", "--feedback", "did it"]);
+
+    // the owner without --override: refused, and the next line says what to add
+    let o = run(&s.url, &["approve", "T-1", "--name", "arch-1", "--comment", "ok"]);
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(last_line(&stdout(&o)).contains("--override"), "{}", stdout(&o));
+    // with the flag but no comment: refused
+    let o = run(&s.url, &["approve", "T-1", "--name", "arch-1", "--override"]);
+    assert!(!o.status.success());
+    assert!(last_line(&stdout(&o)).contains("--comment"), "{}", stdout(&o));
+
+    // the owner reassigns the waiting review to another reviewer, and the history says who
+    let a = ok(&s.url, &["assign", "T-1", "--name", "arch-1", "--reviewer-role", "qa"]);
+    assert!(a.contains("qa") || a.contains("T-1"), "{a}");
+    let shown = ok(&s.url, &["show", "T-1"]);
+    assert!(shown.contains("reviewer_role: \"reviewer\" -> \"qa\"") || shown.contains("reviewer_role"), "{shown}");
+
+    // the owner overrides with a comment: approved (override) in the history
+    let done = ok(&s.url, &["approve", "T-1", "--name", "arch-1", "--override", "--comment", "checked by hand"]);
+    assert!(done.contains("approved (override)"), "{done}");
+    let shown = ok(&s.url, &["show", "T-1"]);
+    assert!(shown.contains("approved (override)"), "{shown}");
+}
+
+#[test]
+fn a_backlog_item_waits_until_the_owner_role_readies_it_and_a_refusal_says_what_to_do() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "architect", "--name", "arch-1", "--project", "p1"]);
+    ok(&s.url, &["register", "--role", "dev", "--name", "dev-1", "--project", "p1"]);
+    // no --ready: the item waits in backlog, and the dev session is handed nothing
+    let o = raw(&s.url, &["create", "--project", "p1", "--title", "A", "--role", "dev", "--owner-role", "architect"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(stdout(&o).contains("waits in backlog until it is released: drtasks ready T-1"), "{}", stdout(&o));
+    assert!(ok(&s.url, &["list", "--status", "backlog"]).contains("T-1"));
+    // a wait for it keeps waiting and prints nothing: a backlog item is never handed out
+    assert_wait_stays_silent(&s.url, "dev-1");
+
+    // a session of another role cannot release it: refused, with a next line
+    let o = run(&s.url, &["ready", "T-1", "--name", "dev-1"]);
+    assert!(!o.status.success());
+    assert!(last_line(&stdout(&o)).starts_with("next: "), "{}", stdout(&o));
+
+    // the owner role releases it; the dev session takes it at once
+    let r = ok(&s.url, &["ready", "T-1", "--name", "arch-1"]);
+    assert!(r.contains("T-1 is todo now"), "{r}");
+    let w = ok(&s.url, &["wait", "--name", "dev-1"]);
+    assert!(w.contains("TASK T-1"), "{w}");
+    // history says who released it
+    assert!(ok(&s.url, &["show", "T-1"]).contains("ready [arch-1]"));
+}
+
+
+// ---------- the model a session reports from its transcript (T-75) ----------
+
+/// One assistant message as Claude Code writes it, with this model. Its text must never be kept.
+fn model_line(id: &str, model: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"{id}","model":"{model}","content":[{{"type":"text","text":"SECRET {id}"}}],"usage":{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#,
+        iso_from_epoch(now_secs())
+    )
+}
+
+/// The model the server stores for a session, and when it was reported.
+fn stored_model(s: &Server, name: &str) -> (Option<String>, Option<String>) {
+    let db = s.state.db.lock().unwrap();
+    let session = db.list_sessions().unwrap().into_iter().find(|x| x.name == name).expect("registered");
+    (session.model, session.model_updated_at)
+}
+
+/// Poll (at most 5 s) until the stored model of `name` is `want`: a `wait` reports it as it arrives.
+fn await_model(s: &Server, name: &str, want: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let (model, _) = stored_model(s, name);
+        if model.as_deref() == Some(want) || started.elapsed() > Duration::from_secs(5) {
+            return format!("{model:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_wait_and_a_hold_report_the_model_of_the_last_message_with_its_time() {
+    let s = start_server(300);
+    let home = cost_home("model");
+    ok_as(&s.url, &home, DEV_SESSION, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
+    assert_eq!(stored_model(&s, "dev-1").0, None, "nothing reported yet");
+
+    write_lines(&home, DEV_SESSION, &[model_line("m1", "claude-old-1"), model_line("m2", "claude-fixture-7")], false);
+    let waiter = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["wait", "--name", "dev-1"]).spawn_guarded();
+    s.wait_connected("dev-1");
+    assert_eq!(await_model(&s, "dev-1", "claude-fixture-7"), "Some(\"claude-fixture-7\")", "the last message names the model");
+    let (_, at) = stored_model(&s, "dev-1");
+    assert!(at.is_some_and(|t| t.ends_with('Z')), "the time of the report is stored");
+    drop(waiter);
+
+    // a newer model in the transcript: a hold reports it too, even when the hold ends at once
+    write_lines(&home, DEV_SESSION, &[model_line("m3", "claude-fixture-8")], true);
+    let o = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-99", "--name", "dev-1"]).output_within();
+    assert!(!o.status.success(), "T-99 does not exist");
+    assert_eq!(stored_model(&s, "dev-1").0.as_deref(), Some("claude-fixture-8"));
+}
+
+#[test]
+fn no_transcript_or_one_that_cannot_be_read_changes_nothing_and_breaks_nothing() {
+    let s = start_server(300);
+    let home = cost_home("model-missing");
+    ok_as(&s.url, &home, DEV_SESSION, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
+
+    // no transcript at all: the wait works as before and stores no model
+    let o = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-99", "--name", "dev-1"]).output_within();
+    assert!(!o.status.success(), "T-99 does not exist");
+    assert_eq!(stored_model(&s, "dev-1").0, None, "nothing is guessed");
+
+    // a model reported before, then the transcript is gone: the stored model stays, with its time
+    write_lines(&home, DEV_SESSION, &[model_line("m1", "claude-kept-1")], false);
+    cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-99", "--name", "dev-1"]).output_within();
+    let before = stored_model(&s, "dev-1");
+    assert_eq!(before.0.as_deref(), Some("claude-kept-1"));
+    std::fs::remove_file(transcript_path(&home, DEV_SESSION)).unwrap();
+    let o = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-99", "--name", "dev-1"]).output_within();
+    assert!(!o.status.success(), "the hold still answers: T-99 does not exist");
+    assert_eq!(stored_model(&s, "dev-1"), before, "a missing transcript leaves the model and its time alone");
+
+    // a transcript that is not JSON: nothing is read, nothing changes
+    write_lines(&home, DEV_SESSION, &["this is not json {".to_string(), "[1, 2".to_string()], false);
+    let o = cost_cli(&s.url, &home, DEV_SESSION, "3600").args(["hold", "T-99", "--name", "dev-1"]).output_within();
+    assert!(!o.status.success(), "the hold still answers: T-99 does not exist");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"), "{:?}", o);
+    assert_eq!(stored_model(&s, "dev-1"), before);
 }

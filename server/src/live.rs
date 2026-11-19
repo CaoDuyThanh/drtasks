@@ -146,6 +146,14 @@ impl LiveSessions {
         lock(&self.waiting).keys().cloned().collect()
     }
 
+    /// The sessions with an open `wait` or `hold`: reachable, whether free to take work or busy
+    /// with other work.
+    pub fn connected(&self) -> HashSet<String> {
+        let mut all: HashSet<String> = lock(&self.waiting).keys().cloned().collect();
+        all.extend(lock(&self.holding).keys().cloned());
+        all
+    }
+
     /// Hand a ping to the open `hold` of `name` on `task`. False when `name` has no open `hold`:
     /// the ping is then not delivered and is not kept for a later hold.
     pub fn deliver_ping(&self, name: &str, task: &str) -> bool {

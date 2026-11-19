@@ -1,6 +1,8 @@
 //! Search: SQLite FTS5 for words, phrases and prefixes over everything written about an item
 //! (migration 10, kept in sync by triggers), a regex evaluated in Rust, and the filters.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 fn item(title: &str, description: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), description: description.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), description: description.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
 }
 
 fn tmp_path(tag: &str) -> PathBuf {
@@ -271,9 +273,9 @@ fn what_is_written_later_is_found_too() {
 #[test]
 fn a_cancel_reason_and_a_note_are_found_including_for_the_items_a_container_takes_along() {
     let (mut db, path) = setup("sync-cancel");
-    let e = db.create_task(NewTask { project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() }).unwrap();
-    let f = db.create_task(NewTask { project: "p1".into(), title: "F".into(), kind: Some("feature".into()), parent: Some(e.id.clone()), ..Default::default() }).unwrap();
-    let s = db.create_task(NewTask { project: "p1".into(), title: "S".into(), kind: Some("story".into()), parent: Some(f.id.clone()), ..Default::default() }).unwrap();
+    let e = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() }).unwrap();
+    let f = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "F".into(), kind: Some("feature".into()), parent: Some(e.id.clone()), ..Default::default() }).unwrap();
+    let s = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "S".into(), kind: Some("story".into()), parent: Some(f.id.clone()), ..Default::default() }).unwrap();
     let mut w = item("Worker", "");
     w.parent = Some(s.id.clone());
     let w = db.create_task(w).unwrap();
@@ -312,14 +314,14 @@ fn a_database_made_by_migration_9_is_indexed_by_migration_10_and_keeps_its_data(
              DROP TABLE task_search; ALTER TABLE tasks DROP COLUMN issue;",
         )
         .unwrap();
-        for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 9).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14, "migrations 10 to 14 ran");
+    assert_eq!(version, 19, "migrations 10 to 18 ran");
     for (word, id, field) in [("okapi", "T-1", "title"), ("capybara", "T-1", "description"), ("tapir", "T-1", "progress"), ("ocelot", "T-1", "feedback")] {
         assert_eq!(hit(&db.search(&text(word)).unwrap(), id).field.as_deref(), Some(field), "{word}");
     }
@@ -409,9 +411,9 @@ fn text_and_a_regex_cannot_be_combined() {
 /// Seven items with different attributes, for the filters.
 fn variety(db: &mut Db) -> Vec<String> {
     let mut mk = |new: NewTask| db.create_task(new).unwrap().id;
-    let epic = mk(NewTask { project: "p1".into(), title: "Epic".into(), kind: Some("epic".into()), ..Default::default() });
-    let feature = mk(NewTask { project: "p1".into(), title: "Feature".into(), kind: Some("feature".into()), parent: Some(epic.clone()), ..Default::default() });
-    let story = mk(NewTask { project: "p1".into(), title: "Story".into(), kind: Some("story".into()), parent: Some(feature.clone()), ..Default::default() });
+    let epic = mk(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "Epic".into(), kind: Some("epic".into()), ..Default::default() });
+    let feature = mk(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "Feature".into(), kind: Some("feature".into()), parent: Some(epic.clone()), ..Default::default() });
+    let story = mk(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "Story".into(), kind: Some("story".into()), parent: Some(feature.clone()), ..Default::default() });
     let mut a = item("Alpha", "common");
     a.parent = Some(story.clone());
     a.tags = Some(vec!["ui".into(), "urgent".into()]);
@@ -667,7 +669,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -680,7 +682,7 @@ async fn seeded() -> axum::Router {
         ("Fix the form", "the form loses focus; <script>alert(1)</script>", json!(["ui", "a11y"])),
         ("Other", "migration of users", json!(["backend"])),
     ] {
-        let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": title, "description": description, "assignee_role": "dev", "points": 2.0, "tags": tags}))).await;
+        let (s, v) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": title, "description": description, "assignee_role": "dev", "points": 2.0, "tags": tags}))).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
     }
     app

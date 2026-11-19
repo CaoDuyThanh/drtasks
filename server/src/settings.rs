@@ -16,6 +16,12 @@
 //!   agent is limited, before the pin is dropped.
 //! - `DRTASKS_LIMIT_DEFAULT_SECS` (default 3600): how long a session is limited when the end of its
 //!   limit is not known.
+//! - `DRTASKS_REVIEW_WAIT_SECS` (default 1800, 0 = off): how long a review may stay in review with no
+//!   reachable reviewer before the owner role is told with a note.
+//! - `DRTASKS_REVIEW_TIMER_RESET` (default 1): 1 = a reviewer that connects stops that timer and a
+//!   drop starts it again from zero; 0 = the timer is never reset once it runs.
+//! - `DRTASKS_REVIEW_OVERRIDE` (default 1): 1 = the owner role may decide a review it does not hold,
+//!   with `--override` and a comment; 0 = only the reviewer that holds a review decides it.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PingSettings {
@@ -126,5 +132,108 @@ impl LimitSettings {
             pin_wait_secs: number(&get, "DRTASKS_PIN_WAIT_SECS")?.unwrap_or(d.pin_wait_secs),
             default_secs: number(&get, "DRTASKS_LIMIT_DEFAULT_SECS")?.unwrap_or(d.default_secs),
         })
+    }
+}
+
+/// How long a Codex session stays reachable after its last heartbeat (DRTASKS_CODEX_HEARTBEAT_SECS).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodexSettings {
+    /// Seconds after the last heartbeat of the host bridge that the session still counts as reachable.
+    pub heartbeat_timeout_secs: f64,
+}
+
+impl Default for CodexSettings {
+    fn default() -> Self {
+        CodexSettings { heartbeat_timeout_secs: 30.0 }
+    }
+}
+
+impl CodexSettings {
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<CodexSettings, String> {
+        let d = CodexSettings::default();
+        let heartbeat_timeout_secs = match get("DRTASKS_CODEX_HEARTBEAT_SECS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => d.heartbeat_timeout_secs,
+            Some(v) => match v.parse::<f64>() {
+                Ok(n) if n.is_finite() && n > 0.0 && n <= 3600.0 => n,
+                _ => return Err("DRTASKS_CODEX_HEARTBEAT_SECS must be a number of seconds above 0 and at most 3600".to_string()),
+            },
+        };
+        Ok(CodexSettings { heartbeat_timeout_secs })
+    }
+}
+
+/// The rules for a review that no reviewer can take (see the README, "Reviewer availability").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReviewSettings {
+    /// Seconds a review may wait with no reachable reviewer before the owner role is told. 0: off.
+    pub wait_secs: i64,
+    /// Whether a reviewer that connects stops the timer (a drop then starts it from zero).
+    pub timer_reset: bool,
+    /// Whether the owner role may decide a review it does not hold, with `--override` (DRTASKS_REVIEW_OVERRIDE).
+    pub override_allowed: bool,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: true }
+    }
+}
+
+impl ReviewSettings {
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<ReviewSettings, String> {
+        let d = ReviewSettings::default();
+        let wait_secs = match get("DRTASKS_REVIEW_WAIT_SECS").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => d.wait_secs,
+            Some(v) => match v.parse::<i64>() {
+                Ok(n) if n >= 0 => n,
+                _ => return Err("DRTASKS_REVIEW_WAIT_SECS must be a whole number of seconds, 0 or more".to_string()),
+            },
+        };
+        let timer_reset = match get("DRTASKS_REVIEW_TIMER_RESET").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => d.timer_reset,
+            Some(v) if v == "1" => true,
+            Some(v) if v == "0" => false,
+            Some(_) => return Err("DRTASKS_REVIEW_TIMER_RESET must be 0 or 1".to_string()),
+        };
+        let override_allowed = match get("DRTASKS_REVIEW_OVERRIDE").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => d.override_allowed,
+            Some(v) if v == "1" => true,
+            Some(v) if v == "0" => false,
+            Some(_) => return Err("DRTASKS_REVIEW_OVERRIDE must be 0 or 1".to_string()),
+        };
+        Ok(ReviewSettings { wait_secs, timer_reset, override_allowed })
+    }
+}
+
+/// Plain unit tests of the settings parsing (T-80): no server, no process.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> + 'static {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_review_settings_are_read_from_the_environment_with_their_defaults() {
+        let none = |_: &str| None::<String>;
+        assert_eq!(ReviewSettings::from_env(none).unwrap(), ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: true });
+        assert_eq!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "0")])).unwrap().wait_secs, 0);
+        let s = ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "90"), ("DRTASKS_REVIEW_TIMER_RESET", "0")])).unwrap();
+        assert_eq!(s, ReviewSettings { wait_secs: 90, timer_reset: false, override_allowed: true });
+        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "-1")])).is_err());
+        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "soon")])).is_err());
+        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_TIMER_RESET", "yes")])).is_err());
+    }
+
+    #[test]
+    fn the_codex_heartbeat_timeout_is_read_from_the_environment() {
+        assert_eq!(CodexSettings::from_env(|_| None).unwrap().heartbeat_timeout_secs, 30.0);
+        let s = CodexSettings::from_env(env(&[("DRTASKS_CODEX_HEARTBEAT_SECS", "12.5")])).unwrap();
+        assert_eq!(s.heartbeat_timeout_secs, 12.5);
+        for bad in ["0", "-3", "soon", "9999"] {
+            let r = CodexSettings::from_env(|k| (k == "DRTASKS_CODEX_HEARTBEAT_SECS").then(|| bad.to_string()));
+            assert!(r.is_err(), "{bad} is refused");
+        }
     }
 }

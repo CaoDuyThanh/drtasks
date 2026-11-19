@@ -3,10 +3,13 @@
 
 use drtasks_server::app::{router, AppState};
 use drtasks_server::db::Db;
+
+mod common;
+use common::{CommandWithin, Spawned};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +40,19 @@ fn start_server() -> String {
     start_server_with(TOKEN)
 }
 
+/// The arguments of a command: a `create` that names neither an owner nor a session gets the owner
+/// `architect` (since T-53 an item needs one).
+fn with_owner<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = args.to_vec();
+    if args.first() == Some(&"create") && !args.iter().any(|a| *a == "--owner-role" || *a == "--name") {
+        v.extend(["--owner-role", "architect"]);
+    }
+    if args.first() == Some(&"create") && !args.iter().any(|a| *a == "--ready") {
+        v.push("--ready");
+    }
+    v
+}
+
 /// The ordinary CLI (for `wait`, which has no MCP tool).
 fn cli(url: &str, args: &[&str]) -> String {
     let o = Command::new(env!("CARGO_BIN_EXE_drtasks"))
@@ -46,9 +62,8 @@ fn cli(url: &str, args: &[&str]) -> String {
         .env("DRTASKS_URL", url)
         .env("DRTASKS_TOKEN", TOKEN)
         .env("DRTASKS_WAIT_SECS", "1")
-        .args(args)
-        .output()
-        .unwrap();
+        .args(with_owner(args))
+        .output_within();
     assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
@@ -59,7 +74,7 @@ fn last_line(s: &str) -> &str {
 
 /// A running `drtasks mcp`.
 struct Mcp {
-    child: Child,
+    child: Spawned,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     /// every line the server wrote to stdout
@@ -79,7 +94,7 @@ fn spawn_with(url: &str, token: &str, path: Option<&str>) -> Mcp {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_guarded();
     let stdin = child.stdin.take();
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -180,7 +195,7 @@ impl Mcp {
     /// Close stdin and wait for the server to exit: (stdout lines, stderr, exit success).
     fn finish(mut self) -> (Vec<String>, String, bool) {
         drop(self.stdin.take());
-        let status = self.child.wait().unwrap();
+        let status = self.child.wait_within();
         std::thread::sleep(Duration::from_millis(100));
         let seen = self.seen.lock().unwrap().clone();
         let stderr = self.stderr.lock().unwrap().clone();
@@ -195,8 +210,9 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 26] = [
+const ALL_TOOLS: [&str; 28] = [
     "drtasks_register",
+    "drtasks_sessions_set",
     "drtasks_start",
     "drtasks_complete",
     "drtasks_release",
@@ -222,6 +238,7 @@ const ALL_TOOLS: [&str; 26] = [
     "drtasks_sessions",
     "drtasks_tags",
     "drtasks_rename",
+    "drtasks_ready",
 ];
 
 // ---------- initialize and tools/list ----------
@@ -327,7 +344,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     let desc = "make it\nwith `code` and \"quotes\" ✓\n- a list";
     let r = m.ok(
         "drtasks_create",
-        json!({"project": "p1", "title": "Build it", "role": "dev", "points": 3, "description": desc,
+        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Build it", "role": "dev", "points": 3, "description": desc,
                "acceptance": "1. it works", "reviewer_role": "reviewer", "tags": ["backend", "area:x"], "priority": 2}),
     );
     assert!(r.contains("created T-1 (role dev, project p1): Build it"), "{r}");
@@ -367,7 +384,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     // changing
     let r = m.ok("drtasks_tag", json!({"id": "T-1", "changes": ["+ui", "-backend"]}));
     assert!(r.contains("T-1 tags: area:x, ui"), "{r}");
-    let r = m.ok("drtasks_create", json!({"project": "p1", "title": "Second", "role": "dev", "depends_on": ["T-1"]}));
+    let r = m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Second", "role": "dev", "depends_on": ["T-1"]}));
     assert!(r.contains("created T-2"), "{r}");
     m.ok("drtasks_depend", json!({"id": "T-2", "changes": ["-T-1"]}));
     let r = m.ok("drtasks_assign", json!({"id": "T-2", "agent": "dev-1", "priority": -3}));
@@ -388,7 +405,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     assert!(w.contains("TASK T-2"), "{w}");
     let r = m.ok("drtasks_release", json!({"id": "T-2", "name": "dev-1"}));
     assert!(r.contains("released T-2"), "{r}");
-    m.ok("drtasks_create", json!({"project": "p1", "title": "Reviewed", "role": "dev", "reviewer_role": "reviewer"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Reviewed", "role": "dev", "reviewer_role": "reviewer"}));
     let w = cli(&url, &["wait", "--name", "dev-1"]);
     assert!(w.contains("TASK T-2") || w.contains("TASK T-3"), "{w}");
     let (seen, stderr, _) = m.finish();
@@ -403,7 +420,7 @@ fn start_without_branch_and_folder_uses_the_server_folder_and_release_review_wor
     m.initialize();
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
     m.ok("drtasks_register", json!({"role": "reviewer", "project": "p1", "name": "rev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev", "reviewer_role": "reviewer"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev", "reviewer_role": "reviewer"}));
     cli(&url, &["wait", "--name", "dev-1"]);
     let r = m.ok("drtasks_start", json!({"id": "T-1", "name": "dev-1"}));
     assert!(r.contains("started T-1 on branch "), "{r}");
@@ -419,7 +436,7 @@ fn results_are_the_cli_output_word_for_word() {
     let mut m = spawn(&url);
     m.initialize();
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev", "tags": ["x"]}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev", "tags": ["x"]}));
     for (tool, args, cli_args) in [
         ("drtasks_show", json!({"id": "T-1"}), vec!["show", "T-1"]),
         ("drtasks_list", json!({"project": "p1"}), vec!["list", "--project", "p1"]),
@@ -441,7 +458,7 @@ fn errors_are_tool_errors_with_the_plain_message_and_a_next_line() {
     let mut m = spawn(&url);
     m.initialize();
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
 
     // validated like the CLI validates
     let t = m.fails("drtasks_start", json!({"id": "banana", "name": "dev-1"}));
@@ -461,11 +478,11 @@ fn errors_are_tool_errors_with_the_plain_message_and_a_next_line() {
     assert!(t.contains("note") && t.contains("string"), "{t}");
     let t = m.fails("drtasks_show", json!({"id": "T-1", "extra": 1}));
     assert!(t.contains("unknown argument 'extra'"), "{t}");
-    let t = m.fails("drtasks_create", json!({"project": "p1", "title": "x", "role": "dev", "description": "-"}));
+    let t = m.fails("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "role": "dev", "description": "-"}));
     assert!(t.contains("stdin"), "text from stdin is not available over MCP: {t}");
-    let t = m.fails("drtasks_create", json!({"project": "p1", "title": "x", "role": "dev", "points": "three"}));
+    let t = m.fails("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "role": "dev", "points": "three"}));
     assert!(t.contains("points") && t.contains("number"), "{t}");
-    let t = m.fails("drtasks_create", json!({"project": "p1", "title": "x", "role": "dev", "kind": "saga"}));
+    let t = m.fails("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "x", "role": "dev", "kind": "saga"}));
     assert!(t.contains("kind"), "{t}");
     let t = m.fails("drtasks_tag", json!({"id": "T-1", "changes": "+ui"}));
     assert!(t.contains("changes") && t.contains("array"), "{t}");
@@ -480,14 +497,14 @@ fn a_note_that_starts_with_a_dash_is_text_not_a_flag() {
     let mut m = spawn(&url);
     m.initialize();
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
     cli(&url, &["wait", "--name", "dev-1"]);
     m.ok("drtasks_start", json!({"id": "T-1", "name": "dev-1"}));
     m.ok("drtasks_progress", json!({"id": "T-1", "name": "dev-1", "note": "--name=evil -x\n- list"}));
     let shown = m.ok("drtasks_show", json!({"id": "T-1"}));
     assert!(shown.contains("--name=evil -x"), "{shown}");
     // a title or comment may start with a dash, a name may too without becoming a flag
-    m.ok("drtasks_create", json!({"project": "p1", "title": "-leading dash", "role": "dev", "priority": -2}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "-leading dash", "role": "dev", "priority": -2}));
     assert!(m.ok("drtasks_list", json!({})).contains("-leading dash"));
 }
 
@@ -551,7 +568,7 @@ fn the_token_never_appears_in_any_output_and_stdout_is_only_protocol() {
     let init_list = m.request("tools/list", json!({}));
     assert!(!init_list.to_string().contains(SECRET));
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
     m.ok("drtasks_list", json!({}));
     m.ok("drtasks_sessions", json!({}));
     m.fails("drtasks_show", json!({"id": "T-77"}));
@@ -590,12 +607,12 @@ fn without_a_token_the_tool_says_where_to_put_it_and_the_server_still_answers() 
     let mut c = Command::new(env!("CARGO_BIN_EXE_drtasks"));
     c.env_clear().env("HOME", "/nonexistent-home").env("PATH", "/usr/bin:/bin").arg("mcp")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    let mut child = c.spawn_guarded();
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#).unwrap();
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"drtasks_tags","arguments":{{}}}}}}"#).unwrap();
     drop(stdin);
-    let o = child.wait_with_output().unwrap();
+    let o = child.output_within();
     let lines: Vec<Value> = String::from_utf8(o.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1]["result"]["isError"], json!(true));
@@ -666,12 +683,12 @@ fn cancel_is_a_tool_with_a_required_reason_and_prints_what_the_cli_prints() {
     assert!(required.contains(&"id") && required.contains(&"reason"), "{required:?}");
     assert!(!required.contains(&"name"), "{required:?}");
     assert_eq!(cancel["annotations"]["readOnlyHint"], false);
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev"}));
     let r = m.ok("drtasks_cancel", json!({"id": "T-1", "reason": "Dropped.\n\nSee the **design**."}));
     assert!(r.contains("T-1 cancelled") && last_line(&r).starts_with("next: "), "{r}");
     // word for word what the command prints (the two items differ only in their id)
-    m.ok("drtasks_create", json!({"project": "p1", "title": "C", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "role": "dev"}));
     let via_tool = m.ok("drtasks_cancel", json!({"id": "T-2", "reason": "Dropped."}));
     let via_cli = cli(&url, &["cancel", "T-3", "--reason", "Dropped."]);
     assert_eq!(via_tool.replace("T-2", "T-n").trim_end(), via_cli.replace("T-3", "T-n").trim_end());
@@ -690,8 +707,8 @@ fn note_is_a_tool_with_a_required_text_and_prints_what_the_cli_prints() {
     assert!(required.contains(&"id") && required.contains(&"text"), "{required:?}");
     assert!(!required.contains(&"name"), "{required:?}");
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev", "agent": "dev-1"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev", "agent": "dev-1"}));
     cli(&url, &["wait", "--name", "dev-1"]);
     m.ok("drtasks_start", json!({"id": "T-1", "name": "dev-1"}));
     let via_tool = m.ok("drtasks_note", json!({"id": "T-1", "text": "Hello **there**"}));
@@ -716,8 +733,8 @@ fn search_is_a_read_only_tool_with_the_cli_parameters_and_prints_what_the_cli_pr
         assert!(props.contains_key(key), "missing {key}: {:?}", props.keys().collect::<Vec<_>>());
     }
     assert!(search["inputSchema"].get("required").map_or(true, |r| r.as_array().unwrap().is_empty()), "no argument is required");
-    m.ok("drtasks_create", json!({"project": "p1", "title": "Plan the migration", "role": "dev", "description": "move the database", "tags": ["backend"]}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "Other", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Plan the migration", "role": "dev", "description": "move the database", "tags": ["backend"]}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Other", "role": "dev"}));
     let via_tool = m.ok("drtasks_search", json!({"text": "database", "tags": ["backend"], "limit": 5}));
     let via_cli = cli(&url, &["search", "database", "--tag", "backend", "--limit", "5"]);
     assert_eq!(via_tool.trim_end(), via_cli.trim_end());
@@ -748,10 +765,10 @@ fn issue_is_a_tool_and_create_takes_an_issue_and_the_results_are_the_cli_output(
             assert!(by(tool)["inputSchema"]["properties"][key].is_object(), "{tool} {key}");
         }
     }
-    let created = m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev", "issue": "https://github.com/acme/widgets/issues/5"}));
+    let created = m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev", "issue": "https://github.com/acme/widgets/issues/5"}));
     assert!(created.contains("issue: acme/widgets#5"), "{created}");
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "C", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "role": "dev"}));
     // word for word what the command prints (the two items differ only in their id)
     let via_tool = m.ok("drtasks_issue", json!({"id": "T-2", "issue": "https://acme.atlassian.net/browse/PROJ-1"}));
     let via_cli = cli(&url, &["issue", "T-3", "https://acme.atlassian.net/browse/PROJ-1"]);
@@ -779,9 +796,9 @@ fn drtasks_edit_takes_the_cli_options_and_answers_word_for_word() {
     for key in ["title", "description", "acceptance", "points", "role", "reviewer_role", "priority", "kind", "parent", "no_parent", "name"] {
         assert!(edit["inputSchema"]["properties"][key].is_object(), "{key}");
     }
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "S", "kind": "story"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "S", "kind": "story"}));
     // large text goes as an argument
     let big = "word ".repeat(20_000);
     let via_tool = m.ok("drtasks_edit", json!({"id": "T-1", "title": "B", "description": big, "points": 5, "priority": -1}));
@@ -822,8 +839,8 @@ fn attach_attachments_and_detach_are_tools_and_print_what_the_cli_prints() {
     for t in ["drtasks_create", "drtasks_complete"] {
         assert!(by(t)["inputSchema"]["properties"]["attach"].is_object(), "{t} takes attach");
     }
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev"}));
     let dir = std::env::temp_dir().join(format!("drtasks-mcp-attach-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let shot = dir.join("shot.png");
@@ -844,7 +861,7 @@ fn attach_attachments_and_detach_are_tools_and_print_what_the_cli_prints() {
     assert!(dup.contains("already has an attachment named shot.png") && dup.contains("next: "), "{dup}");
     let gone = m.ok("drtasks_detach", json!({"id": "T-1", "name": "second.png"}));
     assert!(gone.contains("removed second.png from T-1"), "{gone}");
-    let created = m.ok("drtasks_create", json!({"project": "p1", "title": "C", "role": "dev", "attach": [shot.to_str().unwrap()]}));
+    let created = m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "C", "role": "dev", "attach": [shot.to_str().unwrap()]}));
     assert!(created.contains("attached shot.png to T-3"), "{created}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -855,8 +872,8 @@ fn drtasks_show_prints_the_cost_line_and_segments_exactly_as_the_cli_does() {
     let mut m = spawn(&url);
     m.initialize();
     m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev"}));
     // an item nobody picked: n/a, said the same way
     let tool = m.ok("drtasks_show", json!({"id": "T-2"}));
     assert!(tool.contains("\ncost: n/a (not picked yet)"), "{tool}");
@@ -880,7 +897,7 @@ fn drtasks_show_says_the_same_about_a_pick_without_a_segment() {
         let mut db = Db::open(&path.to_string_lossy()).unwrap();
         db.register(Some("dev-1"), "p1", "dev").unwrap();
         db.register(Some("rev-1"), "p1", "reviewer").unwrap();
-        db.create_task(NewTask { project: "p1".into(), title: "A".into(), assignee_role: "dev".into(), reviewer_role: Some("reviewer".into()), ..Default::default() }).unwrap();
+        db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "A".into(), assignee_role: "dev".into(), reviewer_role: Some("reviewer".into()), ..Default::default() }).unwrap();
         db.claim_for("dev-1").unwrap();
         db.start("T-1", "dev-1", "m", "/w").unwrap();
         db.complete("T-1", "dev-1", "done").unwrap();
@@ -927,11 +944,10 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
         .env("DRTASKS_TOKEN", TOKEN)
         .env("CLAUDE_CODE_SESSION_ID", "claude-key-1")
         .args(["register", "--role", "dev", "--project", "p1", "--name", "dev-1"])
-        .output()
-        .unwrap();
+        .output_within();
     assert!(o.status.success());
-    m.ok("drtasks_create", json!({"project": "p1", "title": "A", "role": "dev"}));
-    m.ok("drtasks_create", json!({"project": "p1", "title": "B", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "role": "dev"}));
+    m.ok("drtasks_create", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "B", "role": "dev"}));
     cli(&url, &["wait", "--name", "dev-1"]); // picks T-1
     m.ok("drtasks_start", json!({"id": "T-1", "name": "dev-1", "branch": "m", "folder": "/w"}));
     let mut hook = Command::new(env!("CARGO_BIN_EXE_drtasks"))
@@ -941,10 +957,9 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
         .env("DRTASKS_TOKEN", TOKEN)
         .args(["hook", "limit"])
         .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .spawn_guarded();
     hook.stdin.take().unwrap().write_all(br#"{"session_id":"claude-key-1","error":"rate_limit","last_assistant_message":"You've hit your session limit"}"#).unwrap();
-    assert!(hook.wait().unwrap().success());
+    assert!(hook.wait_within().success());
     for id in ["T-1", "T-2"] {
         let from_tool = m.ok("drtasks_show", json!({"id": id}));
         let from_cli = cli(&url, &["show", id]);

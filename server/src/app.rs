@@ -76,7 +76,7 @@ impl AppState {
     /// holder (a holder without an open `hold` simply does not receive it). Returns how many pings
     /// were sent. The database lock is held only inside this synchronous function.
     pub fn ping_tick(&self) -> usize {
-        let (due, stalled, limits_changed) = {
+        let (due, stalled, limits_changed, reviews) = {
             let mut db = self.db();
             let limits = match db.limits_tick() {
                 Ok(t) => t,
@@ -93,15 +93,23 @@ impl AppState {
                     return 0;
                 }
             };
+            // the owner of a review that nobody takes is told (DRTASKS_REVIEW_WAIT_SECS)
+            let reviews = match db.review_tick() {
+                Ok(notices) => notices,
+                Err(e) => {
+                    eprintln!("review check failed: {e}");
+                    Vec::new()
+                }
+            };
             let stalled = db.list_tasks(None, Some("stalled")).map(|t| t.len()).unwrap_or(0);
-            (due, stalled, limits_changed)
+            (due, stalled, limits_changed, reviews)
         };
         for ping in &due {
             self.live.deliver_ping(&ping.holder, &ping.task);
         }
         let stalled_changed = self.stalled_seen.swap(stalled, Ordering::Relaxed) != stalled;
-        if limits_changed {
-            self.wake_waiters(); // a recovered session's wait looks at the queue again
+        if limits_changed || !reviews.is_empty() {
+            self.wake_waiters(); // a recovered session's wait looks at the queue; an owner has a note
         } else if !due.is_empty() {
             self.wake_waiters(); // the open holds look for their ping
         } else if stalled_changed {
@@ -226,6 +234,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/:id/review-start", post(review_start_task))
         .route("/tasks/:id/release-review", post(release_review_task))
         .route("/tasks/:id/cancel", post(cancel_task))
+        .route("/tasks/:id/ready", post(ready_task))
         .route("/tasks/:id/note", post(note_task))
         .route("/tasks/:id/issue", post(issue_task))
         .route("/tasks/:id/segments", get(list_segments))
@@ -237,8 +246,10 @@ pub fn router(state: AppState) -> Router {
         .route("/search", get(search_tasks))
         .route("/tags", get(list_tags))
         .route("/sessions", get(sessions))
+        .route("/codex/heartbeat", post(codex_heartbeat))
         .route("/limits", post(report_limit))
         .route("/sessions/:name/display", post(set_display))
+        .route("/sessions/:name/values", post(set_values))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -263,6 +274,14 @@ struct RegisterReq {
     /// Take the name over from another live session with a different key.
     #[serde(default)]
     takeover: bool,
+    /// The Codex thread the session works in (`register --codex-thread`).
+    #[serde(default)]
+    codex_thread: Option<String>,
+    /// The model and the reasoning effort of the session (`register --model`, `--effort`).
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 async fn register(
@@ -277,6 +296,9 @@ async fn register(
             session_key: req.session_key,
             display_name: req.display_name,
             takeover: req.takeover,
+            codex_thread: req.codex_thread,
+            model: req.model,
+            effort: req.effort,
         },
     )?;
     // a taken-over session's open wait notices the new key and ends
@@ -299,6 +321,60 @@ async fn register(
         body["notes"] = notes_json(&notes);
     }
     Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+struct CodexBeatReq {
+    name: String,
+    #[serde(default)]
+    session_key: Option<String>,
+}
+
+/// The host bridge reports that it can reach the Codex thread of `name`: the session is reachable
+/// until the heartbeat timeout passes without another heartbeat.
+async fn codex_heartbeat(
+    State(s): State<AppState>,
+    Json(req): Json<CodexBeatReq>,
+) -> ApiResult<Json<Value>> {
+    let (session, timeout) = {
+        let mut db = s.db();
+        let session = db.codex_heartbeat(&req.name, req.session_key.as_deref())?;
+        (session, db.codex_settings().heartbeat_timeout_secs)
+    };
+    s.bump(); // the UI shows the reachability at once
+    Ok(Json(json!({
+        "name": session.name,
+        "codex_thread": session.codex_thread,
+        "reachable": session.codex_reachable,
+        "heartbeat_timeout_secs": timeout,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ValuesReq {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    session_key: Option<String>,
+}
+
+/// `sessions set`: the model and/or the effort of a session, each with the time it was set.
+async fn set_values(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<ValuesReq>,
+) -> ApiResult<Json<Value>> {
+    let session = s.db().set_values(&name, req.model.as_deref(), req.effort.as_deref(), req.session_key.as_deref())?;
+    s.bump(); // the UI shows the new values at once
+    Ok(Json(json!({
+        "name": session.name,
+        "model": session.model,
+        "model_updated_at": session.model_updated_at,
+        "effort": session.effort,
+        "effort_updated_at": session.effort_updated_at,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -326,10 +402,23 @@ struct HoldQuery {
     task: String,
     #[serde(default)]
     session_key: Option<String>,
+    /// The model the session reports from its own transcript (see `report_model`); absent when it cannot be read.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 /// How long one `hold` request may stay open at most.
 const HOLD_MAX: Duration = Duration::from_secs(24 * 3600);
+
+/// The model a session reports on `wait` and `hold`, read from its Claude transcript by the CLI. Only a
+/// name the server accepts is stored (see `Db::set_values`): an absent, empty or invalid one leaves the
+/// stored model alone, and it never fails the request.
+fn report_model(s: &AppState, name: &str, model: Option<&str>, session_key: Option<&str>) {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else { return };
+    if s.db().set_values(name, Some(model), None, session_key).is_ok() {
+        s.bump(); // the agents and the sessions show it at once
+    }
+}
 
 /// The heartbeat of a session that works an item: a silent long connection. It ends by itself,
 /// with one JSON answer saying why (`completed`, `released`, `not_held`, `timeout`), when the item
@@ -337,6 +426,7 @@ const HOLD_MAX: Duration = Duration::from_secs(24 * 3600);
 /// whether the agent still works on it (the agent answers with `drtasks progress`). The silent
 /// ticks of an open hold are not an agent response: they only prove that the process lives.
 async fn hold(State(s): State<AppState>, Query(q): Query<HoldQuery>) -> ApiResult<Json<Value>> {
+    report_model(&s, &q.name, q.model.as_deref(), q.session_key.as_deref());
     let first = {
         let db = s.db();
         db.check_session_key(&q.name, q.session_key.as_deref())?;
@@ -425,6 +515,9 @@ struct WaitQuery {
     name: String,
     #[serde(default)]
     session_key: Option<String>,
+    /// The model the session reports from its own transcript (see `report_model`); absent when it cannot be read.
+    #[serde(default)]
+    model: Option<String>,
     /// Ask for a window shorter than the server's (never longer; 0 or absent is the server's own):
     /// the CLI ends an idle wait at a moment of its own choosing this way, without abandoning a
     /// connection the server may already be handing a task or a note to.
@@ -437,6 +530,7 @@ async fn wait(
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<Json<Value>> {
     s.db().check_session_key(&q.name, q.session_key.as_deref())?; // 404 / 409 before listening
+    report_model(&s, &q.name, q.model.as_deref(), q.session_key.as_deref());
     let _listening = s.live.wait_guard(&q.name);
     let window = match q.secs {
         Some(secs) if secs > 0 => s.wait_timeout.min(Duration::from_secs(secs)),
@@ -544,6 +638,7 @@ fn filters_from(pairs: &[(String, String)], include_cancelled: bool) -> Result<S
         status: first("status"),
         kind: first("kind"),
         role: first("role"),
+        owner_role: first("owner_role"),
         agent: first("agent"),
         holder: first("holder"),
         reviewer: first("reviewer"),
@@ -617,6 +712,9 @@ struct AssignReq {
     /// absent = unchanged, `null` = any reviewer session, a string = pin the review to that session
     #[serde(default, deserialize_with = "present")]
     reviewer_agent: Option<Option<String>>,
+    /// The session that reassigns a waiting review (the owner role); absent = the person.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 /// Pin changes, priority changes and reviewer changes alter what a waiting session may receive,
@@ -633,6 +731,7 @@ async fn assign_task(
             priority: req.priority,
             reviewer_role: req.reviewer_role,
             reviewer_agent: req.reviewer_agent,
+            by: req.name,
         },
     )?;
     s.wake_waiters();
@@ -787,6 +886,9 @@ struct ApproveReq {
     comment: Option<String>,
     /// The reviewer deciding its review. Without a name the call is the architect's override.
     name: Option<String>,
+    /// `--override`: the owner role decides a review it does not hold (needs a comment; see DRTASKS_REVIEW_OVERRIDE).
+    #[serde(default, rename = "override")]
+    override_review: bool,
     /// The session's token counts at this moment, read by the CLI from its own transcript.
     #[serde(default)]
     usage: Option<UsageReport>,
@@ -805,7 +907,7 @@ async fn approve_task(
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
     apply_usage(&s, &id, req.name.as_deref(), req.usage.as_ref());
-    let task = s.db().approve_as(&id, req.name.as_deref(), req.comment.as_deref())?;
+    let task = s.db().approve_as_with(&id, req.name.as_deref(), req.comment.as_deref(), req.override_review)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
 }
@@ -816,6 +918,9 @@ struct RejectReq {
     /// The reviewer deciding its review. Without a name the call is the architect's override.
     #[serde(default)]
     name: Option<String>,
+    /// `--override`: the owner role decides a review it does not hold (needs a comment; see DRTASKS_REVIEW_OVERRIDE).
+    #[serde(default, rename = "override")]
+    override_review: bool,
     /// The session's token counts at this moment, read by the CLI from its own transcript.
     #[serde(default)]
     usage: Option<UsageReport>,
@@ -827,7 +932,7 @@ async fn reject_task(
     Json(req): Json<RejectReq>,
 ) -> ApiResult<Json<Value>> {
     apply_usage(&s, &id, req.name.as_deref(), req.usage.as_ref());
-    let task = s.db().reject_as(&id, req.name.as_deref(), &req.comment)?;
+    let task = s.db().reject_as_with(&id, req.name.as_deref(), &req.comment, req.override_review)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
 }
@@ -1146,10 +1251,36 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
                 "display_name": sess.display_name,
                 "last_seen": sess.last_seen,
                 "limited_until": sess.limited_until,
+                "codex_thread": sess.codex_thread,
+                "codex_reachable": sess.codex_reachable,
+                "model": sess.model,
+                "model_updated_at": sess.model_updated_at,
+                "model_stale": sess.model_stale,
+                "effort": sess.effort,
+                "effort_updated_at": sess.effort_updated_at,
+                "effort_stale": sess.effort_stale,
                 "state": state,
                 "held": held.get(&sess.name).cloned().unwrap_or_default(),
             })
         })
         .collect();
     Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize, Default)]
+struct ReadyReq {
+    /// The owner-role session that releases the item; absent = the person.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `backlog` → `todo`: release an item to the sessions of its role (see `Db::ready`).
+async fn ready_task(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReadyReq>,
+) -> ApiResult<Json<Value>> {
+    let task = s.db().ready(&id, req.name.as_deref())?;
+    s.wake_waiters();
+    Ok(Json(json!(task)))
 }

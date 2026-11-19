@@ -42,6 +42,12 @@ async fn main() {
     let limits = drtasks_server::settings::LimitSettings::from_env(|k| std::env::var(k).ok())
         .unwrap_or_else(|e| fail(&e));
     db.set_limit_settings(limits);
+    let review = drtasks_server::settings::ReviewSettings::from_env(|k| std::env::var(k).ok())
+        .unwrap_or_else(|e| fail(&e));
+    db.set_review_settings(review);
+    let codex = drtasks_server::settings::CodexSettings::from_env(|k| std::env::var(k).ok())
+        .unwrap_or_else(|e| fail(&e));
+    db.set_codex_settings(codex);
     let state = AppState::new(db, token, prompts_dir, Duration::from_secs(wait_secs));
     state.spawn_ping_timer(Duration::from_secs(ping.check_secs));
     let app = router(state);

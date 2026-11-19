@@ -1,6 +1,8 @@
 //! Attachments: files and images that belong to an item, stored in the database (migration 12),
 //! typed from their bytes, served inline only when they are images and as a download otherwise.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -15,11 +17,11 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn item(title: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
 }
 
 fn container(kind: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: kind.into(), kind: Some(kind.into()), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: kind.into(), kind: Some(kind.into()), ..Default::default() }
 }
 
 fn tmp_path(tag: &str) -> PathBuf {
@@ -365,14 +367,14 @@ fn a_database_made_by_migration_11_gets_the_tables_and_keeps_its_data() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE work_segments; DROP TABLE attachments; DROP TABLE attachment_blobs;").unwrap();
-        for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 11).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 19);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str(), t.attachments.len()), ("Old item", "in_progress", 0));
     assert_eq!(db.get_task("T-1").unwrap().1.iter().filter(|e| e.kind == "progress").count(), 1);
@@ -380,7 +382,7 @@ fn a_database_made_by_migration_11_gets_the_tables_and_keeps_its_data() {
     assert_eq!(get(&db, "T-1").attachments.len(), 1);
     // and a newer database is still refused, as before
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 15).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 20).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err());
     cleanup(&path);
 }
@@ -437,7 +439,7 @@ async fn raw(app: &axum::Router, method: Method, uri: &str, token: bool, body: V
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let resp = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(Body::from(body)).unwrap())).await.unwrap();
     let status = resp.status();
     let h = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
@@ -553,7 +555,7 @@ async fn only_the_upload_route_takes_a_big_body_and_the_other_routes_keep_their_
     let (s, v) = upload(&app, "T-1", "five-mib.bin", vec![7; 5 * 1024 * 1024]).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let big_title = "x".repeat(3 * 1024 * 1024);
-    let (s, _) = json_call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": big_title, "assignee_role": "dev"}))).await;
+    let (s, _) = json_call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": big_title, "assignee_role": "dev"}))).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "a 3 MiB JSON body is still refused by the other routes");
     // exactly the limit passes, one byte over does not
     let (s, v) = upload(&app, "T-1", "exact.bin", vec![8; 10 * 1024 * 1024]).await;

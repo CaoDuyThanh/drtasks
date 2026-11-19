@@ -145,17 +145,20 @@ impl Client {
     }
 
     /// The heartbeat of a session that works an item; answers when the hold ends.
-    pub fn hold(&self, name: &str, task: &str, key: Option<&str>) -> Result<Value, Error> {
+    pub fn hold(&self, name: &str, task: &str, key: Option<&str>, model: Option<&str>) -> Result<Value, Error> {
         let mut query = vec![("name", name), ("task", task)];
         if let Some(k) = key {
             query.push(("session_key", k));
+        }
+        if let Some(m) = model {
+            query.push(("model", m));
         }
         self.send(&self.hold_agent, "GET", "/api/hold", &query, None)
     }
 
     /// The long poll. Uses the long timeout (server wait + 60 s). `secs` asks for a window shorter than
     /// the server's (an older server ignores it).
-    pub fn wait(&self, name: &str, key: Option<&str>, secs: Option<u64>) -> Result<Value, Error> {
+    pub fn wait(&self, name: &str, key: Option<&str>, secs: Option<u64>, model: Option<&str>) -> Result<Value, Error> {
         let secs_text = secs.map(|n| n.to_string());
         let mut query = vec![("name", name)];
         if let Some(k) = key {
@@ -163,6 +166,9 @@ impl Client {
         }
         if let Some(n) = secs_text.as_deref() {
             query.push(("secs", n));
+        }
+        if let Some(m) = model {
+            query.push(("model", m));
         }
         self.send(&self.wait_agent, "GET", "/api/wait", &query, None)
     }

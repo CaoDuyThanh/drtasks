@@ -1,6 +1,8 @@
 //! T-25: a `wait` or `hold` connection that opens or closes is announced on the UI change stream
 //! (the version counter behind `/ui/events`), debounced so a flurry cannot flood it.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
@@ -43,7 +45,7 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -74,7 +76,7 @@ async fn register(app: &Router, name: &str) {
 fn dev_holding_a_task(s: &AppState) {
     let mut db = s.db.lock().unwrap();
     db.register(Some("dev-1"), "p1", "dev").unwrap();
-    db.create_task(drtasks_types::NewTask {
+    db.create_task(drtasks_types::NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: "A".into(),
         assignee_role: "dev".into(),
@@ -95,7 +97,7 @@ async fn opening_and_closing_a_wait_bumps_the_version() {
 
     let wait = {
         let app = app.clone();
-        tokio::spawn(async move { call(&app, Method::GET, "/api/wait?name=dev-1", None).await })
+        tokio::spawn(common::within(async move { call(&app, Method::GET, "/api/wait?name=dev-1", None).await }))
     };
     let v1 = until(&s, "opening a wait", |v| v > v0).await;
     assert!(s.live.waiting().contains("dev-1"));
@@ -117,7 +119,7 @@ async fn opening_and_closing_a_hold_bumps_the_version() {
 
     let hold = {
         let app = app.clone();
-        tokio::spawn(async move { call(&app, Method::GET, "/api/hold?name=dev-1&task=T-1", None).await })
+        tokio::spawn(common::within(async move { call(&app, Method::GET, "/api/hold?name=dev-1&task=T-1", None).await }))
     };
     let v1 = until(&s, "opening a hold", |v| v > v0).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -209,7 +211,7 @@ async fn an_sse_client_receives_a_change_when_a_session_starts_listening() {
     // a session starts listening: no state-changing route was called
     let waiter = {
         let app = app.clone();
-        tokio::spawn(async move { call(&app, Method::GET, "/api/wait?name=dev-1", None).await })
+        tokio::spawn(common::within(async move { call(&app, Method::GET, "/api/wait?name=dev-1", None).await }))
     };
     read_until(&mut stream, &mut seen, "event: change\ndata: ").await;
     seen.clear();

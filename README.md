@@ -135,19 +135,20 @@ To pin the project or the name:
 Other roles work the same way: `Register to drtasks as role reviewer.` and `Register to drtasks as role architect.` A role is just a word; `prompts/dev.md`, `prompts/reviewer.md` and `prompts/architect.md` ship with the server and any other role gets a generic prompt. See who is there:
 
 ```bash
-drtasks sessions       # state: listening, busy, stalled or idle; what each holds; when last seen
+drtasks sessions       # state: listening, busy, stalled or idle; what each holds; model and effort; when last seen
 ```
 
 ### Roles
 
 - **dev** takes tasks and bugs of its role and project, one at a time, oldest (or highest priority) first, and completes them.
-- **reviewer** takes finished items whose `--reviewer-role` is `reviewer`, checks them against the acceptance criteria and approves or rejects them. It never gets an item it implemented itself.
-- **architect** creates and organises work (epics, features, stories, tasks, bugs), follows it with `list` and `show`, and approves or rejects what has no reviewer role.
+- **reviewer** takes finished items whose reviewer role is `reviewer` (the role set with `--reviewer-role`, which defaults to the item's owner role), checks them against the acceptance criteria and approves or rejects them. It never gets an item it implemented itself.
+- **architect** creates and organises work (epics, features, stories, tasks, bugs), follows it with `list` and `show`, and approves or rejects what has no reviewer role. Items it creates wait in `backlog` until they are released (see [Creating work](#creating-work-architect)).
 
 ### The task lifecycle
 
 | Status | Meaning |
 | --- | --- |
+| `backlog` | created, not released yet: no session takes it until `drtasks ready` (or `create --ready`); a container is in backlog while all of its work is |
 | `todo` | in the queue |
 | `blocked` | `todo` with dependencies that are not `done` yet (computed); it is not handed out |
 | `in_progress` | a session picked it up. **Picking means in progress**: the status changes the moment `wait` hands the task over |
@@ -210,7 +211,7 @@ A Claude session that reached its usage limit (the "5-hour limit", "You've hit y
 ```
 
 - **The hook command.** `drtasks hook limit` reads that JSON and reports the limit to the server (`POST /api/limits {session_key, until}`; the session is found by its Claude session id, the `session_key` it registered with). It prints nothing, always exits 0 within about two seconds, even when the server is down or the input is not JSON, and reports the same limit again without changing anything. The end of the limit is the exact `quotaLimits.resetsAt` of the error line in the transcript; if that is not there it is the NEXT such clock time in the IANA zone of the text (`resets 6:10pm (Asia/Ho_Chi_Minh)` is the next 18:10 in Ho Chi Minh, also after midnight and across a daylight-saving change); if neither can be read, the session counts as limited for `DRTASKS_LIMIT_DEFAULT_SECS` (one hour) and is checked again. An end that is more than two weeks away is not believed (the default applies); an end that has passed means no limit.
-- **Routing.** A session is offered a task or a review only if it is listening AND not limited. An unpinned task goes to another eligible session of the role. When every eligible session is limited the task STAYS `todo` and shows a computed reason (never stored): `waiting: every dev session is limited, first reset 2026-11-18 11:10 UTC`, or `waiting: no dev session is listening`. The server re-checks the queue when a limit passes (its 30-second timer) and when a session starts listening, so the long-polling `wait` of the first recovered session receives the task, exactly once. Nothing is ever handed to a limited session and taken back, so a task cannot move between limited sessions. Reviews follow the same rule for reviewer sessions. The limit also ends when the session next sends any command that carries its name successfully (it can only do so when the limit is over).
+- **Routing.** A session is offered a task or a review only if it is listening AND not limited. An unpinned task goes to another eligible session of the role. When every eligible session is limited the task STAYS `todo` and shows a computed reason (never stored): `waiting: every dev session is limited, first reset 2026-11-18 11:10 UTC`, or `waiting: no dev session is listening`. The server re-checks the queue when a limit passes (its 30-second timer) and when a session starts listening, so the long-polling `wait` of the first recovered session receives the task, exactly once. Nothing is ever handed to a limited session and taken back, so a task cannot move between limited sessions. Reviews follow the same rule for reviewer sessions. A session is reachable while it has an open `wait` or `hold`. A review that no reviewer can take says why too, computed and never stored: `waiting: no reviewer of role qa is connected`; `waiting: all reviewers of role qa are busy` (a connected reviewer that holds other work keeps the review waiting, without alarm); `waiting: pinned agent rev-1 is not connected` (or `is busy`) for a review pinned with `reviewer_agent`; or `waiting: only reviewer is the implementer (dev-1)` when the implementer is the only eligible session. The reason goes as soon as a reviewer starts listening, and the review is handed to it. The limit also ends when the session next sends any command that carries its name successfully (it can only do so when the limit is over).
 - **Work in progress is never taken away.** A task the session is already working on stays `in_progress`, shows `paused by limit until ...`, is not pinged and is not marked `stalled` while the limit lasts; the ping and stalled timers count again after the reset and the open cost segment stays open. A task the session had just picked and not acknowledged yet goes back to the queue at once (cost segment `released`, history event `taken_back`).
 - **Acknowledgement (safety net).** A pick that gets no `hold`, `start` or `progress` from its session within `DRTASKS_ACK_SECS` (600 s) goes back to the queue (cost segment `released`) and its session's later `start`, `hold` or `progress` on it is refused with `T-n was taken back: it was not acknowledged; run drtasks wait again` and a `next:` line. The role prompts therefore tell the agent to run `drtasks hold` IMMEDIATELY after a delivery, before it asks the person to confirm branch and folder (waiting for the person then happens with the connection already open). A task that was already in progress or under review when the server was updated counts as acknowledged.
 - **Pins.** A todo task pinned to a LIMITED agent (and a review pinned with `reviewer_agent`) waits for it. After `DRTASKS_PIN_WAIT_SECS` (7200 s, TWO HOURS) of waiting for that limited agent the pin is dropped (history event `pin_dropped`: `pin dropped: dev-2 was limited for 2 h`, the same effect as `drtasks assign <id> --any`) and the task goes to the shared queue: the first eligible session takes it, the original agent included if its limit passes first. A limit that ends and starts again counts the wait anew. A pin on an agent that is simply not listening is not touched by this rule.
@@ -230,6 +231,30 @@ A line that is not understood, an unknown key or an invalid value is reported on
 
 ### Creating work (architect)
 
+A new task or bug starts in `backlog`: no session takes it until it is released, with `drtasks ready T-5 [T-6 ...]` (by its owner role, with `--name`, or by the person) or created released with `--ready`. Releasing moves it to `todo`; only then is it handed out.
+
+The whole path, from creating an item to a developer taking it, as the commands and their answers show it (the architect is `architect-2`, the developer `dev-1`, both on project `drtasks`):
+
+```bash
+# 1. the architect creates the item: it waits in backlog, nobody takes it
+drtasks create --name architect-2 --title "Add the thing" --role dev --points 3 \
+    --acceptance "1. The thing works
+2. Tests pass" --description "What to build and how to verify it."
+#    -> created T-5 in backlog ... waits in backlog until it is released: drtasks ready T-5
+
+drtasks list --status backlog          # T-5 is listed here until it is released
+
+# 2. the architect (the owner role of T-5) releases it: it is todo now, and it is handed out at once
+drtasks ready T-5 --name architect-2
+#    -> T-5 is todo now
+
+# 3. the developer session, which runs this in the background all the time, receives it
+drtasks wait --name dev-1
+#    -> TASK T-5 (dev, drtasks): Add the thing ... next: confirm the branch and folder with the person ...
+```
+
+Released when it is created: `drtasks create ... --ready` (the same item goes straight to `todo`, and an idle developer picks it up at once). Released by the person: `drtasks ready T-5` without `--name`. A session of another role is refused.
+
 ```bash
 drtasks create --title "Add the thing" --role dev --points 3 --acceptance "1. The thing works
 2. Tests pass" --description - <<'EOF'
@@ -237,6 +262,8 @@ What to build, which files to touch,
 and how to verify it.
 EOF
 ```
+
+Every item needs an owner role (see [Owner role](#owner-role)): pass `--name <your session>` (its role becomes the owner) or `--owner-role <role>`. The examples in this README leave both out for brevity; an item created under a parent that has an owner needs neither.
 
 `--project` is optional (default: the repository folder name). Text (`--description`, `--acceptance`, feedback, comments) is markdown, rendered by the UI; only one of `--description` and `--acceptance` can be `-` (read from stdin), and the server stores the text exactly as given. Follow and decide:
 
@@ -281,9 +308,9 @@ drtasks edit T-7 --parent T-3                # move it under another parent (the
 drtasks edit T-7 --no-parent --kind bug      # to the top level, and switch task <-> bug
 ```
 
-- **Options** (give at least one): `--title`, `--description`, `--acceptance`, `--points`, `--role`, `--reviewer-role`, `--priority`, `--kind task|bug`, `--parent T-m` or `--no-parent`, and `--name <session>` for the session that edits (leave it out for the person). Tags, dependencies, pins and the issue link keep their own commands (`drtasks tag`, `drtasks depend`, `drtasks assign`, `drtasks issue`) and are not repeated here.
+- **Options** (give at least one): `--title`, `--description`, `--acceptance`, `--points`, `--role`, `--reviewer-role`, `--owner-role`, `--priority`, `--kind task|bug`, `--parent T-m` or `--no-parent`, and `--name <session>` for the session that edits (leave it out for the person). Tags, dependencies, pins and the issue link keep their own commands (`drtasks tag`, `drtasks depend`, `drtasks assign`, `drtasks issue`) and are not repeated here.
 - **Any kind, any status:** an epic, feature or story (title, description, acceptance, parent) and a task or bug in `todo`, `in_progress`, `in_review`, `done` or `cancelled`: a mistake in a done item is fixable too. An item that is being worked on keeps its holder.
-- **The checks of `create`:** the title is not empty; a container takes no role, points, priority or reviewer role; `--kind` only switches between `task` and `bug`; the parent kind rules (a feature under an epic, a story under a feature, a task or bug under a story, or no parent), the same project, nothing under a cancelled parent, and nothing becomes its own ancestor. **The role of an item that is in progress or in review cannot change** (release or cancel it first; the other fields of the same call are not applied either). A pinned session or reviewer must still fit a new role. Every refusal has a message and a `next:` line, and nothing is applied unless everything passes. An edit that changes nothing says `T-7 unchanged` and writes no event.
+- **The checks of `create`:** the title is not empty; a container takes no role, points, priority or reviewer role; a task or bug without `--reviewer-role` takes its owner role as reviewer role (and cannot later be left without one, see the reviews below); `--kind` only switches between `task` and `bug`; the parent kind rules (a feature under an epic, a story under a feature, a task or bug under a story, or no parent), the same project, nothing under a cancelled parent, and nothing becomes its own ancestor. **The role of an item that is in progress or in review cannot change** (release or cancel it first; the other fields of the same call are not applied either). A pinned session or reviewer must still fit a new role. Every refusal has a message and a `next:` line, and nothing is applied unless everything passes. An edit that changes nothing says `T-7 unchanged` and writes no event.
 - **Nothing is lost:** one call is one `edited` history event that lists each changed field with the **old and the new text in full** (and who edited). `drtasks show` prints `edited: <time> (<fields>)` and, in the history, the old and the new value of each field (a long text cut to its first line; the whole old text is in the event, and the UI shows it as a collapsed "Previous version"). The Task payload (token API, `/ui/api`, MCP, `list --json`) has `edited_at`, derived from the last such event (`null` if never edited). Token API: `PATCH /api/tasks/:id` with the same fields (`assignee_role` for the role, `no_parent: true` for `--no-parent`); it answers `{task, changed, told}`.
 - **The session is told:** the holder of an item in progress, the reviewer of an item under review, the pinned reviewer of an item waiting for review, and the pinned session of an item nobody holds get a note through the notes channel above: `T-7 was edited by the person: title, acceptance`, with the new acceptance criteria in it when they changed. It ends the open `hold` at once (`told dev-1: delivered`) or waits for the next `hold`, `wait` or `register` (`queued`). No note when the editor is the holder itself, or for a done, cancelled or container item.
 - **The rest follows:** the search index is updated in the same transaction (a search finds the new text, not the old; the old text is only in the history), and rollups, points totals, the Gantt and the board read the item again, so a moved item shows under its new parent. The web UI announces it through the change stream.
@@ -427,9 +454,23 @@ drtasks list --agent dev-2
 
 Tags are labels only. A task with an open dependency shows `blocked` and is not handed out until every dependency is `done`. A pinned task goes only to that session (and waits when it is not listening). `assign` works on `todo` items.
 
+### Owner role
+
+Every item has an **owner role**: the role responsible for it. It is set with `--owner-role` on create, or left out. Then the item takes its parent's owner, shown as inherited (`owner: lead (from T-1)`); without a parent owner it takes the role of the session named with `--name`, which is also recorded as the creator (`created by:`). With none of these the create is refused, and the next line says what to add. The owner is shown in `drtasks show`, as the Owner column of the backlog (hidden until you show it) and in the task drawer.
+
+```bash
+drtasks create --kind epic --title "Big goal" --owner-role lead        # owner: lead
+drtasks create --kind feature --parent T-1 --title "Part of it"         # owner: lead (from T-1)
+drtasks create --title "Add X" --role dev --name architect-2            # owner: architect, created by architect-2
+drtasks edit T-2 --owner-role qa                                        # one edited event in the history
+drtasks list --owner-role qa                                            # an inherited owner counts
+```
+
+The owner does not change routing: reviews are still routed as described below.
+
 ### Reviewer routing and the architect override
 
-By default the architect reviews. With `--reviewer-role` a finished task is routed to an idle session of that role instead (`--reviewer-agent` pins the review to one session):
+A new task or bug always has a reviewer role: without `--reviewer-role` it is the item's owner role (its own, or the one it inherits), so its review goes to a session of that role through `wait`, and `drtasks show` says `reviewer role: architect (default: owner)`. Its reviewer role can be changed to another role but not cleared: `drtasks assign T-5 --no-reviewer` is refused with a `next:` line. Items from before this rule have no reviewer role and keep the manual review: the architect decides them with `approve` and `reject` without `--name`. They are not announced; find the ones waiting with `drtasks list --status in_review`. With `--reviewer-role` a finished task is routed to an idle session of that role instead (`--reviewer-agent` pins the review to one session):
 
 ```bash
 drtasks create --title "Add X" --role dev --reviewer-role reviewer
@@ -446,7 +487,13 @@ drtasks reject T-5 --name rev-1 --comment "- fix A
 drtasks release-review T-5 --name rev-1     # give the review back so another reviewer can take it
 ```
 
+**No reviewer reachable.** A review waits in `in_review` while no session of its reviewer role (or its pinned reviewer) has an open `wait` or `hold`; `drtasks show` and `list` say why (`waiting: no reviewer of role reviewer is connected`). After `DRTASKS_REVIEW_WAIT_SECS` (1800 s) of that, the owner role of the item gets one note in every session of the role in its project, naming the item and the reason; a session that is not connected gets it at its next `hold`, `wait` or `register`. A connected reviewer that is busy with other work never triggers it. When the only eligible reviewer is the implementer, the owner is told at once. The server checks every 30 seconds. `DRTASKS_REVIEW_TIMER_RESET` (default 1) decides whether a reviewer that connects stops the timer and a drop starts it again from zero (see the settings table). A review that is rejected and completed again is announced again. `DRTASKS_REVIEW_WAIT_SECS=0` switches this off.
+
 **The architect override**: `drtasks approve T-5` and `drtasks reject T-5` without `--name` always work on an item that is in review, at any stage and with or without a reviewer role. `--name` is only for the reviewer session that holds the review.
+
+**The owner override.** The owner role of an item (its `owner_role`, see [Owner role](#owner-role)) can decide a review that another session holds, or that nobody holds yet, but only as `drtasks approve T-5 --name <owner session> --override --comment "<why>"` (or `reject`): the flag and a non-empty comment are both required, and the history records it as `approved (override)`. A session of another role is refused, and so is any owner session without `--override`; the refusal names what to add. `DRTASKS_REVIEW_OVERRIDE=0` switches the owner override off: then only the reviewer that holds the review decides it. The person (no `--name`) keeps the architect override as before.
+
+**Reassigning a waiting review.** While a review waits (in review and held by nobody), the owner role can give it to another reviewer: `drtasks assign T-5 --name <owner session> --reviewer-role <role>` or `--reviewer-agent <session>`. The person can do the same without `--name`. The item pin and its priority stay the person's to set, and a held review cannot be reassigned. The history records who made the change (`reviewer_role` with the session).
 
 ### Takeover, display names and resuming
 
@@ -465,14 +512,28 @@ drtasks register --role dev --name dev-1 --display "Dev One"
 drtasks rename --name dev-1 --display "Dev One"
 ```
 
+### Codex sessions and the host bridge
+
+A Codex session joins drtasks as any other session does, with its Codex thread: `drtasks register --role dev --codex-thread <thread id>` (or the same field of the MCP tool). The server stores the thread and `drtasks sessions` shows it. Storing a thread does not make the session reachable: a Codex session is reachable only while the host bridge heartbeats for it. Run `drtasks bridge` in the background on the host (the server can stay in Docker). For each registered thread the bridge opens a connection to the Codex app-server (over `DRTASKS_CODEX_SOCKET`), checks that the thread can be read (`thread/read`), and sends the server a heartbeat for each reachable one. A session whose heartbeats stop shows `unreachable` after `DRTASKS_CODEX_HEARTBEAT_SECS` (30 s); a new heartbeat restores it, with no registration again. The bridge keeps its sessions in its state file, so a restarted bridge needs no registration again.
+
+A reachable Codex session counts as a connected reviewer: a review that only such a session could take says `waiting: all reviewers of role <r> are busy` (it is reachable, but nothing hands it work yet: delivery to Codex sessions is not built), and an unreachable one counts as not connected (`waiting: no reviewer of role <r> is connected`). The Codex app-server protocol is experimental; see `docs/superpowers/specs/2026-11-codex-bridge-findings.md`. `drtasks bridge --once` runs one pass and exits, as a check.
+
+### Model and effort of a session
+
+A session can show the model it runs on and its reasoning effort, each with the time it was last set. Set them when you register: `drtasks register --role dev --model <name> --effort <level>` (the MCP tool takes the same fields). Change them later with `drtasks sessions set --name <session> --effort <level> [--model <name>]`; the value you do not give stays as it is, and its time does not move. `drtasks sessions` shows them as `high (2 h ago)`, `high (just now)`, or `unknown` when nothing was ever set (nothing is guessed). A value set more than 24 hours ago is shown as `stale`, in the session payload (`model_stale`, `effort_stale`) and on the Sessions page. A model or effort is 1 to 40 characters.
+
+**The model is reported by itself.** Each `wait` and `hold` reads the model of the latest assistant message from the session's own Claude Code transcript (the model name only: the text is never read or kept) and sends it to the server, which stores it with the time it was reported. If the transcript cannot be read, or names no model, the stored model is left alone and nothing is guessed. The effort is never read: set it with `register --effort` or `sessions set --effort`.
+
 ## The web UI
 
 Open **http://127.0.0.1:8787/**. It is read-only: it shows the backlog, never changes it (every change goes through the CLI or the MCP tools with the token). It updates live through a change stream, so a board that stays open follows the work.
 
 - **Backlog** (`/`): every item in a table (id, kind, title, status, points, role, pinned agent, holder, priority, tags), with filters for project, status, kind, role, agent, tags and a text search (everything written about an item, not only the title). The filters live in the address (`?status=in_review&tag=ui`), so a view can be shared. Cancelled items are shown dimmed with a struck-through title. The table lists **one page of rows at a time** (25, 50 or 100 rows; 50 by default): the rows that are visible count, so an open parent's children are on the page and a closed one's are not, and a page can start inside a subtree (each row keeps its indentation, and its parents are named in the tooltip of its title). Under the table are first, previous, next and last, "Page 2 of 5" and "Rows 51 to 100 of 230" (said politely to screen readers). `page` and `size` are in the address (`?page=2&size=25`), an invalid or out-of-range value becomes the nearest valid one, and changing a filter or the search starts again at page 1; "Expand all" and "Collapse all" act on the whole tree and a live update never moves you off your page. The **Columns** button above the table chooses which columns it shows (a checkbox per column and "Columns 10 of 20"): the ten of today, and Branch, Reviewer, Dependencies, Review rounds, Created, Updated, First started, Finished, Issue and **Tokens**, which are off by default. **Tokens** is the cost of an item as one short figure (output + cache writes + fresh input, `1.2M`; cache reads are left out because they would drown the real work; the title has the four exact counts; `n/a` while unknown, `at least` while a segment is; a container shows the sum below it) and sorts by that figure, empty last. The Title cannot be hidden; "Reset to default" brings the ten back. The choice is a view preference kept in this browser (localStorage, not in the address; "Clear filters" leaves it alone), and the table works with the defaults where the storage is blocked. **Every column header is a button that sorts the table** (the arrow shows the direction, `aria-sort` says it, and a polite message says "Sorted by Points, descending"): one click is ascending, a second is descending, a third goes back to the default order, one column at a time. ID sorts by the number (T-9 before T-10), Kind by the hierarchy, Status by the workflow, Points and Priority and Review rounds as numbers, Tags by how many, Dependencies by count, the date columns chronologically, the text columns alphabetically (case-insensitive); an empty value (no points, no agent, no date) is always last, whichever way the sort goes, and ties are ordered by id. By default the sort orders the **siblings under each parent**, so the tree stays a tree (indentation, parents, expand and collapse); the **Flat list** switch, shown while a sort is active, sorts all rows together without indentation (each row names its parents in the tooltip of its title). The sort is in the address (`?sort=points&dir=desc&flat=1`; the default order writes nothing), starts again at page 1 when it changes, survives a reload and a live update, is cleared by "Clear filters" and by hiding the sorted column, and is not stored in the browser. On a phone, where the rows are stacked cards without headers, a **Sort by** select offers the same choices.
-- **Kanban** (`/kanban`): the tasks and bugs as cards in columns by status, optionally in swimlanes (epic, feature, story, role, agent or holder). Cancelled items are hidden until the **Cancelled** filter is on (`?cancelled=1`).
+- **Kanban** (`/kanban`): the tasks and bugs as cards in columns by status, with a **Backlog** column before To do for the items nobody has released yet (`backlog`, hidden while empty), optionally in swimlanes (epic, feature, story, role, agent or holder). Cancelled items are hidden until the **Cancelled** filter is on (`?cancelled=1`).
 - **Gantt** (`/gantt`): the actual timeline of the work as a tree, with a free time range (zoom, pan, From/To, an overview strip). A cancelled item is a neutral bar that ends when it was cancelled; cancelled items are hidden until the **Cancelled** filter is on.
 - **Sessions** (`/sessions`): who is registered, what each session holds, and what is stalled or not getting work.
+- **Dashboard** (`/dashboard`, a view in the header): one page for the overview of a project (`?project=`, or all projects): **work by status** (a count and a bar per status, each linking to the backlog filtered by it), **needs attention** (reviews waiting with their reason and age, blocked items, stalled items, items waiting on a limited agent; each with its item link), **agents** (state as a chip with its text, what each holds, the project when all projects are shown) and **tokens** (the range of the page: 7, 30 or 90 days, chosen with the buttons and kept in the address as `?days=`): the totals (billable, work, review, completed items), the five items that cost most (each linking to its item), and a graph of the range: work and review stacked per day, with the average billable tokens per completed task as a line; hover or focus a day for its exact numbers, or switch to a table of the same data. Unknown counts are never drawn as 0: an item with an unknown count is left out of the sums and the note says how many there are (`N items without cost`). Dollars are not shown. Counts use the short form (K, M, B) of the rest of the UI. The colours of the two series are `--chart-work` and `--chart-review` in the theme; they were checked with the palette validator. The architect and reviewer prompts do not describe the dashboard, so they are unchanged. It refetches when the change stream reports a change, works in light and dark themes and at phone width. The side panel of sessions is left out on this page, since the agents are on it. Its data is `GET /ui/api/dashboard` (see below for the figures it shows).
+- **Dashboard data** (`GET /ui/api/dashboard?project=<p>&days=7|30|90`, no token, read-only, live through the change stream): the counts per status (backlog, todo, blocked, in progress, in review, done; cancelled left out, a stalled item counts as in progress and a reviewing one as in review), the needs-attention lists (reviews waiting with reason and age, blocked, stalled, items waiting on a limited agent), the agents with a state (`listening`, `busy`, `limited`, `stalled`, or `offline` when none of these apply), the last ten history events, and the tokens of the range: totals (billable = output, fresh input and cache writes; cache reads apart), the five items with the most billable tokens, and one entry per day with work and review tokens, the completed tasks and the average billable tokens per completed task. An item with an unknown count in the range is left out of the sums and counted in `without_cost`; an unknown count is never shown as 0. A `days` other than 7, 30 or 90 is refused (400).
 - **The drawer**: click an item and its detail opens beside the page (`?task=T-5`): text as rendered markdown, status, who holds it, dependencies, the attachments (images as thumbnails, files as downloads), a **Cost** section (a table with one row per segment: round, work or review, session, the four token counts, started and ended with the end reason, `so far` for an open segment and `no activity for N min` once its counts have not changed for more than 10 minutes; below it the sums for work, review and both, `at least` and the number of `n/a` segments when a segment is unknown), the history (a cancelled item shows its reason as markdown; notes show their sender, text and whether they were delivered; an edited item shows what changed with a collapsed "Previous version" of each long text, and `Edited <time ago>` in its header). Escape or a click outside closes it. `/task/T-5` is the same detail as a page.
 - Light and dark themes (a toggle in the header).
 
@@ -526,10 +587,17 @@ Every `DRTASKS_*` environment variable the server, the CLI and the scripts read.
 | `DRTASKS_ACK_SECS` | server | `600` | How long a picked task or review may stay without a `hold`, `start` or `progress` of its session before it goes back to the queue (see Usage limits). |
 | `DRTASKS_PIN_WAIT_SECS` | server | `7200` | How long a task waits for its pinned agent while that agent is limited, before the pin is dropped (two hours). |
 | `DRTASKS_LIMIT_DEFAULT_SECS` | server | `3600` | How long a session counts as limited when the end of its limit is not known. |
+| `DRTASKS_REVIEW_WAIT_SECS` | server | `1800` | How long a review may wait in review with no reachable reviewer before the owner role gets a note; `0` switches this off (see Reviewer routing). |
+| `DRTASKS_REVIEW_TIMER_RESET` | server | `1` | `1`: a reviewer that connects stops that timer and a drop starts it again from zero; `0`: the timer is never reset once it runs. |
+| `DRTASKS_CODEX_HEARTBEAT_SECS` | server | `30` | How long a Codex session stays reachable after its last heartbeat from the host bridge (a number above 0, at most 3600). See Codex sessions. |
+| `DRTASKS_REVIEW_OVERRIDE` | server | `1` | `1`: the owner role of an item may decide a review it does not hold, with `--override` and a comment (see Reviewer routing); `0`: only the reviewer that holds a review decides it. |
 | `DRTASKS_STALL_SECS` | server | none | Deprecated alias of `DRTASKS_PING_AFTER_SECS`, used only when that one is not set (the server logs a notice). |
 | `DRTASKS_COUNT_SECS` | CLI | `60` | How often a running `hold` re-reads the token counts of its session and sends them to the server when they changed (fractions allowed, at least 0.05). |
 | `DRTASKS_RETRY_SECS` | CLI | `10` | The first pause between attempts while the server is unreachable (`wait` and `hold`); the next ones are three and six times as long (30 s, 60 s). Fractions allowed. |
 | `DRTASKS_GIVE_UP_SECS` | CLI | `3600` | How long `wait` and `hold` retry a server that cannot be reached before they give up with `server unreachable for ...` and wake the agent (one hour). Any contact restarts the clock. |
+| `DRTASKS_BRIDGE_TICK_SECS` | CLI | `10` | How often `drtasks bridge` checks the Codex sessions and reports the reachable ones (at least 0.5). |
+| `DRTASKS_BRIDGE_STATE` | CLI | `~/.config/drtasks/bridge.json` | The state file of the bridge: the Codex sessions it looks after (name, project, thread). |
+| `DRTASKS_CODEX_SOCKET` | CLI | `~/.codex/app-server-control/app-server-control.sock` | The control socket of the Codex app-server daemon that the bridge connects to. |
 | `DRTASKS_WARM` | CLI | `1` | `0` turns keep-warm off: an idle `wait` is then never ended on purpose to keep the prompt cache of the session warm. |
 | `DRTASKS_WARM_MARGIN_SECS` | CLI | `600` | Keep-warm ends an idle `wait` when at most this many seconds of the prompt cache of its session are left. |
 | `DRTASKS_WARM_MAX_IDLE_SECS` | CLI | `28800` | After this many seconds without any work for the session (8 hours) keep-warm stops waking the agent and lets the cache expire. |
@@ -542,6 +610,10 @@ Every `DRTASKS_*` environment variable the server, the CLI and the scripts read.
 | `DRTASKS_BIN` | `scripts/seed-demo.sh` | `drtasks` | The CLI the demo is filled with. |
 
 The CLI also reads `CLAUDE_CODE_SESSION_ID` (set by Claude Code) as the identity of the session. The ping numbers are whole seconds, the attachment limits whole numbers (bytes or counts) and the CLI's numbers of seconds may have fractions. Every CLI setting can also be put in `~/.config/drtasks/config` (see Settings).
+
+## Testing
+
+The test policy (also in the role prompts): unit tests first, as many as possible, for logic that is a plain function (decisions, rules, parsing, resolution, timers), with no server, database process or CLI binary. Integration tests only for real wiring (a route with the database, the real CLI against a real server, `wait` and `hold` end to end), one focused test per wiring path. Every blocking call in a test (`wait`, `hold`, a spawned `drtasks`, a socket read) has a timeout, so a missing event fails in seconds. Tests are never skipped or deleted to make a run faster. `scripts/cargo.sh test --workspace` runs the Rust suite; run it under a timeout, and never start a second cargo run while one is going. The audit of which tests are integration and which can become unit tests is in `docs/superpowers/specs/2026-11-test-audit.md`.
 
 ## Troubleshooting
 

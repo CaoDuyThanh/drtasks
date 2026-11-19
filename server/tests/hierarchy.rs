@@ -13,7 +13,7 @@ fn is_container(kind: &str) -> bool {
 
 /// A valid new item of `kind` (work items get a role and points, containers neither).
 fn item(kind: &str, project: &str, title: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true,
         project: project.into(),
         title: title.into(),
         description: String::new(),
@@ -29,6 +29,8 @@ fn item(kind: &str, project: &str, title: &str, parent: Option<&str>) -> NewTask
         reviewer_role: None,
         reviewer_agent: None,
         found_in: None,
+        owner_role: Some("architect".into()),
+        name: None,
         issue: None,
     }
 }
@@ -92,7 +94,7 @@ fn build_v1_file(path: &PathBuf, user_version: i64) {
             (2,'2026-11-17T00:00:04.000Z','approved',NULL,'ok');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", user_version).unwrap();
@@ -134,7 +136,7 @@ fn check_upgrade(initial_user_version: i64, tag: &str) {
         assert_eq!(db.list_sessions().unwrap().len(), 1);
         db.list_tasks(None, None).unwrap()
     };
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
 
     // second open: nothing changes
     {
@@ -142,7 +144,7 @@ fn check_upgrade(initial_user_version: i64, tag: &str) {
         assert_eq!(db.list_tasks(None, None).unwrap(), before);
         assert_eq!(db.get_task("T-1").unwrap().1.len(), 3);
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
 
     // the upgraded database accepts new items next to the old rows
     {
@@ -175,12 +177,12 @@ fn fresh_database_is_at_the_latest_version_and_reopening_is_idempotent() {
         let mut db = Db::open(&p).unwrap();
         db.create_task(item("task", "p1", "x", None)).unwrap();
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     {
         let db = Db::open(&p).unwrap();
         assert_eq!(db.list_tasks(None, None).unwrap().len(), 1);
     }
-    assert_eq!(user_version(&path), 14);
+    assert_eq!(user_version(&path), 19);
     cleanup(&path);
 }
 

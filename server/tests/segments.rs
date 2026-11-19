@@ -2,6 +2,8 @@
 //! reviewed an item; the CLI reports the token counts it reads from its own transcript, the server
 //! stores them (NULL = unknown) and sums them when read.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -14,11 +16,11 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn item(title: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), reviewer_role: Some("reviewer".into()), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), reviewer_role: Some("reviewer".into()), ..Default::default() }
 }
 
 fn container(kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask { project: "p1".into(), title: kind.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: kind.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
 }
 
 fn under(mut n: NewTask, parent: &str) -> NewTask {
@@ -109,14 +111,14 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE work_segments;").unwrap();
-        for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 12).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 19);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str()), ("Old item", "in_progress"));
     assert_eq!(db.get_task("T-1").unwrap().1.iter().filter(|e| e.kind == "progress").count(), 1);
@@ -151,7 +153,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, "T-1");
     assert_eq!(cost(&db, "T-1").segments.len(), 1);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 15).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 20).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }
@@ -628,7 +630,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))

@@ -1,6 +1,8 @@
 //! T-22: the timing data a Gantt chart needs, derived from the history: `first_started_at`,
 //! `finished_at`, `review_rounds`, `wait_seconds` on work items and `span` on containers.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -13,7 +15,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn work(title: &str, kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         assignee_role: "dev".into(),
@@ -25,7 +27,7 @@ fn work(title: &str, kind: &str, parent: Option<&str>) -> NewTask {
 }
 
 fn container(kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: kind.into(),
         kind: Some(kind.into()),
@@ -310,7 +312,7 @@ async fn http_get(app: &axum::Router, uri: &str, token: bool) -> (StatusCode, Va
     if token {
         req = req.header("authorization", format!("Bearer {TOKEN}"));
     }
-    let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(Body::empty()).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -397,7 +399,7 @@ fn no_migration_was_needed() {
     // T-22 added no column and no migration: the schema is still the one of T-19 (migration 8) plus
     // the notes table (migration 9, T-32), the search index (migration 10, T-40) and the issue link
     // (migration 11, T-42) the attachments (migration 12, T-51) and the work segments (migration 13, T-56), and the derived fields below are not columns
-    assert_eq!(version, 14);
+    assert_eq!(version, 19);
     let cols: Vec<String> = Connection::open(&path)
         .unwrap()
         .prepare("SELECT name FROM pragma_table_info('tasks')")

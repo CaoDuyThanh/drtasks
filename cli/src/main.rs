@@ -1,6 +1,8 @@
 #[macro_use]
 mod out;
+mod bridge;
 mod client;
+mod codex;
 mod config;
 mod limit;
 mod mcp;
@@ -94,6 +96,9 @@ struct FilterArgs {
     /// Only items of this kind
     #[arg(long, value_parser = ["epic", "feature", "story", "task", "bug"])]
     kind: Option<String>,
+    /// Only items whose owner role is this one (an owner inherited from a parent counts)
+    #[arg(long)]
+    owner_role: Option<String>,
     /// Only items with this tag; repeat the option to require all of several tags
     #[arg(long = "tag")]
     tags: Vec<String>,
@@ -191,6 +196,7 @@ impl FilterArgs {
         put("status", self.status.clone());
         put("kind", self.kind.clone());
         put("role", self.role.clone());
+        put("owner_role", self.owner_role.clone());
         put("agent", self.agent.clone());
         put("holder", self.holder.clone());
         put("reviewer", self.reviewer.clone());
@@ -261,6 +267,25 @@ enum Cmd {
         /// Take the name over from another LIVE session that was registered with a different Claude Code session
         #[arg(long)]
         takeover: bool,
+        /// The model this session runs on (shown in `sessions`; unknown until set)
+        #[arg(long)]
+        model: Option<String>,
+        /// The reasoning effort of this session, for example low, medium, high (shown in `sessions`)
+        #[arg(long)]
+        effort: Option<String>,
+        /// The Codex thread this session works in: the session is reachable while `drtasks bridge` runs
+        /// on this host and can read the thread (a stored id alone is not reachability)
+        #[arg(long)]
+        codex_thread: Option<String>,
+    },
+    /// Keep the Codex sessions reachable: for each registered Codex thread, check through the Codex
+    /// app-server that it can be read, and send the server a heartbeat for each reachable one. Run it
+    /// in the background on the host (the server stays where it is). The state file (DRTASKS_BRIDGE_STATE,
+    /// default ~/.config/drtasks/bridge.json) keeps the sessions, so a restart needs no registration again.
+    Bridge {
+        /// Run one pass and exit (a check that the bridge reaches the server and the app-server)
+        #[arg(long)]
+        once: bool,
     },
     /// Set the readable name a session is shown under (it normally follows the Claude Code session title)
     Rename {
@@ -338,6 +363,15 @@ enum Cmd {
         /// Role that should do the task, for example dev (required for task and bug)
         #[arg(long)]
         role: Option<String>,
+        /// Owner role: the role responsible for the item. Without it the item takes its parent's owner, else the role of --name's session
+        #[arg(long)]
+        owner_role: Option<String>,
+        /// The session that creates the item: its role becomes the owner when nothing else gives one, and it is recorded as the creator
+        #[arg(long)]
+        name: Option<String>,
+        /// Release the item straight to todo: the sessions of its role take it at once (default: it waits in backlog until `drtasks ready`)
+        #[arg(long)]
+        ready: bool,
         /// Kind of item (default: task). Epic, feature and story are containers: no role, no points
         #[arg(long, value_parser = ["epic", "feature", "story", "task", "bug"])]
         kind: Option<String>,
@@ -389,6 +423,9 @@ enum Cmd {
         /// The reviewer session that holds the review; leave out for the architect's override
         #[arg(long)]
         name: Option<String>,
+        /// The owner role of the item decides a review it does not hold: needs --name of an owner-role session and --comment
+        #[arg(long = "override")]
+        override_review: bool,
         /// Optional note, in markdown
         #[arg(long, allow_hyphen_values = true)]
         comment: Option<String>,
@@ -399,9 +436,22 @@ enum Cmd {
         /// The reviewer session that holds the review; leave out for the architect's override
         #[arg(long)]
         name: Option<String>,
+        /// The owner role of the item decides a review it does not hold: needs --name of an owner-role session and --comment
+        #[arg(long = "override")]
+        override_review: bool,
         /// Exactly what to fix, in markdown
         #[arg(long, allow_hyphen_values = true)]
         comment: String,
+    },
+    /// Release items from backlog to todo: the sessions of their role take them from then on. As the owner
+    /// role of an item (with --name of its session) or as the person (without --name). Stops at the first refusal.
+    Ready {
+        /// The items to release (T-n), one or more
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// The owner-role session that releases them; leave out for the person
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Set, change or clear the link to the issue an item tracks in an outside system (GitHub, Jira,
     /// GitLab, ...), or print the current one. It is only a label with a link: drtasks never calls
@@ -446,6 +496,9 @@ enum Cmd {
         /// New role of the sessions that review it (task and bug)
         #[arg(long)]
         reviewer_role: Option<String>,
+        /// New owner role of the item (its own; an inherited owner is left alone until it is set)
+        #[arg(long)]
+        owner_role: Option<String>,
         /// New routing priority, higher first (task and bug)
         #[arg(long, allow_negative_numbers = true)]
         priority: Option<i64>,
@@ -561,6 +614,9 @@ enum Cmd {
         /// Show the hierarchy, children indented under their parent
         #[arg(long)]
         tree: bool,
+        /// Print the raw JSON of the items (every field, the owner and the creator included)
+        #[arg(long, conflicts_with = "tree")]
+        json: bool,
     },
     /// Search old items by what was written about them: words, a phrase, a prefix or a regex, with filters
     #[command(after_help = SEARCH_HELP)]
@@ -625,6 +681,9 @@ enum Cmd {
     /// Change the routing of a todo task: pin it to a session, unpin it, set its priority
     Assign {
         id: String,
+        /// The owner-role session that reassigns a review that waits (the person leaves it out)
+        #[arg(long)]
+        name: Option<String>,
         /// Pin the task to this session (name); only it will receive the task
         #[arg(long, conflicts_with = "any")]
         agent: Option<String>,
@@ -663,8 +722,28 @@ enum Cmd {
     },
     /// List every tag with the number of items that carry it
     Tags,
-    /// List registered sessions and their state
-    Sessions,
+    /// List registered sessions and their state (`sessions set` changes the model and the effort)
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// Set the model and/or the effort of a session; each value is stored with the time it was set,
+    /// and the other one is untouched
+    Set {
+        /// The session name
+        #[arg(long)]
+        name: String,
+        /// The reasoning effort, for example low, medium, high
+        #[arg(long)]
+        effort: Option<String>,
+        /// The model name
+        #[arg(long)]
+        model: Option<String>,
+    },
 }
 
 /// An error to print as `error: <message>` plus a `next:` line.
@@ -708,6 +787,24 @@ fn print_notes(v: &Value) -> bool {
         );
     }
     true
+}
+
+/// The error of a decision on a review (approve, reject). A refusal that an owner-role override would get
+/// past names the flags to give; the others keep the fallback.
+fn review_decision_error(e: Error, id: &str, fallback: String) -> CliError {
+    let next = match &e {
+        Error::Api { message, .. } if message.contains("only with --override and --comment") => {
+            "run it again as the owner role with --name <your session> --override --comment \"<why>\", or let the reviewer that holds the review decide it".to_string()
+        }
+        Error::Api { message, .. } if message.contains("--override needs a --comment") => {
+            "run it again with --comment \"<why the owner role decides this review>\"".to_string()
+        }
+        Error::Api { message, .. } if message.contains("DRTASKS_REVIEW_OVERRIDE=0") => {
+            format!("the reviewer that holds the review decides it; the override is switched off on the server (DRTASKS_REVIEW_OVERRIDE=0): check with: drtasks show {id}")
+        }
+        _ => fallback,
+    };
+    from_client(e, next)
 }
 
 /// Like `from_client`, for a call a session makes on an item: when the item was cancelled the
@@ -1119,6 +1216,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
             name,
             display,
             takeover,
+            codex_thread,
+            model,
+            effort,
         } => {
             let project = resolve_project(project)?;
             // the readable name: --display, else the Claude Code session title, else the session name
@@ -1138,6 +1238,15 @@ fn run(cmd: Cmd) -> CliResult<()> {
             if let Some(k) = config::session_key() {
                 body["session_key"] = json!(k);
             }
+            if let Some(t) = codex_thread.as_deref() {
+                body["codex_thread"] = json!(t.trim());
+            }
+            if let Some(m) = model.as_deref() {
+                body["model"] = json!(m);
+            }
+            if let Some(e) = effort.as_deref() {
+                body["effort"] = json!(e);
+            }
             let fallback = "fix the problem above, then run the same command again".to_string();
             let v = c.post("/api/register", body).map_err(|e| match e {
                 Error::Api { status: 409, message } => CliError {
@@ -1154,6 +1263,23 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 v["project"].as_str().unwrap_or_default()
             );
             outln!("session name: {name}");
+            if let Some(thread) = codex_thread.as_deref().map(str::trim) {
+                // the host bridge reaches the thread for this session: remember it in the bridge's state file
+                let path = bridge::default_state_path().ok_or_else(|| CliError {
+                    message: "HOME is not set, so the bridge state file cannot be found".to_string(),
+                    next: "set DRTASKS_BRIDGE_STATE to the path of a state file and register again".to_string(),
+                })?;
+                let agent = bridge::Agent {
+                    name: name.to_string(),
+                    project: v["project"].as_str().unwrap_or_default().to_string(),
+                    thread: thread.to_string(),
+                };
+                bridge::remember(&path, agent).map_err(|m| CliError {
+                    message: m,
+                    next: "fix the state file (or set DRTASKS_BRIDGE_STATE) and register again".to_string(),
+                })?;
+                outln!("codex thread {thread} stored; the session is reachable while drtasks bridge runs on this host");
+            }
             let shown = v["display_name"].as_str().unwrap_or(name);
             let origin = if display.is_some() {
                 "from --display"
@@ -1207,6 +1333,39 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 }
             }
         }
+        Cmd::Bridge { once } => {
+            let state_path = bridge::default_state_path().ok_or_else(|| CliError {
+                message: "HOME is not set, so the bridge state file cannot be found".to_string(),
+                next: "set DRTASKS_BRIDGE_STATE to the path of a state file and run it again".to_string(),
+            })?;
+            let socket = codex::default_socket_path().ok_or_else(|| CliError {
+                message: "HOME is not set, so the Codex app-server socket cannot be found".to_string(),
+                next: "set DRTASKS_CODEX_SOCKET to the path of the app-server socket and run it again".to_string(),
+            })?;
+            let cfg = config::load().map_err(|m| CliError {
+                message: m,
+                next: "set DRTASKS_TOKEN or put the token in ~/.config/drtasks/token and run it again".to_string(),
+            })?;
+            let c = Client::new(&cfg, Duration::from_secs(5));
+            let mut link = codex::AppServerLink::new(socket.clone());
+            let mut heartbeat = |name: &str| c.post("/api/codex/heartbeat", json!({"name": name})).map(|_| ()).map_err(|e| e.to_string());
+            outln!("drtasks bridge: sessions in {}, app-server {}", state_path.display(), socket.display());
+            bridge::run(
+                &state_path,
+                &mut link,
+                &mut heartbeat,
+                config::bridge_tick(),
+                if once { Some(1) } else { None },
+                &mut |line: &str| outln!("{line}"),
+            )
+            .map_err(|m| CliError {
+                message: m,
+                next: format!("check the state file {} and run drtasks bridge again", state_path.display()),
+            })?;
+            if once {
+                outln!("{}", next("run drtasks bridge in the background to keep the Codex sessions reachable"));
+            }
+        }
         Cmd::Wait { name } => {
             let again = format!("run again: drtasks wait --name {name}");
             let key = config::session_key();
@@ -1225,14 +1384,15 @@ fn run(cmd: Cmd) -> CliResult<()> {
             let answered = loop {
                 let asked = std::time::Instant::now();
                 let mut window = None;
+                // the model as the transcript says it (absent when it cannot be read: nothing is guessed)
+                let model = transcript.read().and_then(|r| r.model);
                 if warm_settings.enabled {
-                    transcript.read();
                     match warm::plan(&warm_settings, &transcript.cache(), warm::now() - idle_since, warm::now()) {
                         warm::Plan::KeepWarm => break Err(poll::Stop::KeepWarm),
                         warm::Plan::Normal { window_secs } => window = window_secs,
                     }
                 }
-                match c.wait(&name, key.as_deref(), window) {
+                match c.wait(&name, key.as_deref(), window, model.as_deref()) {
                     Ok(v) => {
                         backoff.contact();
                         let task = v.get("task").is_some_and(|t| !t.is_null());
@@ -1426,6 +1586,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
             project,
             title,
             role,
+            owner_role,
+            name,
+            ready,
             kind,
             parent,
             description,
@@ -1482,11 +1645,19 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 reviewer_agent,
                 found_in,
                 issue,
+                owner_role,
+                name,
+                ready,
             };
             let fallback = "fix the problem above, then run the same command again".to_string();
-            let v = c
-                .post("/api/tasks", json!(new))
-                .map_err(|e| from_client(e, fallback))?;
+            let v = c.post("/api/tasks", json!(new)).map_err(|e| match &e {
+                // no owner anywhere: the next step is the option that gives one
+                Error::Api { message, .. } if message.contains("no owner role") => {
+                    let next = "run the same command again with --owner-role <role>, or with --name <your session> (its role becomes the owner)";
+                    from_client(e, next.to_string())
+                }
+                _ => from_client(e, fallback),
+            })?;
             let task = to_task(&v)?;
             let who = if task.assignee_role.is_empty() {
                 format!("{}, project {}", task.kind, task.project)
@@ -1496,6 +1667,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 format!("{}, role {}, project {}", task.kind, task.assignee_role, task.project)
             };
             outln!("created {} ({who}): {}", task.id, task.title);
+            if task.owner_role.is_some() {
+                outln!("{}", render::owner_line(&task));
+            }
             if let Some(role) = task.reviewer_role.as_deref() {
                 outln!("reviewer role: {role}");
                 if let Some(a) = task.reviewer_agent.as_deref() {
@@ -1536,6 +1710,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
                     "add the next level under it with: drtasks create --kind {child} --parent {} --title \"...\"; see all with: drtasks list --tree",
                     task.id
                 ),
+                None if task.status == "backlog" => format!(
+                    "it waits in backlog until it is released: drtasks ready {}; follow it with: drtasks show {}",
+                    task.id, task.id
+                ),
                 None => format!(
                     "the {} is queued for the next idle {} session; follow it with: drtasks show {}",
                     task.kind, task.assignee_role, task.id
@@ -1543,12 +1721,12 @@ fn run(cmd: Cmd) -> CliResult<()> {
             };
             outln!("{}", next(&advice));
         }
-        Cmd::Approve { id, name, comment } => {
+        Cmd::Approve { id, name, comment, override_review } => {
             check_id(&id)?;
             let fallback = format!("check the task with: drtasks show {id}");
-            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "usage": if name.is_some() { usage::current_usage() } else { None }}))
-                .map_err(|e| from_client(e, fallback))?;
-            outln!("{id} approved: done");
+            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "override": override_review, "usage": if name.is_some() { usage::current_usage() } else { None }}))
+                .map_err(|e| review_decision_error(e, &id, fallback))?;
+            outln!("{id} approved{}: done", if override_review { " (override)" } else { "" });
             match name {
                 // a reviewer goes back to waiting for the next review
                 Some(n) => outln!("{}", next(&format!("run in the background: drtasks wait --name {n}"))),
@@ -1558,16 +1736,30 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 ),
             }
         }
-        Cmd::Reject { id, name, comment } => {
+        Cmd::Reject { id, name, comment, override_review } => {
             check_id(&id)?;
             let fallback = format!("check the task with: drtasks show {id}");
-            c.post(&format!("/api/tasks/{id}/reject"), json!({"comment": comment, "name": name, "usage": if name.is_some() { usage::current_usage() } else { None }}))
-                .map_err(|e| from_client(e, fallback))?;
-            outln!("{id} rejected: back in the queue with your comment");
+            c.post(&format!("/api/tasks/{id}/reject"), json!({"comment": comment, "name": name, "override": override_review, "usage": if name.is_some() { usage::current_usage() } else { None }}))
+                .map_err(|e| review_decision_error(e, &id, fallback))?;
+            outln!("{id} rejected{}: back in the queue with your comment", if override_review { " (override)" } else { "" });
             match name {
                 Some(n) => outln!("{}", next(&format!("run in the background: drtasks wait --name {n}"))),
                 None => outln!("{}", next(&format!("follow it with: drtasks show {id}"))),
             }
+        }
+        Cmd::Ready { ids, name } => {
+            for id in &ids {
+                check_id(id)?;
+            }
+            for id in &ids {
+                let fallback = format!("check the item with: drtasks show {id}");
+                let v = c
+                    .post(&format!("/api/tasks/{id}/ready"), json!({"name": name}))
+                    .map_err(|e| from_client(e, fallback))?;
+                let task = to_task(&v)?;
+                outln!("{} is {} now", task.id, task.status);
+            }
+            outln!("{}", next("the sessions of its role take it from the queue; see it with: drtasks list --status todo"));
         }
         Cmd::Issue { id, url, clear } => {
             check_id(&id)?;
@@ -1610,6 +1802,7 @@ fn run(cmd: Cmd) -> CliResult<()> {
             points,
             role,
             reviewer_role,
+            owner_role,
             priority,
             kind,
             parent,
@@ -1632,13 +1825,14 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 && points.is_none()
                 && role.is_none()
                 && reviewer_role.is_none()
+                && owner_role.is_none()
                 && priority.is_none()
                 && kind.is_none()
                 && parent.is_none()
                 && !no_parent
             {
                 return Err(CliError {
-                    message: "nothing to change: give at least one of --title, --description, --acceptance, --points, --role, --reviewer-role, --priority, --kind, --parent, --no-parent".to_string(),
+                    message: "nothing to change: give at least one of --title, --description, --acceptance, --points, --role, --reviewer-role, --owner-role, --priority, --kind, --parent, --no-parent".to_string(),
                     next: format!("run it again with an option, for example: drtasks edit {id} --title \"<new title>\""),
                 });
             }
@@ -1652,6 +1846,7 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 points,
                 assignee_role: role,
                 reviewer_role,
+                owner_role,
                 priority,
                 kind,
                 parent,
@@ -1857,8 +2052,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
             // always ended (complete, release, a lost task, cancel, a note, a PING). The server's own
             // long timeout is no reason to wake the agent either.
             let mut backoff = poll::Backoff::from_env();
+            let mut transcript = usage::Counter::from_env();
             let held = loop {
-                match c.hold(&name, &id, key.as_deref()) {
+                let model = transcript.read().and_then(|r| r.model);
+                match c.hold(&name, &id, key.as_deref(), model.as_deref()) {
                     Ok(v) if v["ended"].as_str() == Some("timeout") && v["ping"] != Value::Bool(true) && !v["notes"].as_array().is_some_and(|a| !a.is_empty()) => backoff.contact(),
                     Ok(v) => {
                         backoff.contact();
@@ -1996,6 +2193,7 @@ fn run(cmd: Cmd) -> CliResult<()> {
         Cmd::List {
             filters,
             tree,
+            json,
         } => {
             filters.check()?;
             let query = filters.query();
@@ -2004,6 +2202,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
             let v = c
                 .get("/api/tasks", &pairs)
                 .map_err(|e| from_client(e, fallback))?;
+            if json {
+                outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return Ok(());
+            }
             let tasks: Vec<Task> = v
                 .as_array()
                 .map(|a| a.iter().map(to_task).collect::<CliResult<Vec<_>>>())
@@ -2085,6 +2287,7 @@ fn run(cmd: Cmd) -> CliResult<()> {
         Cmd::Assign {
             id,
             agent,
+            name,
             any,
             priority,
             reviewer_role,
@@ -2113,6 +2316,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
             if let Some(p) = priority {
                 body.insert("priority".into(), json!(p));
             }
+            if let Some(n) = &name {
+                body.insert("name".into(), json!(n));
+            }
             if body.is_empty() {
                 return Err(CliError {
                     message: "nothing to change: give --agent <session name>, --any, --priority <n>, --reviewer-role <role>, --no-reviewer, --reviewer-agent <session name> or --any-reviewer".into(),
@@ -2121,7 +2327,13 @@ fn run(cmd: Cmd) -> CliResult<()> {
             }
             let v = c
                 .post(&format!("/api/tasks/{id}/assign"), Value::Object(body))
-                .map_err(|e| from_client(e, fallback))?;
+                .map_err(|e| match &e {
+                    Error::Api { status: 400, message } if message.contains("needs a reviewer role") => CliError {
+                        message: e.to_string(),
+                        next: format!("give another reviewer role instead of none: drtasks assign {id} --reviewer-role <role>"),
+                    },
+                    _ => from_client(e, fallback.clone()),
+                })?;
             let task = to_task(&v)?;
             let pin = match task.agent.as_deref() {
                 Some(a) => format!("pinned to {a}"),
@@ -2289,7 +2501,35 @@ fn run(cmd: Cmd) -> CliResult<()> {
             );
             outln!("{}", next("see all sessions with: drtasks sessions"));
         }
-        Cmd::Sessions => {
+        Cmd::Sessions { action: Some(SessionsAction::Set { name, effort, model }) } => {
+            let mut body = serde_json::Map::new();
+            if let Some(e) = effort.as_deref() {
+                body.insert("effort".into(), json!(e));
+            }
+            if let Some(m) = model.as_deref() {
+                body.insert("model".into(), json!(m));
+            }
+            let v = c
+                .post(&format!("/api/sessions/{name}/values"), Value::Object(body))
+                .map_err(|e| match e {
+                    Error::Api { status: 404, .. } => CliError {
+                        message: e.to_string(),
+                        next: "see the names with: drtasks sessions".to_string(),
+                    },
+                    Error::Api { status: 400, message } => CliError {
+                        message,
+                        next: format!("give --effort <level> or --model <name> (1 to 40 characters), for example: drtasks sessions set --name {name} --effort high"),
+                    },
+                    other => from_client(other, "fix the problem above, then run the same command again".to_string()),
+                })?;
+            outln!(
+                "{name}: model {}, effort {}",
+                v["model"].as_str().unwrap_or("unknown"),
+                v["effort"].as_str().unwrap_or("unknown")
+            );
+            outln!("{}", next("see every session with: drtasks sessions"));
+        }
+        Cmd::Sessions { action: None } => {
             let fallback = "fix the problem above, then run the same command again".to_string();
             let v = c
                 .get("/api/sessions", &[])
@@ -2300,8 +2540,8 @@ fn run(cmd: Cmd) -> CliResult<()> {
             } else {
                 let width = render::display_width(&rows);
                 outln!(
-                    "{:<14} {:<width$} {:<10} {:<12} {:<10} {:<12} LAST SEEN",
-                    "NAME", "DISPLAY", "ROLE", "PROJECT", "STATE", "HELD"
+                    "{:<14} {:<width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} LAST SEEN",
+                    "NAME", "DISPLAY", "ROLE", "PROJECT", "STATE", "HELD", "MODEL", "EFFORT"
                 );
                 for r in &rows {
                     outln!("{}", render::session_row(r, width));

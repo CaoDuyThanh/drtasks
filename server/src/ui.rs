@@ -11,7 +11,8 @@
 //!   the fallback for client-side routes.
 
 use crate::app::{self, ApiError, AppState};
-use crate::db::TaskFilter;
+use crate::dashboard::{self, ACTIVITY_LEN};
+use crate::db::{DbError, TaskFilter};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderValue, Method, StatusCode, Uri},
@@ -49,6 +50,7 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/api/sessions", get(app::sessions))
         .route("/ui/api/tags", get(app::list_tags))
         .route("/ui/api/overview", get(overview))
+        .route("/ui/api/dashboard", get(dashboard))
         .route("/ui/api/held-since", get(held_since))
         .route("/ui/api/pings", get(pings))
         .route("/ui/events", get(events))
@@ -235,6 +237,42 @@ async fn pings(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         }
     }
     Ok(Json(json!(pinged)))
+}
+
+#[derive(Deserialize)]
+struct DashboardQuery {
+    project: Option<String>,
+    days: Option<u32>,
+}
+
+/// `GET /ui/api/dashboard?project=<p>&days=7|30|90`: the dashboard, read-only (see `dashboard`).
+/// No project means all of them; `days` defaults to 7 and is refused when it is not one of the ranges.
+/// The data is read in one lock, so the parts agree with each other.
+async fn dashboard(
+    State(s): State<AppState>,
+    Query(q): Query<DashboardQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let days = q.days.unwrap_or(7);
+    if !dashboard::RANGES.contains(&days) {
+        return Err(ApiError::from(DbError::Invalid("days must be 7, 30 or 90".into())));
+    }
+    let project = q.project.as_deref().filter(|p| !p.is_empty());
+    let connected = s.live.connected();
+    let db = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let now = db.now_iso()?;
+    let tasks = db.list_tasks_query(&TaskFilter::default())?;
+    let sessions = db.list_sessions()?;
+    let activity = db.recent_events(project, ACTIVITY_LEN as i64)?;
+    drop(db);
+    Ok(Json(dashboard::build(&dashboard::Input {
+        now: &now,
+        days,
+        project,
+        tasks: &tasks,
+        sessions: &sessions,
+        connected: &connected,
+        activity: &activity,
+    })))
 }
 
 // ---------- change stream ----------

@@ -2,6 +2,8 @@
 //! is stored (migration 9) and delivered exactly once through the holder's open connection, or
 //! when it next runs `hold`, `wait` or `register`.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -14,7 +16,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn work(title: &str) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), assignee_role: "dev".into(), points: Some(1.0), ..Default::default() }
 }
 
 fn tmp_path(tag: &str) -> PathBuf {
@@ -140,7 +142,7 @@ fn a_note_is_refused_for_done_cancelled_unheld_unpinned_and_container_items() {
     assert!(matches!(e, DbError::Conflict(ref m) if m.contains("not held") && m.contains("pinned")), "{e}");
     // a container
     let epic = db
-        .create_task(NewTask { project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() })
+        .create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() })
         .unwrap();
     assert!(db.send_note(&epic.id, None, "hello").is_err());
     assert!(matches!(db.send_note("T-999", None, "x").unwrap_err(), DbError::NotFound(_)));
@@ -215,9 +217,9 @@ fn a_cancel_drops_the_notes_that_were_not_delivered() {
 #[test]
 fn a_cancel_of_a_container_drops_the_notes_of_the_items_below_it() {
     let (mut db, path) = setup("cancel-container");
-    let e = db.create_task(NewTask { project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() }).unwrap();
-    let f = db.create_task(NewTask { project: "p1".into(), title: "F".into(), kind: Some("feature".into()), parent: Some(e.id.clone()), ..Default::default() }).unwrap();
-    let s = db.create_task(NewTask { project: "p1".into(), title: "S".into(), kind: Some("story".into()), parent: Some(f.id.clone()), ..Default::default() }).unwrap();
+    let e = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "E".into(), kind: Some("epic".into()), ..Default::default() }).unwrap();
+    let f = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "F".into(), kind: Some("feature".into()), parent: Some(e.id.clone()), ..Default::default() }).unwrap();
+    let s = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: "S".into(), kind: Some("story".into()), parent: Some(f.id.clone()), ..Default::default() }).unwrap();
     let mut new = work("a");
     new.parent = Some(s.id.clone());
     let a = db.create_task(new).unwrap();
@@ -268,14 +270,14 @@ fn a_database_made_by_migration_8_gets_the_notes_table_and_keeps_its_data() {
              DROP TABLE task_search; ALTER TABLE tasks DROP COLUMN issue;",
         )
         .unwrap();
-        for sql in ["ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 8).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 14, "migrations 9 to 14 all ran");
+    assert_eq!(version, 19, "migrations 9 to 18 all ran");
     let (task, ev) = db.get_task("T-1").unwrap();
     assert_eq!(task.title, "old item");
     assert!(ev.iter().all(|e| e.kind != "note" && e.delivery.is_none()), "old events are untouched");
@@ -302,7 +304,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, body: Option<Value>
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -316,7 +318,7 @@ async fn post(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, Value)
 async fn held_app() -> axum::Router {
     let app = app();
     post(&app, "/api/register", json!({"name": "dev-1", "project": "p1", "role": "dev"})).await;
-    post(&app, "/api/tasks", json!({"project": "p1", "title": "A", "assignee_role": "dev", "points": 1.0})).await;
+    post(&app, "/api/tasks", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "points": 1.0})).await;
     let (_, v) = call(&app, Method::GET, "/api/wait?name=dev-1", None).await;
     assert_eq!(v["task"]["id"], "T-1", "{v}");
     post(&app, "/api/tasks/T-1/start", json!({"name": "dev-1", "branch": "master", "folder": "/w"})).await;
@@ -356,7 +358,7 @@ async fn an_open_hold_ends_at_once_with_the_note_and_the_sender_sees_delivered()
     post(&app, "/api/register", json!({"name": "rev-1", "project": "p1", "role": "reviewer"})).await;
     let holding = {
         let app = app.clone();
-        tokio::spawn(async move { call(&app, Method::GET, "/api/hold?name=dev-1&task=T-1", None).await })
+        tokio::spawn(common::within(async move { call(&app, Method::GET, "/api/hold?name=dev-1&task=T-1", None).await }))
     };
     tokio::time::sleep(Duration::from_millis(300)).await; // the hold is open now
     let started = std::time::Instant::now();
@@ -413,7 +415,7 @@ async fn wait_prints_the_notes_before_any_new_task_and_register_delivers_too() {
 async fn a_wait_with_no_work_ends_with_the_notes_alone() {
     let app = app();
     post(&app, "/api/register", json!({"name": "dev-2", "project": "p1", "role": "dev"})).await;
-    post(&app, "/api/tasks", json!({"project": "p1", "title": "P", "assignee_role": "dev", "agent": "dev-2"})).await;
+    post(&app, "/api/tasks", json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "P", "assignee_role": "dev", "agent": "dev-2"})).await;
     // pinned and unheld: the note is queued for dev-2; wait hands over the task and the note
     post(&app, "/api/tasks/T-1/note", json!({"text": "mind the cache"})).await;
     let (_, w) = call(&app, Method::GET, "/api/wait?name=dev-2", None).await;

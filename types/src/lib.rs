@@ -61,6 +61,18 @@ pub struct Task {
     /// keeps its status and is only listed here, so a UI can flag it.
     #[serde(default)]
     pub blocked_by: Vec<String>,
+    /// The owner role: the role that is responsible for the item. It is the effective owner: the
+    /// item's own owner, else its nearest ancestor's (see `owner_from`). `null` when neither has one.
+    #[serde(default)]
+    pub owner_role: Option<String>,
+    /// `T-<n>` of the ancestor the owner role is inherited from; `null` when the item has its own
+    /// owner or none.
+    #[serde(default)]
+    pub owner_from: Option<String>,
+    /// The session that created the item; `null` for the person (or for items created before this
+    /// was recorded).
+    #[serde(default)]
+    pub created_by: Option<String>,
     /// Role of the sessions that review this item once it is completed. `null`: manual review
     /// (the architect approves or rejects with the CLI, as before).
     #[serde(default)]
@@ -68,6 +80,9 @@ pub struct Task {
     /// Pins the review to one session by name.
     #[serde(default)]
     pub reviewer_agent: Option<String>,
+    /// The reviewer role was not given when the item was created: it is the owner role (default).
+    #[serde(default)]
+    pub reviewer_defaulted: bool,
     /// The session that holds the review (the item is `reviewing`).
     #[serde(default)]
     pub reviewer: Option<String>,
@@ -315,6 +330,29 @@ pub struct Session {
     pub project: String,
     pub role: String,
     pub last_seen: String,
+    /// The Codex thread this session works in (`register --codex-thread`); `null` for a Claude session.
+    #[serde(default)]
+    pub codex_thread: Option<String>,
+    /// A Codex session is reachable while the host bridge heartbeats for it, within the heartbeat
+    /// timeout: a stored thread id alone is not reachability.
+    #[serde(default)]
+    pub codex_reachable: bool,
+    /// The model the session runs on, and when it was last set (`register --model`, `sessions set`).
+    /// `null` when unknown: never guessed.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub model_updated_at: Option<String>,
+    /// The reasoning effort of the session, and when it was last set (`register --effort`, `sessions set`).
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub effort_updated_at: Option<String>,
+    /// A value set more than 24 hours ago is flagged stale.
+    #[serde(default)]
+    pub model_stale: bool,
+    #[serde(default)]
+    pub effort_stale: bool,
     /// A readable name for the session: the one it was registered or renamed with, else the
     /// Claude Code session title it reported, else its name. Empty from an older server.
     #[serde(default)]
@@ -332,6 +370,10 @@ pub struct Waiting {
     /// `not_listening` (no session of the role has an open `wait`), `pinned_limited` (it is pinned to
     /// `agent`, which is limited: the pin is dropped after `DRTASKS_PIN_WAIT_SECS`) or
     /// `pinned_not_listening` (pinned to `agent`, which is not listening).
+    /// For a review (`in_review`) the reasons are: `no_reviewer_connected` (no session of the reviewer
+    /// role has an open `wait` or `hold`), `all_reviewers_busy` (they are connected, but busy with other
+    /// work: no alarm), `pinned_not_connected` / `pinned_busy` (pinned to `agent`, which is not connected
+    /// / busy) and `only_implementer` (the only eligible session is the implementer, `agent`).
     pub reason: String,
     /// The role whose sessions it waits for.
     pub role: String,
@@ -380,7 +422,8 @@ pub struct NewTask {
     /// Ids of work items of the same project the new item depends on (task and bug only).
     #[serde(default)]
     pub depends_on: Option<Vec<String>>,
-    /// Role of the sessions that review the item after completion (task and bug only).
+    /// Role of the sessions that review the item after completion (task and bug only). Without it the
+    /// owner role is the reviewer role; a task or bug always keeps one.
     #[serde(default)]
     pub reviewer_role: Option<String>,
     /// Pin the review to one session by name; needs `reviewer_role`.
@@ -392,6 +435,18 @@ pub struct NewTask {
     /// A link to the issue this item tracks in an outside system (http or https).
     #[serde(default)]
     pub issue: Option<String>,
+    /// The owner role. Without it the item inherits its parent's owner, else takes the role of the
+    /// creating session (`name`); with none of these the item is refused.
+    #[serde(default)]
+    pub owner_role: Option<String>,
+    /// The creating session's name: its role is the owner when nothing else gives one, and it is
+    /// recorded as `created_by`. Without it the person creates the item.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Release the item straight to `todo`, ready for the sessions of its role. Without it the item
+    /// starts in `backlog` and is released later with `ready`.
+    #[serde(default)]
+    pub ready: bool,
 }
 
 /// Input for editing an item (`PATCH /api/tasks/:id`): every field is optional, at least one must
@@ -413,6 +468,9 @@ pub struct EditTask {
     pub assignee_role: Option<String>,
     #[serde(default)]
     pub reviewer_role: Option<String>,
+    /// The owner role of the item (its own, not the inherited one). Containers too.
+    #[serde(default)]
+    pub owner_role: Option<String>,
     #[serde(default)]
     pub priority: Option<i64>,
     /// `task` or `bug`: work items only switch between these two.

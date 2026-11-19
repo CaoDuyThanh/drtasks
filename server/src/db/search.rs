@@ -47,6 +47,8 @@ pub struct SearchFilters {
     pub status: Option<String>,
     pub kind: Option<String>,
     pub role: Option<String>,
+    /// The effective owner role (an inherited owner counts), see `owner_role` of the item.
+    pub owner_role: Option<String>,
     /// Pinned to this session.
     pub agent: Option<String>,
     /// A session that worked on it, from the history (`assigned`).
@@ -273,6 +275,7 @@ impl Db {
             .filter(|t| status.map_or(true, |x| t.status == x))
             .filter(|t| f.kind.as_deref().map_or(true, |x| t.kind == x))
             .filter(|t| f.role.as_deref().map_or(true, |x| t.assignee_role == x))
+            .filter(|t| f.owner_role.as_deref().map_or(true, |x| t.owner_role.as_deref() == Some(x)))
             .filter(|t| f.agent.as_deref().map_or(true, |x| t.agent.as_deref() == Some(x)))
             .filter(|t| holders.as_ref().map_or(true, |s| s.contains(&num(t))))
             .filter(|t| reviewers.as_ref().map_or(true, |s| s.contains(&num(t)) || f.reviewer.as_deref() == t.reviewer.as_deref()))

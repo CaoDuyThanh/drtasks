@@ -2,6 +2,8 @@
 //! `edited` event with the old and the new text of each changed field, so nothing is ever lost; the
 //! session that works on the item is told through the notes of T-32; the search index follows.
 
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
@@ -13,7 +15,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 fn work(title: &str) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         description: format!("description of {title}"),
@@ -25,7 +27,7 @@ fn work(title: &str) -> NewTask {
 }
 
 fn container(kind: &str, title: &str, parent: Option<&str>) -> NewTask {
-    NewTask { project: "p1".into(), title: title.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
+    NewTask { ready: true, owner_role: Some("architect".into()), project: "p1".into(), title: title.into(), kind: Some(kind.into()), parent: parent.map(String::from), ..Default::default() }
 }
 
 fn under(mut n: NewTask, parent: &str) -> NewTask {
@@ -414,10 +416,10 @@ fn a_new_role_must_fit_the_session_the_item_is_pinned_to() {
 fn the_reviewer_role_can_be_changed() {
     let (mut db, path) = setup("reviewerrole");
     let t = db.create_task(work("A")).unwrap();
-    assert_eq!(t.reviewer_role, None);
+    assert_eq!(t.reviewer_role.as_deref(), Some("architect"), "a new item takes the owner role as its reviewer role");
     db.edit_task(&t.id, &EditTask { reviewer_role: Some("reviewer".into()), ..Default::default() }).unwrap();
     assert_eq!(get(&db, &t.id).reviewer_role.as_deref(), Some("reviewer"));
-    assert_eq!(changes(&edited_events(&db, &t.id)[0])["reviewer_role"], json!({"old": null, "new": "reviewer"}));
+    assert_eq!(changes(&edited_events(&db, &t.id)[0])["reviewer_role"], json!({"old": "architect", "new": "reviewer"}));
     cleanup(&path);
 }
 
@@ -518,7 +520,7 @@ fn nothing_moves_under_a_cancelled_container_or_into_another_project() {
     assert_eq!(get(&db, &t.id).parent.as_deref(), Some(s1.id.as_str()));
     // another project
     db.register(Some("x-1"), "p2", "dev").unwrap();
-    let foreign = db.create_task(NewTask { project: "p2".into(), title: "S".into(), kind: Some("story".into()), ..Default::default() }).unwrap();
+    let foreign = db.create_task(NewTask { ready: true, owner_role: Some("architect".into()), project: "p2".into(), title: "S".into(), kind: Some("story".into()), ..Default::default() }).unwrap();
     let m = invalid(db.edit_task(&t.id, &EditTask { parent: Some(foreign.id.clone()), ..Default::default() }));
     assert!(m.contains("project"), "{m}");
     cleanup(&path);
@@ -772,7 +774,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
         }
         None => Body::empty(),
     };
-    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let resp = common::within(app.clone().oneshot(req.body(body).unwrap())).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -781,7 +783,7 @@ async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: 
 #[tokio::test]
 async fn patch_edits_an_item_and_every_payload_shows_edited_at() {
     let app = app();
-    let (s, _) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0}))).await;
+    let (s, _) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev", "points": 2.0}))).await;
     assert_eq!(s, StatusCode::CREATED);
     let (s, v) = call(&app, Method::PATCH, "/api/tasks/T-1", true, Some(json!({"title": "A2", "points": 5.0, "acceptance": "1. x"}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -806,7 +808,7 @@ async fn patch_edits_an_item_and_every_payload_shows_edited_at() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["changed"], json!([]));
     // a parent can be removed with no_parent
-    let (_, _) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "S", "kind": "story"}))).await;
+    let (_, _) = call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "S", "kind": "story"}))).await;
     let (s, v) = call(&app, Method::PATCH, "/api/tasks/T-1", true, Some(json!({"parent": "T-2"}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["task"]["parent"], "T-2");
@@ -818,7 +820,7 @@ async fn patch_edits_an_item_and_every_payload_shows_edited_at() {
 #[tokio::test]
 async fn patch_answers_400_409_404_and_401_and_ui_api_cannot_patch() {
     let app = app();
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev"}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"}))).await;
     let (s, v) = call(&app, Method::PATCH, "/api/tasks/T-1", true, Some(json!({"title": " "}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().contains("title"), "{v}");
@@ -841,7 +843,7 @@ async fn patch_tells_the_holder_through_its_hold() {
     let db = Db::open(&db_path.to_string_lossy()).unwrap();
     let app = router(AppState::new(db, TOKEN.to_string(), PathBuf::from("/nonexistent"), Duration::from_millis(200)));
     call(&app, Method::POST, "/api/register", true, Some(json!({"name": "dev-1", "project": "p1", "role": "dev"}))).await;
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev"}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"}))).await;
     let (s, v) = call(&app, Method::GET, "/api/wait?name=dev-1", true, None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     call(&app, Method::POST, "/api/tasks/T-1/start", true, Some(json!({"name": "dev-1", "branch": "m", "folder": "/w"}))).await;
@@ -870,7 +872,7 @@ async fn an_edit_is_announced_on_the_ui_change_stream_and_one_that_changes_nothi
     let db = Db::open(":memory:").unwrap();
     let state = AppState::new(db, TOKEN.to_string(), PathBuf::from("/nonexistent"), Duration::from_millis(200));
     let app = router(state.clone());
-    call(&app, Method::POST, "/api/tasks", true, Some(json!({"project": "p1", "title": "A", "assignee_role": "dev"}))).await;
+    call(&app, Method::POST, "/api/tasks", true, Some(json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "A", "assignee_role": "dev"}))).await;
     let before = *state.changes.borrow();
     let (s, _) = call(&app, Method::PATCH, "/api/tasks/T-1", true, Some(json!({"title": "A"}))).await;
     assert_eq!(s, StatusCode::OK);

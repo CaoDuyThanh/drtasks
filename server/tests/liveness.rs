@@ -6,7 +6,7 @@ use drtasks_types::NewTask;
 use std::path::PathBuf;
 
 fn work(title: &str, reviewer_role: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: title.into(),
         assignee_role: "dev".into(),
@@ -17,7 +17,7 @@ fn work(title: &str, reviewer_role: Option<&str>) -> NewTask {
 }
 
 fn container(kind: &str, parent: Option<&str>) -> NewTask {
-    NewTask {
+    NewTask { ready: true, owner_role: Some("architect".into()),
         project: "p1".into(),
         title: kind.into(),
         kind: Some(kind.into()),
