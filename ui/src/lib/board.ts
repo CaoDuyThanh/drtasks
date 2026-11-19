@@ -13,6 +13,7 @@ export interface ColumnDef {
 /** The board's columns, in order. A finished item that waits for its review and one being reviewed share In review. */
 export const COLUMNS: ColumnDef[] = [
   { key: "blocked", label: "Blocked", statuses: ["blocked"], hideWhenEmpty: true },
+  { key: "backlog", label: "Backlog", statuses: ["backlog"], hideWhenEmpty: true },
   { key: "todo", label: "To do", statuses: ["todo"], hideWhenEmpty: false },
   { key: "in_progress", label: "In progress", statuses: ["in_progress"], hideWhenEmpty: false },
   { key: "stalled", label: "Stalled", statuses: ["stalled"], hideWhenEmpty: true },

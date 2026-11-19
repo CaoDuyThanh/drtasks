@@ -22,7 +22,7 @@ export function Shell() {
         <div id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
           <Outlet />
         </div>
-        {pathname !== "/sessions" && <SessionsPanel />}
+        {pathname !== "/sessions" && pathname !== "/dashboard" && <SessionsPanel />}
       </div>
       <TaskDrawer />
       <LiveAnnouncer />

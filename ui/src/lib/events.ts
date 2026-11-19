@@ -30,6 +30,7 @@ const LABELS: Record<string, string> = {
   undepends: "Dependency removed",
   reviewer_role: "Reviewer role changed",
   reviewer_agent: "Review pin changed",
+  owner_role: "Owner role changed",
 };
 
 /** A readable name for an event kind; a kind this UI does not know becomes "Waiting for legal". */
@@ -88,6 +89,7 @@ const EDIT_FIELDS: Record<string, { label: string; text: boolean }> = {
   points: { label: "Points", text: false },
   role: { label: "Role", text: false },
   reviewer_role: { label: "Reviewer role", text: false },
+  owner_role: { label: "Owner role", text: false },
   priority: { label: "Priority", text: false },
   kind: { label: "Kind", text: false },
   parent: { label: "Parent", text: false },

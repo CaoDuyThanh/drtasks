@@ -18,6 +18,16 @@ export function waitingSentence(w: Waiting, now: number = Date.now(), timeZone?:
       }`;
     case "pinned_not_listening":
       return `Waiting: pinned to ${w.agent ?? "a session"}, which is not listening`;
+    case "no_reviewer_connected":
+      return `Waiting: no reviewer of role ${w.role} is connected`;
+    case "all_reviewers_busy":
+      return `Waiting: all reviewers of role ${w.role} are busy`;
+    case "pinned_not_connected":
+      return `Waiting: pinned agent ${w.agent ?? "?"} is not connected`;
+    case "pinned_busy":
+      return `Waiting: pinned agent ${w.agent ?? "?"} is busy`;
+    case "only_implementer":
+      return `Waiting: only reviewer is the implementer (${w.agent ?? "?"})`;
     default:
       return `Waiting: ${w.reason.replace(/_/g, " ")}`;
   }

@@ -18,7 +18,7 @@ export interface SortState {
 }
 
 const KIND_ORDER = ["epic", "feature", "story", "task", "bug"];
-const STATUS_ORDER = ["todo", "blocked", "in_progress", "stalled", "in_review", "reviewing", "done", "cancelled"];
+const STATUS_ORDER = ["backlog", "todo", "blocked", "in_progress", "stalled", "in_review", "reviewing", "done", "cancelled"];
 
 /** Case-insensitive (but not accent-insensitive) and aware of the language of the browser. */
 const collator = new Intl.Collator(undefined, { sensitivity: "accent" });
@@ -62,6 +62,8 @@ function keyOf(column: string, t: Task): number | string | null {
       return text(t.branch);
     case "reviewer":
       return text(t.reviewer) ?? text(t.reviewer_agent) ?? text(t.reviewer_role); // as the column shows it
+    case "owner":
+      return text(t.owner_role); // the effective owner, inherited ones included, as the column shows it
     case "tags":
       return t.tags.length === 0 ? null : `${String(t.tags.length).padStart(6, "0")} ${[...t.tags].sort().join(" ")}`; // how many, then alphabetical
     case "dependencies":

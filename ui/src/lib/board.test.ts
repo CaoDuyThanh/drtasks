@@ -8,6 +8,7 @@ describe("columns", () => {
   it("are in this order, with these labels", () => {
     expect(COLUMNS.map((c) => [c.key, c.label])).toEqual([
       ["blocked", "Blocked"],
+      ["backlog", "Backlog"],
       ["todo", "To do"],
       ["in_progress", "In progress"],
       ["stalled", "Stalled"],
@@ -51,6 +52,7 @@ describe("columns", () => {
   it("puts every status into its column, review states together, an unknown status into Other", () => {
     const by = Object.fromEntries(buildColumns(boardTasks()).map((c) => [c.def.key, ids(c.cards)]));
     expect(by).toEqual({
+      backlog: [],
       blocked: ["T-6"],
       todo: ["T-4"],
       in_progress: ["T-5", "T-14"], // priority first
@@ -70,12 +72,13 @@ describe("columns", () => {
       task("T-4", { priority: -1 }),
       task("T-3", { priority: 7 }),
     ];
-    expect(ids(buildColumns(items)[1].cards)).toEqual(["T-3", "T-30", "T-2", "T-10", "T-4"]);
+    expect(ids(buildColumns(items)[2].cards)).toEqual(["T-3", "T-30", "T-2", "T-10", "T-4"]);
   });
 
   it("totals the items and the points of each column; no points count as zero", () => {
     const totals = Object.fromEntries(buildColumns(boardTasks()).map((c) => [c.def.key, [c.count, c.points]]));
     expect(totals).toEqual({
+      backlog: [0, 0],
       blocked: [1, 1],
       todo: [1, 2],
       in_progress: [2, 4],
@@ -86,7 +89,7 @@ describe("columns", () => {
       other: [1, 1],
     });
     expect(buildColumns([]).every((c) => c.count === 0 && c.points === 0)).toBe(true);
-    expect(buildColumns([task("T-1", { points: 0.5 }), task("T-2", { points: 0.25 })])[1].points).toBe(0.75);
+    expect(buildColumns([task("T-1", { points: 0.5 }), task("T-2", { points: 0.25 })])[2].points).toBe(0.75);
   });
 
   describe("which columns are shown", () => {
@@ -112,6 +115,7 @@ describe("columns", () => {
     it("shows every column, empty ones too, when asked", () => {
       expect(keys(visibleColumns(buildColumns([]), true))).toEqual([
         "blocked",
+        "backlog",
         "todo",
         "in_progress",
         "stalled",

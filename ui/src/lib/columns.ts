@@ -9,7 +9,7 @@ export interface ColumnOption {
   label: string;
 }
 
-/** Every column the table can show, in table order: the ten that were always there, then the ten that are off by default. */
+/** Every column the table can show, in table order: the ten that were always there, then the ones that are off by default. */
 export const COLUMN_OPTIONS: ColumnOption[] = [
   { id: "id", label: "ID" },
   { id: "kind", label: "Kind" },
@@ -23,6 +23,7 @@ export const COLUMN_OPTIONS: ColumnOption[] = [
   { id: "tags", label: "Tags" },
   { id: "branch", label: "Branch" },
   { id: "reviewer", label: "Reviewer" },
+  { id: "owner", label: "Owner" },
   { id: "dependencies", label: "Dependencies" },
   { id: "review_rounds", label: "Review rounds" },
   { id: "created", label: "Created" },

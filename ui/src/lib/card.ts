@@ -9,7 +9,7 @@ export const MAX_TAGS = 3;
 export const MAX_PROGRESS_CHARS = 200;
 
 /** Statuses whose own column already says (or hides) that the item is waiting for a dependency. */
-const NOT_RUNNING = ["todo", "blocked", "done", "cancelled"];
+const NOT_RUNNING = ["backlog", "todo", "blocked", "done", "cancelled"];
 
 /** An agent is working on these (the item is in progress, or the review is being carried out). A container is never confirmed: its status is only computed from its children. */
 const WORKING = ["in_progress", "reviewing"];

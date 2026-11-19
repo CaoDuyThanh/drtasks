@@ -41,6 +41,35 @@ async function page(extra: Parameters<typeof mockBackend>[0] = {}) {
 const row = (name: string) => screen.getByTestId(`session-${name}`);
 
 describe("Sessions page", () => {
+  it("shows the model and the effort with their time, unknown when never set and stale after 24 hours", async () => {
+    await page({
+      sessions: [
+        session("dev-5", { state: "idle", model: "m1", model_updated_at: "2026-11-17T11:00:00.000Z", effort: "high", effort_updated_at: "2026-11-17T11:59:00.000Z" }),
+        session("dev-6", { state: "idle", model: null, effort: null }),
+        session("dev-7", { state: "idle", model: "m2", model_updated_at: "2026-11-15T12:00:00.000Z", model_stale: true, effort: "low", effort_updated_at: "2026-11-17T11:00:00.000Z" }),
+      ],
+    });
+    expect(within(row("dev-5")).getByTestId("session-model")).toHaveTextContent("m1");
+    expect(within(row("dev-5")).getByTestId("session-effort")).toHaveTextContent("high");
+    expect(within(row("dev-6")).getByTestId("session-model")).toHaveTextContent("unknown");
+    expect(within(row("dev-6")).getByTestId("session-effort")).toHaveTextContent("unknown");
+    expect(within(row("dev-7")).getByTestId("session-model")).toHaveTextContent("m2 (stale)");
+    expect(within(row("dev-7")).getByTestId("session-effort")).not.toHaveTextContent("stale");
+  });
+
+  it("shows a Codex session with its reachability and its thread", async () => {
+    await page({
+      sessions: [
+        session("codex-1", { role: "reviewer", state: "idle", codex_thread: "01a1f450-17d9", codex_reachable: true }),
+        session("codex-2", { role: "reviewer", state: "idle", codex_thread: "01a1f451-aaaa", codex_reachable: false }),
+        session("dev-3", { state: "idle" }),
+      ],
+    });
+    expect(within(row("codex-1")).getByTestId("codex-reachability")).toHaveTextContent("Reachable: thread 01a1f450-17d9");
+    expect(within(row("codex-2")).getByTestId("codex-reachability")).toHaveTextContent("Unreachable: thread 01a1f451-aaaa");
+    expect(within(row("dev-3")).queryByTestId("codex-reachability")).toBeNull();
+  });
+
   it("lists every session with its name, role, project and state chip", async () => {
     await page();
     expect(screen.getByRole("heading", { level: 1, name: "Sessions" })).toBeInTheDocument();

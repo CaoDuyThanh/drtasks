@@ -5,7 +5,7 @@ import { StatusBadge } from "./StatusBadge";
 
 describe("StatusBadge", () => {
   const cases: [string, string][] = [
-    ["todo", "To do"],
+    ["backlog", "Backlog"], ["todo", "To do"],
     ["blocked", "Blocked"],
     ["in_progress", "In progress"],
     ["stalled", "Stalled"],

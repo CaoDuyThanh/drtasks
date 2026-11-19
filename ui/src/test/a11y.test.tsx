@@ -4,7 +4,7 @@ import axe, { type Result } from "axe-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppRoutes } from "@/App";
 import { FakeEventSource } from "@/test/fakeEventSource";
-import { boardTasks, demoTasks, detail, event, session, task } from "@/test/fixtures";
+import { boardTasks, dashboard, demoTasks, detail, event, session, task } from "@/test/fixtures";
 import { mockBackend } from "@/test/mockApi";
 import { renderWithApp } from "@/test/render";
 
@@ -97,6 +97,12 @@ beforeEach(() => {
     },
     sessions: [session("dev-1", { state: "listening" }), session("dev-2", { state: "busy", held: ["T-5"] }), session("dev-3", { state: "stalled" })],
     heldSince: { "T-5": "2026-11-17T09:00:00.000Z" },
+    dashboard: dashboard({
+      status_counts: { backlog: 1, todo: 2, blocked: 1, in_progress: 1, in_review: 1, done: 3 },
+      attention: { reviews_waiting: [{ id: "T-5", title: "Form loses focus", reason: "no_reviewer_connected", role: "reviewer", since: "2026-11-17T11:00:00.000Z", age_secs: 3600 }], blocked: [], stalled: [], limited: [] },
+      agents: [{ name: "dev-2", display_name: "dev-2", role: "dev", project: "drtasks", state: "busy", connected: true, limited_until: null, holds: [{ id: "T-5", title: "Form loses focus", status: "in_progress" }] }],
+      activity: [{ at: "2026-11-17T11:59:00.000Z", task: "T-5", title: "Form loses focus", kind: "started", session: "dev-2", text: "reading the code" }],
+    }),
   });
 });
 
@@ -117,6 +123,8 @@ describe("accessibility (axe-core)", () => {
     ["the detail of an item that asks a question, with its notes", "/task/T-32", () => screen.findByTestId("detail-header")],
     ["the detail of an item with an edit history and attachments", "/task/T-33", () => screen.findByRole("list", { name: "Attachments" })],
     ["the sessions page", "/sessions", () => screen.findByRole("list", { name: "Sessions" })],
+    ["the dashboard", "/dashboard", () => screen.findByRole("heading", { level: 2, name: "Work by status" })],
+    ["the dashboard of one project", "/dashboard?project=drtasks", () => screen.findByRole("heading", { level: 2, name: "Work by status" })],
     ["the task drawer over the backlog", "/?task=T-5", () => screen.findByRole("dialog")],
   ])("%s has no accessibility violation", async (_name, url, ready) => {
     const { container } = renderWithApp(<AppRoutes />, url);
@@ -174,9 +182,9 @@ describe("accessibility (axe-core)", () => {
     await screen.findByText(/points done/);
     if (everything) {
       await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-      const menu = screen.getByRole("group", { name: /^Columns \d+ of 20$/ });
+      const menu = screen.getByRole("group", { name: /^Columns \d+ of 21$/ });
       for (const box of within(menu).getAllByRole("checkbox")) if (!(box as HTMLInputElement).checked) await userEvent.click(box);
-      expect(within(menu).getByText("Columns 20 of 20")).toBeInTheDocument();
+      expect(within(menu).getByText("Columns 21 of 21")).toBeInTheDocument();
     }
     expect(summary(await violations(container))).toEqual([]);
   });
@@ -210,7 +218,7 @@ describe("accessibility (axe-core)", () => {
   });
 
   it("every page has one h1 and headings that do not skip a level", async () => {
-    for (const url of ["/", "/kanban", "/kanban?lane=role", "/gantt", "/task/T-5", "/sessions"]) {
+    for (const url of ["/", "/kanban", "/kanban?lane=role", "/gantt", "/task/T-5", "/sessions", "/dashboard"]) {
       const { container, unmount } = renderWithApp(<AppRoutes />, url);
       await screen.findByText(/points done/);
       await screen.findByRole("heading", { level: 1 });

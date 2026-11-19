@@ -32,6 +32,8 @@ function items() {
       branch: "feature/login",
       reviewer: "rev-1",
       reviewer_role: "reviewer",
+      owner_role: "lead",
+      owner_from: "T-1",
       depends_on: ["T-3"],
       review_rounds: 2,
       created_at: "2026-11-10T08:00:00.000Z",
@@ -52,7 +54,7 @@ async function backlog(url = "/", tasks = items()) {
 
 const headers = () => within(screen.getByRole("treegrid")).getAllByRole("columnheader").map((h) => h.textContent);
 const button = () => screen.getByRole("button", { name: /^Columns/ });
-const menu = () => screen.getByRole("group", { name: /^Columns \d+ of 20$/ });
+const menu = () => screen.getByRole("group", { name: /^Columns \d+ of 21$/ });
 const box = (label: string) => within(menu()).getByRole("checkbox", { name: label }) as HTMLInputElement;
 const open = async () => userEvent.click(button());
 const row = (title: string) => within(screen.getByRole("treegrid")).getAllByRole("row").find((r) => r.textContent?.includes(title))!;
@@ -71,10 +73,10 @@ describe("the default", () => {
     await backlog();
     await open();
     expect(button()).toHaveAttribute("aria-expanded", "true");
-    expect(within(menu()).getAllByRole("checkbox")).toHaveLength(20);
-    expect(within(menu()).getByText("Columns 10 of 20")).toBeInTheDocument();
+    expect(within(menu()).getAllByRole("checkbox")).toHaveLength(21);
+    expect(within(menu()).getByText("Columns 10 of 21")).toBeInTheDocument();
     for (const label of DEFAULTS) expect(box(label)).toBeChecked();
-    for (const label of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) expect(box(label)).not.toBeChecked();
+    for (const label of ["Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) expect(box(label)).not.toBeChecked();
   });
 });
 
@@ -84,20 +86,21 @@ describe("toggling", () => {
     await open();
     await userEvent.click(box("Branch"));
     expect(headers()).toEqual([...DEFAULTS, "Branch"]);
-    expect(within(menu()).getByText("Columns 11 of 20")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 11 of 21")).toBeInTheDocument();
     expect(within(row("Reviewed item")).getByText("feature/login")).toBeInTheDocument();
     await userEvent.click(box("Kind"));
     expect(headers()).toEqual(["ID", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags", "Branch"]);
     await userEvent.click(box("Branch"));
     expect(headers()).not.toContain("Branch");
-    expect(within(menu()).getByText("Columns 9 of 20")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 9 of 21")).toBeInTheDocument();
   });
 
   it("the new columns show their fields, a dash for missing data, and timestamps as relative time with the exact time on hover", async () => {
     await backlog();
     await open();
-    for (const label of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) await userEvent.click(box(label));
+    for (const label of ["Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) await userEvent.click(box(label));
     const full = row("Reviewed item");
+    expect(within(full).getByText("lead")).toHaveAttribute("title", "inherited from T-1");
     expect(within(full).getByText("feature/login")).toBeInTheDocument();
     expect(within(full).getByText("rev-1")).toBeInTheDocument();
     expect(within(full).getByRole("link", { name: "T-3" })).toBeInTheDocument(); // dependencies
@@ -133,7 +136,7 @@ describe("the Title", () => {
     await open();
     for (const label of DEFAULTS.filter((l) => l !== "Title")) await userEvent.click(box(label));
     expect(headers()).toEqual(["Title"]);
-    expect(within(menu()).getByText("Columns 1 of 20")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 1 of 21")).toBeInTheDocument();
     // the tree still works: indentation, expand and collapse
     expect(row("The epic")).toBeDefined();
     await userEvent.click(screen.getByRole("button", { name: "Collapse T-1" }));
@@ -150,7 +153,7 @@ describe("Reset to default", () => {
     expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
     await userEvent.click(within(menu()).getByRole("button", { name: "Reset to default" }));
     expect(headers()).toEqual(DEFAULTS);
-    expect(within(menu()).getByText("Columns 10 of 20")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 10 of 21")).toBeInTheDocument();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 });
@@ -179,7 +182,7 @@ describe("the menu", () => {
     await open();
     await userEvent.click(box("Branch"));
     expect(menu()).toBeInTheDocument();
-    await userEvent.click(within(menu()).getByText("Columns 11 of 20"));
+    await userEvent.click(within(menu()).getByText("Columns 11 of 21"));
     expect(menu()).toBeInTheDocument();
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("group", { name: /^Columns/ })).not.toBeInTheDocument();

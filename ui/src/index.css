@@ -32,6 +32,9 @@
     --status-blocked: 25 90% 31%;
     --status-active: 217 80% 48%;
     --status-review: 262 60% 52%;
+    /* chart series of the dashboard tokens graph (validated: validate_palette.js, light surface) */
+    --chart-work: #1b6ec2;
+    --chart-review: #b35f00;
     --status-stalled: 0 72% 45%;
     --status-done: 150 60% 30%;
     --status-cancelled: 220 8% 38%;
@@ -64,6 +67,8 @@
       --status-blocked: 30 90% 60%;
       --status-active: 213 90% 66%;
       --status-review: 262 80% 74%;
+      --chart-work: #4a9be0;
+      --chart-review: #d9782a;
       --status-stalled: 0 80% 66%;
       --status-done: 145 55% 52%;
       --status-cancelled: 220 8% 66%;
@@ -97,6 +102,8 @@
     --status-stalled: 0 80% 66%;
     --status-done: 145 55% 52%;
     --status-cancelled: 220 8% 66%;
+    --chart-work: #4a9be0;
+    --chart-review: #d9782a;
   }
 
   /* People who asked their system for less motion get none: no pulsing skeletons, no transitions,

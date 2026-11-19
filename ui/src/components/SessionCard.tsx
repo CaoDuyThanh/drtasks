@@ -10,6 +10,23 @@ import { cn } from "@/lib/utils";
 const LINK = "rounded-sm font-mono text-xs underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 /** One session: who it is, its state, what it holds and since when, when it was last seen. `compact` is the side panel's version. */
+/** A model or an effort: the value with the time it was set; `unknown` when never set; `stale` after 24 hours. */
+function ValueText({ value, at, stale }: { value?: string | null; at?: string | null; stale?: boolean }) {
+  if (!value) return <>unknown</>;
+  return (
+    <>
+      {value}
+      {stale ? " (stale)" : ""}
+      {at && (
+        <>
+          {" "}
+          <RelativeTime iso={at} />
+        </>
+      )}
+    </>
+  );
+}
+
 export function SessionCard({
   session,
   tasksById,
@@ -51,6 +68,22 @@ export function SessionCard({
           <dd>
             <RelativeTime iso={session.last_seen} />
           </dd>
+          <dt className="text-muted-foreground">Model</dt>
+          <dd data-testid="session-model">
+            <ValueText value={session.model} at={session.model_updated_at} stale={session.model_stale} />
+          </dd>
+          <dt className="text-muted-foreground">Effort</dt>
+          <dd data-testid="session-effort">
+            <ValueText value={session.effort} at={session.effort_updated_at} stale={session.effort_stale} />
+          </dd>
+          {session.codex_thread && (
+            <>
+              <dt className="text-muted-foreground">Codex</dt>
+              <dd data-testid="codex-reachability" className="break-all">
+                {session.codex_reachable ? "Reachable" : "Unreachable"}: thread {session.codex_thread}
+              </dd>
+            </>
+          )}
         </dl>
       )}
 

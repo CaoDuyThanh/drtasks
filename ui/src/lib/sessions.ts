@@ -1,4 +1,4 @@
-import { CircleCheck, CirclePause, Hammer, Hourglass, TriangleAlert, type LucideIcon } from "lucide-react";
+import { CircleCheck, CircleOff, CirclePause, Hammer, Hourglass, TriangleAlert, type LucideIcon } from "lucide-react";
 import type { Session, Task } from "@/lib/api";
 import type { StatusGroup } from "@/lib/status";
 import { isWorkItem } from "@/lib/board";
@@ -16,6 +16,8 @@ export const SESSION_STATES: SessionStateInfo[] = [
   { key: "listening", label: "Listening", group: "done", icon: CircleCheck },
   { key: "busy", label: "Busy", group: "active", icon: Hammer },
   { key: "idle", label: "Idle", group: "todo", icon: CirclePause },
+  // the dashboard: registered, not connected and holding nothing
+  { key: "offline", label: "Offline", group: "todo", icon: CircleOff },
   { key: "stalled", label: "Stalled", group: "stalled", icon: TriangleAlert },
   // the Claude usage limit: not listening on purpose, so not the alarm of "not listening"
   { key: "limited", label: "Limit reached", group: "blocked", icon: Hourglass },

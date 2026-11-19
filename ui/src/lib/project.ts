@@ -21,7 +21,7 @@ function saveProject(project: string) {
 }
 
 /** The pages that have the project as a filter in their URL. */
-const FILTER_PAGES = ["/", "/kanban", "/gantt"];
+const FILTER_PAGES = ["/", "/kanban", "/gantt", "/dashboard"];
 
 /**
  * The project the person is looking at. It is the `project` in the URL; the choice is remembered

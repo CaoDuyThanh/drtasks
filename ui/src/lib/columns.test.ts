@@ -9,14 +9,14 @@ afterEach(() => {
 const ids = (set: ReadonlySet<string>) => [...set].sort();
 
 describe("the columns", () => {
-  it("are the ten that exist today, then the ten that are off by default, in table order", () => {
+  it("are the ten that exist today, then the ones that are off by default, in table order", () => {
     expect(COLUMN_OPTIONS.map((c) => c.id)).toEqual([
       "id", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags",
-      "branch", "reviewer", "dependencies", "review_rounds", "created", "updated", "first_started", "finished", "issue", "tokens",
+      "branch", "reviewer", "owner", "dependencies", "review_rounds", "created", "updated", "first_started", "finished", "issue", "tokens",
     ]);
     expect(COLUMN_OPTIONS.map((c) => c.label)).toEqual([
       "ID", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags",
-      "Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished", "Issue", "Tokens",
+      "Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished", "Issue", "Tokens",
     ]);
   });
 

@@ -3,6 +3,7 @@ import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Shell } from "@/components/Shell";
 import { LiveProvider } from "@/lib/live";
 import { Backlog } from "@/pages/Backlog";
+import { Dashboard } from "@/pages/Dashboard";
 import { Gantt } from "@/pages/Gantt";
 import { Kanban } from "@/pages/Kanban";
 import { NotFound } from "@/pages/NotFound";
@@ -24,6 +25,7 @@ export function AppRoutes() {
         <Route path="kanban" element={<Kanban />} />
         <Route path="gantt" element={<Gantt />} />
         <Route path="sessions" element={<Sessions />} />
+        <Route path="dashboard" element={<Dashboard />} />
         <Route path="task/:id" element={<TaskPage />} />
         <Route path="*" element={<NotFound />} />
       </Route>

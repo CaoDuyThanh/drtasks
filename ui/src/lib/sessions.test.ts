@@ -3,11 +3,12 @@ import { session, task } from "@/test/fixtures";
 import { isNotReceiving, rolesWithoutSession, sessionStateInfo, SESSION_STATES } from "./sessions";
 
 describe("session states", () => {
-  it("knows listening, busy, idle, stalled and limited", () => {
+  it("knows listening, busy, idle, offline, stalled and limited", () => {
     expect(SESSION_STATES.map((s) => [s.key, s.label])).toEqual([
       ["listening", "Listening"],
       ["busy", "Busy"],
       ["idle", "Idle"],
+      ["offline", "Offline"],
       ["stalled", "Stalled"],
       ["limited", "Limit reached"],
     ]);

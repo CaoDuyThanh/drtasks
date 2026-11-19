@@ -61,9 +61,10 @@ export function PausedMarker({ until }: { until: string }) {
 /** Why a queued item is not handed out: every session limited, nobody listening, a pin. Plain text with an icon. */
 export function WaitingReasonMarker({ waiting }: { waiting: Waiting }) {
   const now = useNow(30_000);
-  const limited = waiting.reason === "limited" || waiting.reason === "pinned_limited";
+  // a review that busy reviewers keep waiting is no alarm; only limits and a review nobody else can take are
+  const alarm = ["limited", "pinned_limited", "only_implementer"].includes(waiting.reason);
   return (
-    <span data-testid="waiting-reason" className={`inline-flex items-start gap-1 text-xs ${limited ? "text-status-blocked" : "text-muted-foreground"}`}>
+    <span data-testid="waiting-reason" className={`inline-flex items-start gap-1 text-xs ${alarm ? "text-status-blocked" : "text-muted-foreground"}`}>
       <Hourglass aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />
       <span>{waitingSentence(waiting, now)}</span>
     </span>

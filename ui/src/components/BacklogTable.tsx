@@ -221,6 +221,17 @@ columns.push(
     },
   },
   {
+    id: "owner",
+    header: "Owner",
+    // the owner role; an owner inherited from an ancestor says so in the tooltip
+    meta: { label: "Owner", prefix: true, empty: (i) => !i.owner_role, cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,
+    cell: ({ row }) => {
+      const { item } = row.original;
+      if (!item.owner_role) return dash;
+      return <span title={item.owner_from ? `inherited from ${item.owner_from}` : undefined}>{item.owner_role}</span>;
+    },
+  },
+  {
     id: "dependencies",
     header: "Dependencies",
     meta: { label: "Depends on", prefix: true, empty: (i) => i.depends_on.length === 0, cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,

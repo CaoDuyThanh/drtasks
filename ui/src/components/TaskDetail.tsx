@@ -293,7 +293,7 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
   const sectionLevel = level + 1;
   const cancelledDeps = t.blocked_by.filter((id) => byId.get(id)?.status === "cancelled");
   const hasRelations = children.length > 0 || t.depends_on.length > 0 || t.blocked_by.length > 0 || !!t.found_in;
-  const hasRouting = hasFacts([t.assignee_role, t.agent, t.priority !== 0, t.reviewer_role, t.reviewer_agent]);
+  const hasRouting = hasFacts([t.assignee_role, t.owner_role, t.created_by, t.agent, t.priority !== 0, t.reviewer_role, t.reviewer_agent]);
   const view = cardView(t);
   const attachments = t.attachments ?? [];
   const working = t.status === "in_progress" || t.status === "reviewing";
@@ -436,6 +436,8 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
           <Facts
             rows={[
               ["Assignee role", t.assignee_role],
+              ["Owner", t.owner_role && (t.owner_from ? `${t.owner_role} (from ${t.owner_from})` : t.owner_role)],
+              ["Created by", t.created_by],
               ["Pinned to", t.agent],
               ["Priority", t.priority !== 0 && String(t.priority)],
               ["Reviewer role", t.reviewer_role],

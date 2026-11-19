@@ -1,5 +1,6 @@
 import {
   Ban,
+  Inbox,
   CircleCheck,
   CircleX,
   CircleDashed,
@@ -23,6 +24,7 @@ export interface StatusInfo {
 
 /** Every status the API can return, in the order of an item's life. */
 export const STATUSES: StatusInfo[] = [
+  { key: "backlog", label: "Backlog", group: "todo", icon: Inbox },
   { key: "todo", label: "To do", group: "todo", icon: CircleDashed },
   { key: "blocked", label: "Blocked", group: "blocked", icon: Ban },
   { key: "in_progress", label: "In progress", group: "active", icon: LoaderCircle },

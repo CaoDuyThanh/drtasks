@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { OverviewData, SearchHit, SearchResult, Session, Task, TaskDetail } from "@/lib/api";
+import type { DashboardData, OverviewData, SearchHit, SearchResult, Session, Task, TaskDetail } from "@/lib/api";
 
 export interface Backend {
   tasks: Task[] | "error" | "pending";
@@ -13,6 +13,8 @@ export interface Backend {
   pings: Record<string, string>;
   /** `/ui/api/search`: an answer for a query string, an error, or (by default) a plain substring search of the title, description and acceptance criteria. */
   search?: ((params: URLSearchParams) => SearchResult) | "error" | "pending";
+  /** `/ui/api/dashboard`: the answer for the project asked for (null: all projects), an error, or pending. */
+  dashboard?: DashboardData | ((project: string | null) => DashboardData) | "error" | "pending";
   calls: string[];
 }
 
@@ -57,6 +59,12 @@ export function mockBackend(initial: Partial<Backend> = {}): Backend {
         return ok(fakeSearch(Array.isArray(backend.tasks) ? backend.tasks : [], params));
       }
       if (url.startsWith("/ui/api/overview")) return ok(backend.overview);
+      if (url.startsWith("/ui/api/dashboard")) {
+        if (backend.dashboard === "pending") return new Promise(() => {});
+        if (backend.dashboard === "error" || backend.dashboard === undefined) return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+        const project = new URLSearchParams(url.split("?")[1] ?? "").get("project");
+        return ok(typeof backend.dashboard === "function" ? backend.dashboard(project) : backend.dashboard);
+      }
       if (url.startsWith("/ui/api/held-since")) return ok(backend.heldSince);
       if (url.startsWith("/ui/api/pings")) return ok(backend.pings);
       if (url.startsWith("/ui/api/sessions")) {

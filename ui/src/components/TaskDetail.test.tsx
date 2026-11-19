@@ -244,6 +244,17 @@ describe("TaskDetail sections", () => {
     expect(screen.queryByText(/^No /)).not.toBeInTheDocument(); // no "No description" placeholders
   });
 
+  it("shows the owner with the ancestor it is inherited from, and who created the item", async () => {
+    const t = task("T-9", { owner_role: "lead", owner_from: "T-1", created_by: "dev-3", assignee_role: "dev" });
+    mockBackend({ tasks: [t], details: { "T-9": detail(t) } });
+    page("T-9");
+    await screen.findByTestId("detail-header");
+    const routing = section("Routing");
+    const fact = (label: string) => within(routing).getByText(label).nextElementSibling?.textContent;
+    expect(fact("Owner")).toBe("lead (from T-1)");
+    expect(fact("Created by")).toBe("dev-3");
+  });
+
   it("shows a section for just the facts that exist", async () => {
     const t = task("T-9", { agent: "dev-3", assignee_role: "dev" });
     mockBackend({ tasks: [t], details: { "T-9": detail(t) } });

@@ -262,14 +262,14 @@ describe("the Tokens column of the backlog", () => {
   const row = (title: string) => within(screen.getByRole("treegrid")).getAllByRole("row").find((r) => r.textContent?.includes(title))!;
   async function showColumn() {
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 20$/ })).getByRole("checkbox", { name: "Tokens" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("checkbox", { name: "Tokens" }));
   }
 
-  it("is off by default and offered by the chooser, which now has 20 columns", async () => {
+  it("is off by default and offered by the chooser, which now has 21 columns", async () => {
     await backlog();
     expect(headers()).not.toContain("Tokens");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    const menu = screen.getByRole("group", { name: "Columns 10 of 20" });
+    const menu = screen.getByRole("group", { name: "Columns 10 of 21" });
     const box = within(menu).getByRole("checkbox", { name: "Tokens" });
     expect(box).not.toBeChecked();
     await userEvent.click(box);

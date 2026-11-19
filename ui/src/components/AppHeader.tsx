@@ -83,6 +83,7 @@ export function AppHeader() {
     { to: { pathname: "/kanban", search: filterSearch }, label: "Kanban", end: false },
     { to: { pathname: "/gantt", search: filterSearch }, label: "Gantt", end: false },
     { to: { pathname: "/sessions", search: projectSearch }, label: "Sessions", end: false },
+    { to: { pathname: "/dashboard", search: projectSearch }, label: "Dashboard", end: false },
   ];
 
   const projects = data ? [...new Set([...data.projects, ...(project ? [project] : [])])] : project ? [project] : [];

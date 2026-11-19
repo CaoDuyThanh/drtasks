@@ -1,4 +1,4 @@
-import type { Session, Task, TaskDetail, TaskEvent } from "@/lib/api";
+import type { DashboardData, Session, Task, TaskDetail, TaskEvent } from "@/lib/api";
 
 /** A task as `/ui/api/tasks` returns it; only what a test cares about needs to be given. */
 export function task(id: string, over: Partial<Task> = {}): Task {
@@ -125,4 +125,31 @@ export function timelineTasks(): Task[] {
     task("T-12", { parent: "T-11", title: "Quick fix", status: "done", created_at: at("05", "08:00"), first_started_at: at("05", "10:00"), finished_at: at("05", "12:00"), wait_seconds: 7200 }),
     task("T-13", { title: "Old record", status: "done", created_at: at("08", "10:00"), finished_at: at("09", "10:00") }),
   ];
+}
+
+/** An empty dashboard for `project` (all projects when null); a test sets the parts it cares about. */
+export function dashboard(over: Partial<DashboardData> = {}): DashboardData {
+  return {
+    project: null,
+    days: 7,
+    from: "2026-11-11",
+    to: "2026-11-17",
+    generated_at: "2026-11-17T12:00:00.000Z",
+    status_counts: { backlog: 0, todo: 0, blocked: 0, in_progress: 0, in_review: 0, done: 0 },
+    attention: { reviews_waiting: [], blocked: [], stalled: [], limited: [] },
+    agents: [],
+    activity: [],
+    tokens: {
+      totals: { work: tokenSum(0), review: tokenSum(0), total: tokenSum(0), completed: 0 },
+      without_cost: 0,
+      top: [],
+      series: [],
+    },
+    ...over,
+  };
+}
+
+/** A token sum with `billable` tokens and the rest zero (a known count). */
+export function tokenSum(billable: number) {
+  return { output: billable, input: 0, cache_write: 0, cache_read: 0, billable };
 }

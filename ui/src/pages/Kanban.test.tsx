@@ -105,7 +105,7 @@ describe("Kanban columns", () => {
     expect(toggle).not.toBeChecked();
     await userEvent.click(toggle);
     expect(url()).toBe("/?empty=1");
-    expect(headerKeys()).toEqual(["blocked", "todo", "in_progress", "stalled", "in_review", "done", "cancelled", "other"]);
+    expect(headerKeys()).toEqual(["blocked", "backlog", "todo", "in_progress", "stalled", "in_review", "done", "cancelled", "other"]);
     expect(within(screen.getByRole("list", { name: "Blocked" })).getByText("No items")).toBeInTheDocument();
     await userEvent.click(toggle);
     expect(url()).toBe("/");
@@ -113,7 +113,7 @@ describe("Kanban columns", () => {
 
   it("start with empty columns shown when the URL says so", async () => {
     await board("/?empty=1", [task("T-4")]);
-    expect(headerKeys()).toHaveLength(8);
+    expect(headerKeys()).toHaveLength(9);
     expect(screen.getByRole("checkbox", { name: "Show empty columns" })).toBeChecked();
   });
 });

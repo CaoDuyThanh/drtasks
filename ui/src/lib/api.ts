@@ -24,7 +24,7 @@ export interface Task {
   title: string;
   assignee_role: string;
   points: number | null;
-  /** todo, blocked, in_progress, stalled, in_review, reviewing, done; a container's status is
+  /** backlog, todo, blocked, in_progress, stalled, in_review, reviewing, done; a container's status is
    *  computed from its children. A picked item is in_progress (a picked review reviewing) at once. */
   status: string;
   /** The session that holds the item. */
@@ -39,6 +39,12 @@ export interface Task {
   worker?: string | null;
   branch?: string | null;
   folder?: string | null;
+  /** The owner role: the item's own, else its nearest ancestor's (`owner_from` names it). */
+  owner_role?: string | null;
+  /** `T-<n>` of the ancestor the owner is inherited from; null when it is the item's own or none. */
+  owner_from?: string | null;
+  /** The session that created the item; null for the person or for items made before this was recorded. */
+  created_by?: string | null;
   reviewer_role?: string | null;
   reviewer_agent?: string | null;
   /** The session that holds the review. */
@@ -175,6 +181,57 @@ export interface OverviewData {
   by_status: Record<string, number>;
 }
 
+/** `/ui/api/dashboard`: what the dashboard page shows (the token figures come with a later page). */
+export interface DashboardData {
+  project: string | null;
+  days: number;
+  from: string;
+  to: string;
+  generated_at: string;
+  /** Work items per status; the six counted statuses are always present. */
+  status_counts: Record<string, number>;
+  attention: {
+    reviews_waiting: { id: string; title: string; reason: string | null; role: string | null; since: string; age_secs: number | null }[];
+    blocked: { id: string; title: string; blocked_by: string[] }[];
+    stalled: { id: string; title: string; holder: string | null; holder_seen_at: string | null; age_secs: number | null }[];
+    limited: { id: string; title: string; reason: string; agent: string | null; until: string | null }[];
+  };
+  agents: {
+    name: string;
+    display_name: string;
+    role: string;
+    project: string;
+    /** `listening`, `busy`, `limited`, `stalled` or `offline`. */
+    state: string;
+    connected: boolean;
+    limited_until: string | null;
+    holds: { id: string; title: string; status: string }[];
+  }[];
+  activity: { at: string; task: string; title: string; kind: string; session: string | null; text: string | null }[];
+  /** The tokens of the range (see `server/src/dashboard.rs`): counts that are unknown are left out and counted in `without_cost`. */
+  tokens: {
+    totals: { work: TokenSum; review: TokenSum; total: TokenSum; completed: number };
+    without_cost: number;
+    top: { id: string; title: string; work: TokenSum; review: TokenSum; billable: number }[];
+    series: {
+      date: string;
+      work: TokenSum;
+      review: TokenSum;
+      completed: number;
+      avg_billable_per_completed: number | null;
+    }[];
+  };
+}
+
+/** A sum of known token counts. `billable` is output + fresh input + cache writes; `cache_read` is kept apart. */
+export interface TokenSum {
+  output: number;
+  input: number;
+  cache_write: number;
+  cache_read: number;
+  billable: number;
+}
+
 export class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -222,7 +279,7 @@ export async function fetchTaskDetail(id: string, signal?: AbortSignal): Promise
 
 /** Why a queued item sits in its queue (see `lib/limits.ts` for the words). */
 export interface Waiting {
-  /** limited, not_listening, pinned_limited or pinned_not_listening. */
+  /** limited, not_listening, pinned_limited or pinned_not_listening; for a review: no_reviewer_connected, all_reviewers_busy, pinned_not_connected, pinned_busy or only_implementer. */
   reason: string;
   role: string;
   /** The session the item is pinned to. */
@@ -247,6 +304,18 @@ export interface Session {
   limited_until?: string | null;
   /** Ids of the items the session holds. */
   held: string[];
+  /** The Codex thread the session works in (`register --codex-thread`); absent or null for a Claude session. */
+  codex_thread?: string | null;
+  /** A Codex session is reachable while the host bridge heartbeats for it (within the heartbeat timeout). */
+  codex_reachable?: boolean;
+  /** The model and the reasoning effort, when set; null or absent when unknown (never guessed). */
+  model?: string | null;
+  model_updated_at?: string | null;
+  effort?: string | null;
+  effort_updated_at?: string | null;
+  /** A value set more than 24 hours ago. */
+  model_stale?: boolean;
+  effort_stale?: boolean;
 }
 
 export function fetchSessions(signal?: AbortSignal): Promise<Session[]> {
@@ -275,4 +344,13 @@ export async function fetchPings(signal?: AbortSignal): Promise<Record<string, s
   } catch {
     return {};
   }
+}
+
+/** The dashboard of one project (all projects when none is given). Read-only. */
+export function fetchDashboard(project?: string, days?: number, signal?: AbortSignal): Promise<DashboardData> {
+  const params = new URLSearchParams();
+  if (project) params.set("project", project);
+  if (days) params.set("days", String(days));
+  const query = params.toString() ? `?${params}` : "";
+  return getJson<DashboardData>(`/ui/api/dashboard${query}`, signal);
 }

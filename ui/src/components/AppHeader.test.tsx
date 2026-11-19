@@ -117,7 +117,7 @@ describe("AppHeader navigation", () => {
     mockBackend({ overview: overview() });
     renderWithApp(<AppHeader />, "/kanban?status=done&tag=ui&lane=role&empty=1&project=other");
     const nav = screen.getByRole("navigation", { name: "Views" });
-    expect(within(nav).getAllByRole("link").map((l) => l.textContent)).toEqual(["Backlog", "Kanban", "Gantt", "Sessions"]);
+    expect(within(nav).getAllByRole("link").map((l) => l.textContent)).toEqual(["Backlog", "Kanban", "Gantt", "Sessions", "Dashboard"]);
     expect(within(nav).getByRole("link", { name: "Backlog" })).toHaveAttribute("href", "/?project=other&status=done&tag=ui");
     expect(within(nav).getByRole("link", { name: "Kanban" })).toHaveAttribute("href", "/kanban?project=other&status=done&tag=ui");
     expect(within(nav).getByRole("link", { name: "Gantt" })).toHaveAttribute("href", "/gantt?project=other&status=done&tag=ui");
