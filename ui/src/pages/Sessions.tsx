@@ -3,6 +3,7 @@ import { LoadError } from "@/components/LoadError";
 import { RoleWarnings } from "@/components/RoleWarnings";
 import { SessionCard } from "@/components/SessionCard";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ofProject, useSelectedProject } from "@/lib/project";
 import { useSessionsData } from "@/lib/useSessions";
 
 function SessionsSkeleton() {
@@ -15,28 +16,43 @@ function SessionsSkeleton() {
   );
 }
 
-/** `/sessions`: who is registered, what each session is doing and who is not getting work. Read-only. */
+/**
+ * `/sessions`: who is registered, what each session is doing and who is not getting work. Read-only.
+ * With a project chosen in the header (`?project=`) it lists the sessions of that project only, and
+ * the role warnings look at its items and sessions only.
+ */
 export function Sessions() {
+  const project = useSelectedProject();
   const { sessions, tasks, heldSince, pings } = useSessionsData();
   const tasksById = useMemo(() => new Map((tasks.data ?? []).map((t) => [t.id, t])), [tasks.data]);
+  const shownSessions = useMemo(() => ofProject(sessions.data ?? [], project), [sessions.data, project]);
+  const shownTasks = useMemo(() => ofProject(tasks.data ?? [], project), [tasks.data, project]);
 
   return (
     <main className="container space-y-4 py-6">
       <h1 className="text-xl font-semibold tracking-tight">Sessions</h1>
 
-      {sessions.data && tasks.data && <RoleWarnings tasks={tasks.data} sessions={sessions.data} />}
+      {sessions.data && tasks.data && <RoleWarnings tasks={shownTasks} sessions={shownSessions} />}
 
       {sessions.isError && <LoadError hasData={!!sessions.data} onRetry={() => void sessions.refetch()} />}
       {sessions.isPending && <SessionsSkeleton />}
 
-      {sessions.data && sessions.data.length === 0 && (
+      {sessions.data && shownSessions.length === 0 && (
         <p className="rounded-lg border border-dashed p-8 text-center text-muted-foreground">
-          No sessions are registered yet. A session shows up here when it runs <code className="font-mono">drtasks register</code>.
+          {project ? (
+            <>
+              No session is registered in project <span className="font-medium">{project}</span> yet. A session shows up here when it runs <code className="font-mono">drtasks register</code> in that project.
+            </>
+          ) : (
+            <>
+              No sessions are registered yet. A session shows up here when it runs <code className="font-mono">drtasks register</code>.
+            </>
+          )}
         </p>
       )}
-      {sessions.data && sessions.data.length > 0 && (
+      {sessions.data && shownSessions.length > 0 && (
         <ul aria-label="Sessions" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {sessions.data.map((s) => (
+          {shownSessions.map((s) => (
             <SessionCard key={s.name} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} />
           ))}
         </ul>

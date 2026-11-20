@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { storedProject, useProjectSelection } from "./project";
+import { ofProject, storedProject, useProjectSelection } from "./project";
 
 let api: ReturnType<typeof useProjectSelection>;
 function Probe() {
@@ -52,10 +52,10 @@ describe("useProjectSelection", () => {
     await waitFor(() => expect(url()).toBe("/gantt?zoom=day&project=website"));
   });
 
-  it("does not rewrite the URL of other pages, but still reports the remembered project", () => {
+  it("does not rewrite the URL of the detail page, but still reports the remembered project", () => {
     localStorage.setItem("drtasks-project", "drtasks");
-    setup("/sessions");
-    expect(url()).toBe("/sessions");
+    setup("/task/T-5");
+    expect(url()).toBe("/task/T-5");
     expect(project()).toBe("drtasks");
   });
 
@@ -97,5 +97,33 @@ describe("useProjectSelection", () => {
     act(() => api.select("other"));
     expect(url()).toBe("/?project=other");
     expect(storedProject()).toBeNull();
+  });
+});
+
+describe("ofProject", () => {
+  const items = [
+    { name: "dev-1", project: "drtasks" },
+    { name: "web-1", project: "website" },
+    { name: "dev-2", project: "drtasks" },
+  ];
+  it("keeps the items of the project, in their order", () => {
+    expect(ofProject(items, "drtasks").map((i) => i.name)).toEqual(["dev-1", "dev-2"]);
+    expect(ofProject(items, "website").map((i) => i.name)).toEqual(["web-1"]);
+  });
+  it("keeps all of them with no project, or an empty one", () => {
+    expect(ofProject(items, undefined)).toEqual(items);
+    expect(ofProject(items, "")).toEqual(items);
+  });
+  it("is empty for a project that has nothing", () => {
+    expect(ofProject(items, "nowhere")).toEqual([]);
+  });
+});
+
+describe("the sessions page follows the project too", () => {
+  it("puts the remembered project into the address of /sessions, like the backlog", async () => {
+    localStorage.setItem("drtasks-project", "website");
+    setup("/sessions");
+    await waitFor(() => expect(url()).toBe("/sessions?project=website"));
+    expect(project()).toBe("website");
   });
 });

@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { RoleWarnings } from "@/components/RoleWarnings";
 import { SessionCard } from "@/components/SessionCard";
 import { Button } from "@/components/ui/button";
+import { ofProject, useSelectedProject } from "@/lib/project";
 import { useSessionsData } from "@/lib/useSessions";
 
 const KEY = "drtasks-sessions-panel";
@@ -27,9 +28,13 @@ function initialOpen(): boolean {
 /** A collapsible side panel with a compact list of the sessions, for the views that are not the sessions page. */
 export function SessionsPanel() {
   const [open, setOpen] = useState(initialOpen);
+  const project = useSelectedProject();
   const { sessions, tasks, heldSince, pings } = useSessionsData();
   const tasksById = useMemo(() => new Map((tasks.data ?? []).map((t) => [t.id, t])), [tasks.data]);
-  const count = sessions.data?.length;
+  // the panel follows the project chosen in the header, like the sessions page
+  const shown = useMemo(() => (sessions.data ? ofProject(sessions.data, project) : undefined), [sessions.data, project]);
+  const shownTasks = useMemo(() => (tasks.data ? ofProject(tasks.data, project) : undefined), [tasks.data, project]);
+  const count = shown?.length;
 
   const toggle = () => {
     const next = !open;
@@ -64,13 +69,15 @@ export function SessionsPanel() {
 
       {open && (
         <div className="space-y-3 px-3 pb-4">
-          {sessions.data && tasks.data && <RoleWarnings tasks={tasks.data} sessions={sessions.data} />}
+          {shown && shownTasks && <RoleWarnings tasks={shownTasks} sessions={shown} />}
           {sessions.isPending && <p className="text-sm text-muted-foreground">Loading…</p>}
           {sessions.isError && <p className="text-sm text-destructive">Cannot load the sessions.</p>}
-          {sessions.data && sessions.data.length === 0 && <p className="text-sm text-muted-foreground">No sessions are registered.</p>}
-          {sessions.data && sessions.data.length > 0 && (
+          {shown && shown.length === 0 && (
+            <p className="text-sm text-muted-foreground">{project ? "No session is registered in this project." : "No sessions are registered."}</p>
+          )}
+          {shown && shown.length > 0 && (
             <ul aria-label="Registered sessions" className="space-y-2">
-              {sessions.data.map((s) => (
+              {shown.map((s) => (
                 <SessionCard key={s.name} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} compact />
               ))}
             </ul>
