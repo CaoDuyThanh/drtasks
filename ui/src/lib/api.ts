@@ -205,6 +205,10 @@ export interface DashboardData {
     state: string;
     connected: boolean;
     limited_until: string | null;
+    /** The account's provider (`anthropic`, `openai`, ...), or null when the session has no account. */
+    account_provider?: string | null;
+    /** True for a Codex session (it has a Codex thread). */
+    codex?: boolean;
     holds: { id: string; title: string; status: string }[];
   }[];
   activity: { at: string; task: string; title: string; kind: string; session: string | null; text: string | null }[];
@@ -316,6 +320,32 @@ export interface Session {
   /** A value set more than 24 hours ago. */
   model_stale?: boolean;
   effort_stale?: boolean;
+  /** The provider account of the session (`register --account`), or null when it has none. */
+  account?: { label: string; provider: string } | null;
+}
+
+/** One window of a provider account: `5h` or `weekly`. A window with no reading has a null percent and state `unknown`. */
+export interface AccountWindow {
+  window: "5h" | "weekly" | string;
+  used_percent: number | null;
+  /** When the window resets (UTC ISO), when the source says so. */
+  resets_at: string | null;
+  updated_at: string | null;
+  source: string | null;
+  /** fresh, stale (older than the server's setting), reset (its reset time has passed) or unknown (no reading). */
+  state: "fresh" | "stale" | "reset" | "unknown" | string;
+  age_secs: number | null;
+}
+
+/** A provider account and its quota windows (`GET /ui/api/accounts`). */
+export interface Account {
+  label: string;
+  provider: string;
+  /** How many sessions name this account. */
+  sessions: number;
+  /** A window at or above this percent is a warning (`DRTASKS_QUOTA_WARN_PERCENT`). */
+  warn_percent: number;
+  windows: AccountWindow[];
 }
 
 export function fetchSessions(signal?: AbortSignal): Promise<Session[]> {
@@ -353,4 +383,9 @@ export function fetchDashboard(project?: string, days?: number, signal?: AbortSi
   if (days) params.set("days", String(days));
   const query = params.toString() ? `?${params}` : "";
   return getJson<DashboardData>(`/ui/api/dashboard${query}`, signal);
+}
+
+/** The provider accounts with their quota windows (read-only; no token). */
+export function fetchAccounts(signal?: AbortSignal): Promise<Account[]> {
+  return getJson<Account[]>("/ui/api/accounts", signal);
 }

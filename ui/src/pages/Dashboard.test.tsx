@@ -7,7 +7,7 @@ import { dashboard } from "@/test/fixtures";
 import { FakeEventSource } from "@/test/fakeEventSource";
 import { mockBackend } from "@/test/mockApi";
 import { renderWithApp } from "@/test/render";
-import type { DashboardData } from "@/lib/api";
+import type { Account, DashboardData } from "@/lib/api";
 
 beforeEach(() => {
   FakeEventSource.reset();
@@ -184,5 +184,33 @@ describe("Dashboard project filter", () => {
     expect(screen.getByText("Project website")).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("/dashboard?project=website");
     expect(backend.calls).toContain("/ui/api/dashboard?project=website&days=7");
+  });
+});
+
+describe("Dashboard quota", () => {
+  it("has a Quota section, and lists an account at or above its warning percent under Needs attention", async () => {
+    const account: Account = {
+      label: "home",
+      provider: "anthropic",
+      sessions: 2,
+      warn_percent: 90,
+      windows: [
+        { window: "5h", used_percent: 94, resets_at: "2026-11-17T14:10:00.000Z", updated_at: "2026-11-17T11:58:00.000Z", source: "claude_statusline", state: "fresh", age_secs: 120 },
+        { window: "weekly", used_percent: 40, resets_at: null, updated_at: "2026-11-17T11:58:00.000Z", source: "api", state: "fresh", age_secs: 120 },
+      ],
+    };
+    mockBackend({ dashboard: busy(), accounts: [account] });
+    renderWithApp(<Dashboard />, "/dashboard");
+
+    const quota = await screen.findByRole("region", { name: "Quota" });
+    expect(within(quota).getByTestId("quota-home")).toHaveTextContent("anthropic · home");
+    expect(within(quota).getByTestId("window-5h")).toHaveTextContent("94% used");
+    expect(within(quota).getByTestId("window-weekly")).toHaveTextContent("40% used");
+
+    const attention = screen.getByRole("region", { name: /Needs attention/ });
+    expect(attention).toHaveTextContent("Quota at the warning percent");
+    expect(attention).toHaveTextContent("home is at 94% of its 5 h window");
+    // the weekly window at 40% is below the warning, so it is not listed
+    expect(attention).not.toHaveTextContent("weekly window");
   });
 });

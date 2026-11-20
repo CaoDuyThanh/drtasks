@@ -372,12 +372,7 @@ fn git_repo(tag: &str, name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let repo = root.join(name);
     let sub = repo.join("src/deep");
     std::fs::create_dir_all(&sub).unwrap();
-    let ok = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .unwrap()
-        .success();
+    let ok = common::launch::status(Command::new("git").args(["init", "-q"]).current_dir(&repo)).unwrap().success();
     assert!(ok, "git init failed");
     (root, repo, sub)
 }
@@ -621,13 +616,14 @@ fn register_in_a_worktree_uses_the_main_repo_and_without_git_the_folder_name() {
     let main = root.join("main-repo");
     std::fs::create_dir_all(&main).unwrap();
     let git = |dir: &PathBuf, args: &[&str]| {
-        let ok = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .unwrap()
-            .success();
+        let ok = common::launch::status(
+            Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir),
+        )
+        .unwrap()
+        .success();
         assert!(ok, "git {args:?} failed");
     };
     git(&main, &["init", "-q"]);
@@ -4108,4 +4104,81 @@ fn no_transcript_or_one_that_cannot_be_read_changes_nothing_and_breaks_nothing()
     assert!(!o.status.success(), "the hold still answers: T-99 does not exist");
     assert!(!String::from_utf8_lossy(&o.stderr).contains("panicked"), "{:?}", o);
     assert_eq!(stored_model(&s, "dev-1"), before);
+}
+
+// ---------- provider accounts (T-93) ----------
+
+/// The CLI's error for a command: exit 1, `error: ...` on stderr and a `next:` line on stdout.
+fn refused(o: &Output, what: &str) {
+    assert_eq!(o.status.code(), Some(1), "{what}: {}", stdout(o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.starts_with("error: "), "{what}: {err}");
+    assert!(last_line(&stdout(o)).starts_with("next: "), "{what}: {}", stdout(o));
+}
+
+#[test]
+fn accounts_set_stores_a_reading_refuses_bad_input_and_the_list_shows_it() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1", "--account", "home", "--provider", "anthropic"]);
+
+    // a window other than 5h or weekly, and a percent outside 0 to 100: refused, nothing stored
+    let o = run(&s.url, &["accounts", "set", "home", "--window", "monthly", "--used", "5"]);
+    refused(&o, "a bad window");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("5h or weekly"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run(&s.url, &["accounts", "set", "home", "--window", "5h", "--used", "150"]);
+    refused(&o, "a percent above 100");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("0 to 100"), "{}", String::from_utf8_lossy(&o.stderr));
+
+    // a reading: printed with what was done and a next line
+    let out = ok(&s.url, &["accounts", "set", "home", "--window", "5h", "--used", "42"]);
+    assert!(out.contains("home: 5h stored at 42% (manual reading, fresh)"), "{out}");
+    let list = ok(&s.url, &["accounts"]);
+    assert!(list.contains("home") && list.contains("anthropic") && list.contains("42% (fresh"), "{list}");
+    assert!(list.contains("unknown"), "the weekly window has no reading: {list}");
+
+    // a second session names the same account: it shares it, and the sessions show the link
+    let out = ok(&s.url, &["sessions", "set", "--name", "dev-1", "--account", "work", "--provider", "openai"]);
+    assert!(out.contains("account work (openai)"), "{out}");
+    let list = ok(&s.url, &["accounts"]);
+    assert!(list.contains("work") && list.contains("openai"), "{list}");
+}
+
+// ---------- the Claude status line (T-94) ----------
+
+#[test]
+fn the_status_line_reports_both_windows_for_the_account_and_prints_the_short_text_and_nothing_on_bad_input() {
+    let s = start_server(300);
+    let home = cost_home("statusline");
+    ok_as(&s.url, &home, DEV_SESSION, &["register", "--role", "dev", "--project", "p1", "--name", "dev-1"]);
+    let state = home.join("state");
+    let run_line = |input: &str, account: Option<&str>| -> Spawned {
+        let mut c = cost_cli(&s.url, &home, DEV_SESSION, "3600");
+        c.env("XDG_STATE_HOME", &state);
+        if let Some(a) = account {
+            c.env("DRTASKS_ACCOUNT", a);
+        }
+        let mut child = c.args(["statusline"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child
+    };
+    // the windows reset in the future (a reset that has passed would show no percent)
+    let five = now_secs() as i64 + 18_000;
+    let week = now_secs() as i64 + 604_800;
+    let both = format!(r#"{{"session_id":"{DEV_SESSION}","rate_limits":{{"five_hour":{{"used_percentage":23,"resets_at":{five}}},"seven_day":{{"used_percentage":41,"resets_at":{week}}}}}}}"#);
+    let o = run_line(&both, Some("home")).output_within();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(stdout(&o).trim_end(), "5h 23% · wk 41%");
+    let list = ok(&s.url, &["accounts"]);
+    assert!(list.contains("home") && list.contains("23% (fresh") && list.contains("41% (fresh"), "{list}");
+
+    // one window only: only that one is posted (the other keeps its old reading), and the text has one part
+    let one = format!(r#"{{"session_id":"{DEV_SESSION}","rate_limits":{{"seven_day":{{"used_percentage":50,"resets_at":{week}}}}}}}"#);
+    let o = run_line(&one, Some("home")).output_within();
+    assert_eq!(stdout(&o).trim_end(), "wk 50%");
+
+    // no rate limits, a malformed line and an unknown session: nothing printed, exit 0
+    for input in [format!(r#"{{"session_id":"{DEV_SESSION}"}}"#), "not json at all".to_string(), r#"{"session_id":"aaaaaaaa-0000-4000-8000-000000000000","rate_limits":{"five_hour":{"used_percentage":9}}}"#.to_string()] {
+        let o = run_line(&input, Some("home")).output_within();
+        assert!(o.status.success() && stdout(&o).is_empty(), "{input}: {}", stdout(&o));
+    }
 }

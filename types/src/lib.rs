@@ -361,6 +361,12 @@ pub struct Session {
     /// A limited session is never offered a task or a review. Older servers did not send it.
     #[serde(default)]
     pub limited_until: Option<String>,
+    /// The provider account the session is linked to (`register --account`, `sessions set --account`): its
+    /// label and its provider. `null` when it is not linked to one.
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub account_provider: Option<String>,
 }
 
 /// Why an item that is waiting for a session has not been handed out (computed, never stored).

@@ -84,6 +84,10 @@ fn exe() -> String {
 fn hook() -> Value {
     json!({"matcher": "rate_limit", "hooks": [{"type": "command", "command": format!("{} hook limit", exe())}]})
 }
+/// The status line that setup adds when there is none: `<this binary> statusline` (T-94).
+fn statusline() -> Value {
+    json!({"type": "command", "command": format!("{} statusline", exe())})
+}
 fn is_plain_path(p: &str) -> bool {
     Path::new(p).is_absolute()
 }
@@ -115,7 +119,7 @@ fn apply_creates_a_missing_file_and_folder_with_the_hook_and_an_absolute_command
     let e = env("missing");
     let o = e.run(&["--apply"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}}));
+    assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}, "statusLine": statusline()}));
     let command = e.read()["hooks"]["StopFailure"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
     assert!(is_plain_path(command.strip_suffix(" hook limit").unwrap()), "{command}");
     assert!(command.ends_with("drtasks hook limit"));
@@ -135,7 +139,7 @@ fn apply_on_an_empty_object_and_on_an_empty_file() {
         e.write(content);
         let o = e.run(&["--apply"]);
         assert!(o.status.success(), "{tag}: {}", err(&o));
-        assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}}), "{tag}");
+        assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}, "statusLine": statusline()}), "{tag}");
         assert_eq!(e.backups().len(), 1, "{tag}: the old file was backed up");
         assert_eq!(std::fs::read_to_string(&e.backups()[0]).unwrap(), content);
     }
@@ -166,7 +170,7 @@ fn apply_keeps_everything_else_in_the_same_order_and_backs_the_old_file_up() {
     let old: Value = serde_json::from_str(original).unwrap();
     // every other key is unchanged and the order of the keys is the person's order
     let keys: Vec<&String> = new.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["zeta", "model", "env", "hooks", "permissions", "alpha"]);
+    assert_eq!(keys, ["zeta", "model", "env", "hooks", "permissions", "alpha", "statusLine"]);
     for k in ["zeta", "model", "env", "permissions", "alpha"] {
         assert_eq!(new[k], old[k], "{k}");
     }
@@ -213,7 +217,7 @@ fn a_hook_installed_with_another_path_is_updated_in_place() {
     e.write(r#"{"hooks": {"StopFailure": [{"matcher": "rate_limit", "hooks": [{"type": "command", "command": "/old/place/drtasks hook limit"}]}]}}"#);
     let o = e.run(&["--apply"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}}));
+    assert_eq!(e.read(), json!({"hooks": {"StopFailure": [hook()]}, "statusLine": statusline()}));
     assert!(out(&o).contains("update the drtasks hook") || out(&o).contains("installed:"), "{}", out(&o));
     assert_eq!(e.backups().len(), 1);
 }
@@ -233,7 +237,7 @@ fn allow_tools_adds_the_rule_once_and_only_when_asked() {
     let e2 = env("allow2");
     e2.write("{}");
     assert!(e2.run(&["--apply", "--allow-tools"]).status.success());
-    assert_eq!(e2.read(), json!({"hooks": {"StopFailure": [hook()]}, "permissions": {"allow": ["mcp__drtasks"]}}));
+    assert_eq!(e2.read(), json!({"hooks": {"StopFailure": [hook()]}, "permissions": {"allow": ["mcp__drtasks"]}, "statusLine": statusline()}));
 }
 
 #[test]
@@ -332,12 +336,11 @@ fn it_only_reports_whether_the_mcp_server_is_registered_and_never_registers_it()
     let log = e.root.join("claude-calls");
     let script = format!("#!/bin/sh\necho \"$@\" >> {}\n[ \"$1 $2 $3\" = \"mcp get drtasks\" ] && exit 0\nexit 1\n", log.display());
     let fake = e.bin.join("claude");
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::launch::write_script(&fake, &script).unwrap();
     let o = e.run(&["--apply"]);
     assert!(out(&o).contains("the drtasks MCP server is registered"), "{}", out(&o));
     // not registered
-    std::fs::write(&fake, "#!/bin/sh\necho \"$@\" >> ".to_string() + &log.display().to_string() + "\nexit 1\n").unwrap();
+    common::launch::write_script(&fake, &("#!/bin/sh\necho \"$@\" >> ".to_string() + &log.display().to_string() + "\nexit 1\n")).unwrap();
     let o = e.run(&["--apply"]);
     assert!(out(&o).contains("NOT registered"), "{}", out(&o));
     // only `mcp get` was ever called: nothing was registered or removed

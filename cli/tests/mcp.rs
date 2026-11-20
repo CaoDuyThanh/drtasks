@@ -210,7 +210,7 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 28] = [
+const ALL_TOOLS: [&str; 30] = [
     "drtasks_register",
     "drtasks_sessions_set",
     "drtasks_start",
@@ -239,6 +239,8 @@ const ALL_TOOLS: [&str; 28] = [
     "drtasks_tags",
     "drtasks_rename",
     "drtasks_ready",
+    "drtasks_accounts",
+    "drtasks_accounts_set",
 ];
 
 // ---------- initialize and tools/list ----------
@@ -323,7 +325,7 @@ fn tools_list_has_every_tool_with_a_schema_and_no_wait_or_hold() {
     // read-only tools say so
     for t in tools {
         let name = t["name"].as_str().unwrap();
-        let read_only = ["drtasks_list", "drtasks_show", "drtasks_sessions", "drtasks_tags", "drtasks_search", "drtasks_attachments"].contains(&name);
+        let read_only = ["drtasks_list", "drtasks_show", "drtasks_sessions", "drtasks_tags", "drtasks_search", "drtasks_attachments", "drtasks_accounts"].contains(&name);
         assert_eq!(t["annotations"]["readOnlyHint"].as_bool().unwrap_or(false), read_only, "{name}");
     }
 }
@@ -443,11 +445,27 @@ fn results_are_the_cli_output_word_for_word() {
         ("drtasks_list", json!({"tree": true}), vec!["list", "--tree"]),
         ("drtasks_tags", json!({}), vec!["tags"]),
         ("drtasks_sessions", json!({}), vec!["sessions"]),
+        ("drtasks_accounts", json!({}), vec!["accounts"]),
     ] {
         let from_tool = m.ok(tool, args);
         let from_cli = cli(&url, &cli_args);
         assert_eq!(from_tool.trim_end(), from_cli.trim_end(), "{tool}");
     }
+}
+
+#[test]
+fn the_account_tools_print_what_the_cli_prints_and_refuse_a_bad_window_the_same_way() {
+    let url = start_server();
+    let mut m = spawn(&url);
+    m.initialize();
+    m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1", "account": "home", "provider": "anthropic"}));
+    let from_tool = m.ok("drtasks_accounts_set", json!({"label": "home", "window": "5h", "used": 42}));
+    let from_cli = cli(&url, &["accounts", "set", "home", "--window", "5h", "--used", "42"]);
+    assert_eq!(from_tool.trim_end(), from_cli.trim_end());
+    assert!(from_tool.contains("home: 5h stored at 42%"), "{from_tool}");
+    assert_eq!(m.ok("drtasks_accounts", json!({})).trim_end(), cli(&url, &["accounts"]).trim_end());
+    let refused = m.fails("drtasks_accounts_set", json!({"label": "home", "window": "monthly", "used": 5}));
+    assert!(refused.contains("5h or weekly") && refused.lines().last().unwrap_or("").starts_with("next: "), "{refused}");
 }
 
 // ---------- errors ----------
@@ -644,11 +662,7 @@ fn register_reports_when_the_drtasks_command_is_not_on_path() {
     // a drtasks executable on PATH: no warning
     let bin = scratch("withbin");
     let exe = bin.join("drtasks");
-    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::launch::write_script(&exe, "#!/bin/sh\n").unwrap();
     let mut m = spawn_with(&url, TOKEN, Some(&bin.to_string_lossy()));
     m.initialize();
     let r = m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-2"}));
@@ -930,6 +944,15 @@ fn drtasks_show_says_the_same_about_a_pick_without_a_segment() {
     assert!(cost(&via_tool).contains("n/a for the work picked before the cost was counted"), "{}", cost(&via_tool));
 }
 
+/// `show` output with the relative age of the holder replaced: it depends on when the text was printed.
+fn without_age(text: &str) -> String {
+    text.trim_end()
+        .lines()
+        .map(|l| if l.starts_with("holder last seen: ") { "holder last seen: <age>" } else { l })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
     let url = start_server();
@@ -963,7 +986,9 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
     for id in ["T-1", "T-2"] {
         let from_tool = m.ok("drtasks_show", json!({"id": id}));
         let from_cli = cli(&url, &["show", id]);
-        assert_eq!(from_tool.trim_end(), from_cli.trim_end(), "{id}");
+        // the holder's age is printed relative to the moment of each call ("0s ago", then "1s ago" a second later):
+        // it is the one line that is not compared (T-107)
+        assert_eq!(without_age(&from_tool), without_age(&from_cli), "{id}");
         if id == "T-1" {
             assert!(from_tool.contains("paused by limit until "), "{from_tool}");
         } else {

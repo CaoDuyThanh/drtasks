@@ -2,7 +2,7 @@
 # One-time setup: create .env with a random token (if absent) and write the same token to
 # ~/.config/drtasks/token (mode 600) for the CLI, and register the drtasks MCP server for ALL your
 # projects (Claude Code user scope) when the `claude` command is available. The token is never printed.
-#   DRTASKS_SKIP_MCP=1 scripts/init.sh    skips the MCP step
+#   DRTASKS_SKIP_MCP=1 scripts/init.sh    skips the Claude MCP step (Codex is set up by scripts/codex-setup.sh)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,6 +44,9 @@ elif claude mcp add --scope user drtasks -- "$bin" mcp >/dev/null 2>&1; then
 else
   echo "warning: claude mcp add failed; register it yourself: claude mcp add --scope user drtasks -- $bin mcp" >&2
 fi
+
+# Codex (T-108): the MCP server for Codex (no note in its instructions); skipped with a line without codex
+"$ROOT/scripts/codex-setup.sh" apply "$bin"
 echo "next: scripts/build-cli.sh installs the drtasks command and the usage-limit hook in your Claude settings (DRTASKS_SKIP_SETUP=1 skips the hook; undo it with: drtasks setup --remove --apply)"
 echo "optional: to stop permission prompts for the drtasks tools, allow the rule mcp__drtasks in ~/.claude/settings.json"
 echo "next: scripts/build-cli.sh, then scripts/deploy.sh"

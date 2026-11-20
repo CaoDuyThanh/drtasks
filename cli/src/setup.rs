@@ -18,6 +18,8 @@ pub const MATCHER: &str = "rate_limit";
 pub const TOOLS_RULE: &str = "mcp__drtasks";
 /// What the command of our hook ends with (the quotes of a quoted path are ignored).
 const COMMAND_TAIL: &str = "drtasks hook limit";
+/// What the command of our status line ends with (T-94).
+const STATUSLINE_TAIL: &str = "drtasks statusline";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -57,6 +59,72 @@ pub fn hook_command(exe: &Path) -> String {
 pub fn is_ours(command: &str) -> bool {
     let plain: String = command.chars().filter(|c| *c != '\'' && *c != '"').collect();
     plain.trim_end().ends_with(COMMAND_TAIL)
+}
+
+/// The command of the status line for the binary at `exe` (`<path> statusline`), quoted like the hook command.
+pub fn statusline_command(exe: &Path) -> String {
+    let p = exe.to_string_lossy();
+    let plain = p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@:,=%".contains(c));
+    if plain {
+        format!("{p} statusline")
+    } else {
+        format!("'{}' statusline", p.replace('\'', "'\\''"))
+    }
+}
+
+/// Is this the command of a drtasks status line (ours, whatever path it was installed with)?
+pub fn is_ours_statusline(command: &str) -> bool {
+    let plain: String = command.chars().filter(|c| *c != '\'' && *c != '"').collect();
+    plain.trim_end().ends_with(STATUSLINE_TAIL)
+}
+
+/// The `statusLine` entry of the settings: installed only when there is none. A status line that is ours is
+/// updated to `command` or removed (`remove`); a status line of anything else is never changed. `Err` when the
+/// entry is not an object.
+pub fn merge_statusline(root: &mut Value, command: &str, opts: Options) -> Result<Vec<String>, Unsafe> {
+    let Some(root) = root.as_object_mut() else {
+        return Err(Unsafe("the settings file is not a JSON object".into()));
+    };
+    let mut changes = Vec::new();
+    match root.get_mut("statusLine") {
+        None => {
+            if !opts.remove {
+                root.insert("statusLine".into(), json!({"type": "command", "command": command}));
+                changes.push(format!("set statusLine to run: {command}"));
+            }
+        }
+        Some(entry) => {
+            let Some(obj) = entry.as_object_mut() else { return Err(shape("statusLine", "an object")) };
+            let ours = obj.get("command").and_then(Value::as_str).is_some_and(is_ours_statusline);
+            if !ours {
+                return Ok(changes); // someone else's status line: never touched
+            }
+            if opts.remove {
+                root.remove("statusLine");
+                changes.push("remove the drtasks statusLine".to_string());
+            } else if obj.get("command").and_then(Value::as_str) != Some(command) {
+                obj.insert("type".into(), json!("command"));
+                obj.insert("command".into(), json!(command));
+                changes.push(format!("update the drtasks statusLine to run: {command}"));
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// What to tell the person when a status line of their own is set: it is left alone, and how to chain the
+/// usage report after it. `None` when there is no status line or it is ours.
+pub fn statusline_note(root: &Value, command: &str) -> Option<String> {
+    let entry = root.get("statusLine")?.as_object()?;
+    let theirs = entry.get("command").and_then(Value::as_str)?;
+    if is_ours_statusline(theirs) {
+        return None;
+    }
+    Some(format!(
+        "a status line of your own is set ({theirs}), so it is left untouched. To report the usage too, make that command a \
+         wrapper that feeds the same input to both, for example: input=$(cat); printf '%s' \"$input\" | {command} >/dev/null; \
+         printf '%s' \"$input\" | {theirs}"
+    ))
 }
 
 fn shape(path: &str, want: &str) -> Unsafe {
@@ -266,6 +334,7 @@ pub struct Outcome {
 }
 
 /// A failure that has lines to show before the error (the lines to add by hand).
+#[derive(Debug)]
 pub struct Failure {
     pub lines: Vec<String>,
     pub message: String,
@@ -281,7 +350,7 @@ fn parse(text: &str) -> Result<Value, Unsafe> {
 
 /// Run the command for the settings file `file` and the hook `command`. `mcp` says whether the
 /// drtasks MCP server is registered (`None`: the `claude` command was not found).
-pub fn run(file: &Path, command: &str, opts: Options, mcp: Option<bool>) -> Result<Outcome, Failure> {
+pub fn run(file: &Path, command: &str, statusline: &str, opts: Options, mcp: Option<bool>) -> Result<Outcome, Failure> {
     // a symlinked settings file (dotfile managers) is edited where it really lives
     let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let fail = |why: String| Failure {
@@ -299,7 +368,9 @@ pub fn run(file: &Path, command: &str, opts: Options, mcp: Option<bool>) -> Resu
         String::new()
     };
     let mut root = parse(&text).map_err(|u| fail(u.0))?;
-    let changes = merge(&mut root, command, opts).map_err(|u| fail(u.0))?;
+    let mut changes = merge(&mut root, command, opts).map_err(|u| fail(u.0))?;
+    changes.extend(merge_statusline(&mut root, statusline, opts).map_err(|u| fail(u.0))?);
+    let note = statusline_note(&root, statusline);
     let verb = if opts.remove { "removed" } else { "installed" };
     let mut lines = vec![format!("settings file: {}{}", file.display(), if exists { "" } else { " (does not exist yet)" })];
     if changes.is_empty() {
@@ -332,6 +403,7 @@ pub fn run(file: &Path, command: &str, opts: Options, mcp: Option<bool>) -> Resu
             lines.push(format!("backup of the old file: {}", b.display()));
         }
     }
+    lines.extend(note);
     match mcp {
         Some(true) => lines.push("the drtasks MCP server is registered in Claude Code".into()),
         Some(false) => lines.push("the drtasks MCP server is NOT registered (scripts/init.sh registers it, or: claude mcp add --scope user drtasks -- <path of drtasks> mcp)".into()),
@@ -496,5 +568,83 @@ mod tests {
         let s = by_hand(cmd(), Options { allow_tools: true, ..Default::default() });
         assert!(s.contains("\"matcher\": \"rate_limit\"") && s.contains(cmd()) && s.contains("mcp__drtasks"), "{s}");
         assert!(!by_hand(cmd(), Options::default()).contains("mcp__drtasks"));
+    }
+
+    // ---------- the status line (T-94) ----------
+
+    const SL: &str = "/opt/drtasks/drtasks statusline";
+
+    #[test]
+    fn the_status_line_is_installed_only_when_none_is_configured() {
+        let mut v = json!({});
+        assert_eq!(merge_statusline(&mut v, SL, Options::default()).unwrap().len(), 1);
+        assert_eq!(v["statusLine"], json!({"type": "command", "command": SL}));
+        // a second run changes nothing
+        assert!(merge_statusline(&mut v, SL, Options::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_status_line_of_someone_else_is_never_touched_and_gets_a_chaining_hint() {
+        let theirs = json!({"statusLine": {"type": "command", "command": "~/bin/my-line.sh"}});
+        let mut v = theirs.clone();
+        assert!(merge_statusline(&mut v, SL, Options::default()).unwrap().is_empty());
+        assert_eq!(v, theirs, "unchanged, also with --remove");
+        assert!(merge_statusline(&mut v.clone(), SL, Options { remove: true, ..Default::default() }).unwrap().is_empty());
+        let note = statusline_note(&v, SL).expect("a hint");
+        assert!(note.contains("~/bin/my-line.sh") && note.contains(SL) && note.contains("wrapper"), "{note}");
+        assert!(statusline_note(&json!({}), SL).is_none());
+    }
+
+    #[test]
+    fn our_status_line_is_updated_to_a_new_path_and_removed_only_when_it_is_ours() {
+        let mut v = json!({"statusLine": {"type": "command", "command": "/old/drtasks statusline"}, "keep": 1});
+        assert_eq!(merge_statusline(&mut v, SL, Options::default()).unwrap().len(), 1);
+        assert_eq!(v["statusLine"]["command"], SL);
+        assert_eq!(merge_statusline(&mut v, SL, Options { remove: true, ..Default::default() }).unwrap().len(), 1);
+        assert!(v.get("statusLine").is_none());
+        assert_eq!(v["keep"], 1, "everything else stays");
+        assert!(statusline_note(&v, SL).is_none());
+    }
+
+    #[test]
+    fn a_status_line_that_is_not_an_object_is_not_edited() {
+        let mut v = json!({"statusLine": "echo hi"});
+        assert!(merge_statusline(&mut v, SL, Options::default()).is_err());
+        assert_eq!(v["statusLine"], "echo hi");
+    }
+
+    #[test]
+    fn the_status_line_command_is_recognised_whatever_its_path_and_quoting() {
+        assert!(is_ours_statusline(SL));
+        assert!(is_ours_statusline("'/a b/drtasks' statusline"));
+        assert!(is_ours_statusline("\"/x/drtasks\" statusline"));
+        assert!(!is_ours_statusline("drtasks statusline --debug"));
+        assert!(!is_ours_statusline("~/bin/my-line.sh"));
+        assert_eq!(statusline_command(Path::new("/opt/drtasks")), "/opt/drtasks statusline");
+        assert_eq!(statusline_command(Path::new("/a b/drtasks")), "'/a b/drtasks' statusline");
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_an_apply_writes_the_status_line_with_a_backup() {
+        let dir = std::env::temp_dir().join(format!("drtasks-statusline-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        let dry = run(&file, "/opt/drtasks hook limit", SL, Options::default(), None).unwrap();
+        assert!(dry.lines.iter().any(|l| l.contains("dry run")), "{:?}", dry.lines);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\n  \"theme\": \"dark\"\n}\n", "a dry run writes nothing");
+        run(&file, "/opt/drtasks hook limit", SL, Options { apply: true, ..Default::default() }, None).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(after["statusLine"]["command"], SL);
+        assert_eq!(after["theme"], "dark", "the rest stays");
+        let backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("settings.json.drtasks-backup-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "the old file is kept as a backup: {backups:?}");
+        assert!(std::fs::read_to_string(dir.join(&backups[0])).unwrap().contains("dark"), "the backup has the old content");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,11 @@
 //! `drtasks` process: a `wait` or `hold` whose task never comes, or a hung child, makes the test
 //! FAIL after `DEADLINE` with the command line it was waiting for, and the child is killed.
 
+/// The shared start rule (retry on ETXTBSY) and the fake-script writer: the same file as the CLI uses.
+#[allow(dead_code)]
+#[path = "../../src/launch.rs"]
+pub mod launch;
+
 use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -71,11 +76,7 @@ pub trait CommandWithin {
 impl CommandWithin for Command {
     fn output_within(&mut self) -> Output {
         let what = describe(self);
-        let child = self
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let child = launch::spawn(self.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))
             .unwrap_or_else(|e| panic!("cannot start `{what}`: {e}"));
         collect(child, &what)
     }
@@ -83,10 +84,7 @@ impl CommandWithin for Command {
     fn spawn_guarded(&mut self) -> Spawned {
         let what = describe(self);
         // stdout and stderr are always piped, so that `output_within` can collect them
-        let child = self
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let child = launch::spawn(self.stdout(Stdio::piped()).stderr(Stdio::piped()))
             .unwrap_or_else(|e| panic!("cannot start `{what}`: {e}"));
         Spawned { child: Some(child), what }
     }

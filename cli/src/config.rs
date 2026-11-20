@@ -67,6 +67,12 @@ pub fn bridge_tick() -> Duration {
     seconds("DRTASKS_BRIDGE_TICK_SECS")
 }
 
+/// How often the host bridge reads the Codex account's rate limits as a backstop to the notifications
+/// (`DRTASKS_BRIDGE_QUOTA_SECS`, default 300).
+pub fn bridge_quota() -> Duration {
+    seconds("DRTASKS_BRIDGE_QUOTA_SECS")
+}
+
 /// How often a running `wait` or `hold` looks at the Claude Code session title
 /// (`DRTASKS_TITLE_POLL_SECS`, default 10, fractions allowed, at least 0.05).
 pub fn title_poll() -> Duration {

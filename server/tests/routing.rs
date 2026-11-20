@@ -419,7 +419,7 @@ fn build_v3_file(path: &PathBuf) {
          INSERT INTO task_tags VALUES (1, 'old-tag');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 3).unwrap();
@@ -454,7 +454,7 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         let t = db.assign("T-2", Some(Some("dev-1")), Some(8)).unwrap();
         assert_eq!((t.agent.as_deref(), t.priority), (Some("dev-1"), 8));
     }
-    assert_eq!(user_version(&path), 19);
+    assert_eq!(user_version(&path), 20);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -471,6 +471,6 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         assert_eq!(db.get_task("T-2").unwrap().0.agent.as_deref(), Some("dev-1"));
         assert_eq!(db.get_task("T-3").unwrap().0.priority, 0);
     }
-    assert_eq!(user_version(&path), 19);
+    assert_eq!(user_version(&path), 20);
     cleanup(&path);
 }

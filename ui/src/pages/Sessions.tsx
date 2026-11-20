@@ -3,7 +3,11 @@ import { LoadError } from "@/components/LoadError";
 import { RoleWarnings } from "@/components/RoleWarnings";
 import { SessionCard } from "@/components/SessionCard";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AccountsStrip } from "@/components/AccountsStrip";
+import { accountsOfProject } from "@/lib/accounts";
 import { ofProject, useSelectedProject } from "@/lib/project";
+import { fetchAccounts } from "@/lib/api";
+import { useQuery } from "@tanstack/react-query";
 import { useSessionsData } from "@/lib/useSessions";
 
 function SessionsSkeleton() {
@@ -27,6 +31,11 @@ export function Sessions() {
   const tasksById = useMemo(() => new Map((tasks.data ?? []).map((t) => [t.id, t])), [tasks.data]);
   const shownSessions = useMemo(() => ofProject(sessions.data ?? [], project), [sessions.data, project]);
   const shownTasks = useMemo(() => ofProject(tasks.data ?? [], project), [tasks.data, project]);
+  const accounts = useQuery({ queryKey: ["accounts"], queryFn: ({ signal }) => fetchAccounts(signal) });
+  const shownAccounts = useMemo(
+    () => accountsOfProject(accounts.data ?? [], sessions.data ?? [], project),
+    [accounts.data, sessions.data, project],
+  );
 
   return (
     <main className="container space-y-4 py-6">
@@ -36,6 +45,8 @@ export function Sessions() {
 
       {sessions.isError && <LoadError hasData={!!sessions.data} onRetry={() => void sessions.refetch()} />}
       {sessions.isPending && <SessionsSkeleton />}
+
+      <AccountsStrip accounts={shownAccounts} unaccounted={shownSessions.filter((s) => !s.account).length} />
 
       {sessions.data && shownSessions.length === 0 && (
         <p className="rounded-lg border border-dashed p-8 text-center text-muted-foreground">

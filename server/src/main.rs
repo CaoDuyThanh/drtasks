@@ -38,6 +38,20 @@ async fn main() {
     let mut db = Db::open(&db_path).unwrap_or_else(|e| fail(&format!("cannot open {db_path}: {e}")));
     db.set_ping_after_secs(ping.after_secs);
     db.set_ping_timeout_secs(ping.timeout_secs);
+    // DRTASKS_ACCOUNT_STALE_SECS: a reading of an account window older than this is stale (default 900)
+    let stale = std::env::var("DRTASKS_ACCOUNT_STALE_SECS").ok().filter(|v| !v.trim().is_empty());
+    let stale_secs = match stale {
+        None => drtasks_server::db::DEFAULT_ACCOUNT_STALE_SECS,
+        Some(v) => v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or_else(|| fail("DRTASKS_ACCOUNT_STALE_SECS must be a number of seconds above 0")),
+    };
+    db.set_account_stale_secs(stale_secs);
+    // DRTASKS_QUOTA_WARN_PERCENT: a window at or above this percent is a warning in the UI (default 90)
+    let warn = std::env::var("DRTASKS_QUOTA_WARN_PERCENT").ok().filter(|v| !v.trim().is_empty());
+    let warn_percent = match warn {
+        None => drtasks_server::db::DEFAULT_QUOTA_WARN_PERCENT,
+        Some(v) => v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0 && *n <= 100.0).unwrap_or_else(|| fail("DRTASKS_QUOTA_WARN_PERCENT must be a number above 0 and at most 100")),
+    };
+    db.set_quota_warn_percent(warn_percent);
     db.set_attachment_limits(attachments.limits);
     let limits = drtasks_server::settings::LimitSettings::from_env(|k| std::env::var(k).ok())
         .unwrap_or_else(|e| fail(&e));

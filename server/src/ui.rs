@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/api/tags", get(app::list_tags))
         .route("/ui/api/overview", get(overview))
         .route("/ui/api/dashboard", get(dashboard))
+        .route("/ui/api/accounts", get(app::list_accounts))
         .route("/ui/api/held-since", get(held_since))
         .route("/ui/api/pings", get(pings))
         .route("/ui/events", get(events))

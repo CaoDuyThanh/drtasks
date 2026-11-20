@@ -182,6 +182,9 @@ fn agents(input: &Input, items: &[&Task]) -> Value {
             "connected": input.connected.contains(&s.name),
             "limited_until": s.limited_until,
             "holds": holds.iter().map(|t| json!({ "id": t.id, "title": t.title, "status": t.status })).collect::<Vec<_>>(),
+            // the provider logo of the row: the account's provider, else Codex for a Codex thread (T-104)
+            "account_provider": s.account_provider,
+            "codex": s.codex_thread.is_some(),
         }));
     }
     Value::Array(out)
@@ -398,7 +401,7 @@ fn age_secs(now: &str, since: &str) -> Option<i64> {
     Some((epoch_secs(now)? - epoch_secs(since)?).max(0))
 }
 
-fn epoch_secs(iso: &str) -> Option<i64> {
+pub(crate) fn epoch_secs(iso: &str) -> Option<i64> {
     let day = day_of(iso)?;
     let h: i64 = iso.get(11..13)?.parse().ok()?;
     let m: i64 = iso.get(14..16)?.parse().ok()?;

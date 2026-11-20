@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { DashboardData, OverviewData, SearchHit, SearchResult, Session, Task, TaskDetail } from "@/lib/api";
+import type { Account, DashboardData, OverviewData, SearchHit, SearchResult, Session, Task, TaskDetail } from "@/lib/api";
 
 export interface Backend {
   tasks: Task[] | "error" | "pending";
@@ -11,6 +11,8 @@ export interface Backend {
   heldSince: Record<string, string>;
   /** `/ui/api/pings`: when each stalled item was pinged. */
   pings: Record<string, string>;
+  /** `/ui/api/accounts`: the accounts (default none), an error, or pending. */
+  accounts?: Account[] | "error" | "pending";
   /** `/ui/api/search`: an answer for a query string, an error, or (by default) a plain substring search of the title, description and acceptance criteria. */
   search?: ((params: URLSearchParams) => SearchResult) | "error" | "pending";
   /** `/ui/api/dashboard`: the answer for the project asked for (null: all projects), an error, or pending. */
@@ -64,6 +66,11 @@ export function mockBackend(initial: Partial<Backend> = {}): Backend {
         if (backend.dashboard === "error" || backend.dashboard === undefined) return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
         const project = new URLSearchParams(url.split("?")[1] ?? "").get("project");
         return ok(typeof backend.dashboard === "function" ? backend.dashboard(project) : backend.dashboard);
+      }
+      if (url.startsWith("/ui/api/accounts")) {
+        if (backend.accounts === "pending") return new Promise(() => {});
+        if (backend.accounts === "error") return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+        return ok(backend.accounts ?? []);
       }
       if (url.startsWith("/ui/api/held-since")) return ok(backend.heldSince);
       if (url.startsWith("/ui/api/pings")) return ok(backend.pings);

@@ -217,12 +217,12 @@ fn a_database_from_schema_version_14_gets_the_owner_columns_and_keeps_its_items_
     {
         // what version 14 left behind: no owner columns, the items have no owner
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE tasks DROP COLUMN owner_role; ALTER TABLE tasks DROP COLUMN created_by; ALTER TABLE tasks DROP COLUMN reviewer_required; ALTER TABLE tasks DROP COLUMN reviewer_defaulted; ALTER TABLE sessions DROP COLUMN codex_thread; ALTER TABLE sessions DROP COLUMN codex_seen_at; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at;").unwrap();
+        conn.execute_batch("ALTER TABLE tasks DROP COLUMN owner_role; ALTER TABLE tasks DROP COLUMN created_by; ALTER TABLE tasks DROP COLUMN reviewer_required; ALTER TABLE tasks DROP COLUMN reviewer_defaulted; ALTER TABLE sessions DROP COLUMN codex_thread; ALTER TABLE sessions DROP COLUMN codex_seen_at; ALTER TABLE sessions DROP COLUMN account_id; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at;").unwrap();
         conn.pragma_update(None, "user_version", 14).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 19, "migrations 15 to 18 ran");
+    assert_eq!(version, 20, "migrations 15 to 20 ran");
 
     let (old, _) = db.get_task("T-1").unwrap();
     assert_eq!(old.title, "old item", "the data is kept");

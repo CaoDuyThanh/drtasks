@@ -1,9 +1,12 @@
+import { ProviderLogo } from "@/components/ProviderLogo";
+import { sessionProvider } from "@/lib/provider";
 import { TriangleAlert } from "lucide-react";
 import { RelativeTime } from "@/components/RelativeTime";
 import { SessionChip } from "@/components/SessionChip";
 import { LimitNote, StalledNote } from "@/components/WorkNotes";
 import { TaskLink } from "@/components/TaskLink";
 import type { Session, Task } from "@/lib/api";
+import { accountBadge } from "@/lib/accounts";
 import { isNotReceiving } from "@/lib/sessions";
 import { cn } from "@/lib/utils";
 
@@ -47,9 +50,19 @@ export function SessionCard({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <span className="font-medium">{session.name}</span>
+          <ProviderLogo provider={sessionProvider(session)} className="ml-2" />
           {display && (
             <span data-testid="display-name" className="ml-2 break-words text-sm text-muted-foreground">
               {display}
+            </span>
+          )}
+          {accountBadge(session.account) ? (
+            <span data-testid="session-account" className="ml-2 break-words text-xs text-muted-foreground">
+              {accountBadge(session.account)}
+            </span>
+          ) : (
+            <span data-testid="session-no-account" className="ml-2 break-words text-xs text-muted-foreground">
+              no account (quota unknown)
             </span>
           )}
         </div>

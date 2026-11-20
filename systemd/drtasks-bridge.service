@@ -1,0 +1,26 @@
+# systemd USER unit for the host bridge (T-68): `drtasks bridge` keeps the Codex sessions reachable.
+# scripts/bridge-service.sh installs it: it puts the absolute path of the drtasks command in ExecStart,
+# the codex command (DRTASKS_CODEX_BIN, or codex on the PATH at install time) in the environment, and
+# writes the result to ~/.config/systemd/user/drtasks-bridge.service.
+# The CLI reads its token and URL the usual way (~/.config/drtasks/token, DRTASKS_URL or the config file).
+
+[Unit]
+Description=drtasks host bridge (keeps the Codex sessions reachable)
+After=network-online.target
+Wants=network-online.target
+# a bridge that cannot start (no state file, no token) is restarted slowly, not in a tight loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=@DRTASKS_BIN@ bridge
+@CODEX_ENV@
+Restart=on-failure
+RestartSec=10
+WorkingDirectory=%h
+# the bridge writes only its state file (~/.config/drtasks/bridge.json by default)
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

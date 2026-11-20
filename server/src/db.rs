@@ -59,7 +59,7 @@ const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 19] = [
+const MIGRATIONS: [&str; 20] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -334,6 +334,25 @@ const MIGRATIONS: [&str; 19] = [
      ALTER TABLE sessions ADD COLUMN model_updated_at TEXT;
      ALTER TABLE sessions ADD COLUMN effort TEXT;
      ALTER TABLE sessions ADD COLUMN effort_updated_at TEXT;",
+    // 20: quota per provider account (T-93). An account is a label (shared by the sessions that name it)
+    //     and its provider; each window (`5h`, `weekly`) has one reading, replaced by the next one. The
+    //     percent is never guessed: a missing reading is no row. A session links to its account by id.
+    "CREATE TABLE IF NOT EXISTS accounts (
+         id          INTEGER PRIMARY KEY AUTOINCREMENT,
+         provider    TEXT NOT NULL,
+         label       TEXT NOT NULL UNIQUE,
+         external_id TEXT
+     );
+     CREATE TABLE IF NOT EXISTS account_limits (
+         account_id   INTEGER NOT NULL REFERENCES accounts(id),
+         window       TEXT NOT NULL,
+         used_percent REAL NOT NULL,
+         resets_at    TEXT,
+         updated_at   TEXT NOT NULL,
+         source       TEXT NOT NULL,
+         PRIMARY KEY (account_id, window)
+     );
+     ALTER TABLE sessions ADD COLUMN account_id INTEGER;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -371,6 +390,10 @@ pub struct RegisterOptions {
     /// The model and the reasoning effort (`register --model`, `--effort`); kept when not given again.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The provider account (`register --account`): its label, created on first use with `provider`.
+    /// Kept when not given again.
+    pub account: Option<String>,
+    pub provider: Option<String>,
 }
 
 /// A model or an effort as the person types it: trimmed, 1 to 40 characters, no control characters.
@@ -404,6 +427,8 @@ fn normalize_codex_thread(raw: &str) -> Result<String> {
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
+        account_label: r.get(14)?,
+        account_provider: r.get(15)?,
         name: r.get(0)?,
         project: r.get(1)?,
         role: r.get(2)?,
@@ -424,8 +449,9 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
 fn session_by_name(conn: &Connection, name: &str) -> Result<Session> {
     conn.query_row(
         "SELECT name, project, role, last_seen, COALESCE(display_name, name), limited_until, codex_thread, 0, \
-                model, model_updated_at, effort, effort_updated_at, 0, 0 \
-         FROM sessions WHERE name = ?1",
+                model, model_updated_at, effort, effort_updated_at, 0, 0, \
+                accounts.label, accounts.provider \
+         FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.name = ?1",
         params![name],
         session_from_row,
     )
@@ -1036,6 +1062,10 @@ pub const DEFAULT_PING_AFTER_SECS: i64 = 3600;
 
 /// Default time a ping may stay unanswered before the item counts as `stalled`.
 pub const DEFAULT_PING_TIMEOUT_SECS: i64 = 600;
+/// A reading of an account window older than this is `stale` (`DRTASKS_ACCOUNT_STALE_SECS`).
+pub const DEFAULT_ACCOUNT_STALE_SECS: f64 = 900.0;
+/// An account window at or above this percent is a warning (`DRTASKS_QUOTA_WARN_PERCENT`).
+pub const DEFAULT_QUOTA_WARN_PERCENT: f64 = 90.0;
 
 /// One history event of an item, as the dashboard's activity list shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -1264,6 +1294,10 @@ pub struct Db {
     clock: Arc<Clock>,
     ping_after: i64,
     ping_timeout: i64,
+    /// Seconds after which a reading of an account window is stale (`DRTASKS_ACCOUNT_STALE_SECS`).
+    account_stale: f64,
+    /// The percent from which an account's window is a warning (`DRTASKS_QUOTA_WARN_PERCENT`).
+    quota_warn: f64,
     /// How many bytes of text one regex search scans at most (see `search`).
     search_scan_limit: usize,
     attachment_limits: AttachmentLimits,
@@ -2068,6 +2102,8 @@ impl Db {
             clock: Arc::new(Clock::default()),
             ping_after: DEFAULT_PING_AFTER_SECS,
             ping_timeout: DEFAULT_PING_TIMEOUT_SECS,
+            account_stale: DEFAULT_ACCOUNT_STALE_SECS,
+            quota_warn: DEFAULT_QUOTA_WARN_PERCENT,
             search_scan_limit: search::DEFAULT_SCAN_LIMIT,
             attachment_limits: AttachmentLimits::default(),
             limits: LimitSettings::default(),
@@ -2744,6 +2780,37 @@ impl Db {
         Ok(notices)
     }
 
+    /// A note from the bridge to every session of the item's owner role in its project (the note of the
+    /// review timer, with the text given). Returns the sessions that got it; none when no session of the
+    /// role is registered.
+    pub fn owner_note(&mut self, id: &str, text: &str) -> Result<Vec<String>> {
+        let mut task = load_task(&self.conn, id)?;
+        let owners = owner_chain(&self.conn)?;
+        apply_owners(&mut task, &owners);
+        let num = parse_num(id).expect("validated by load_task");
+        let Some(role) = task.owner_role.clone() else {
+            return Err(DbError::Conflict(format!("{id} has no owner role, so there is no one to tell")));
+        };
+        let recipients: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT name FROM sessions WHERE project = ?1 AND role = ?2 ORDER BY name")?;
+            let rows = stmt
+                .query_map(params![task.project, role], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        if recipients.is_empty() {
+            return Ok(recipients);
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for name in &recipients {
+            add_event(&tx, num, "note", Some(NOTICE_SENDER), Some(text))?;
+            let event_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)", params![event_id, num, name])?;
+        }
+        tx.commit()?;
+        Ok(recipients)
+    }
+
     /// Store the review note for every session of the owner role `role` in the item's project.
     fn notify_owner(&mut self, t: &Task, num: i64, role: &str, waiting: &Waiting) -> Result<ReviewNotice> {
         let recipients: Vec<String> = {
@@ -3110,6 +3177,11 @@ impl Db {
             ),
             params![name, project, role, key, display, now, codex, model, effort],
         )?;
+        if let Some(label) = opts.account.as_deref() {
+            let label = normalize_label(label)?;
+            let account = ensure_account(&tx, &label, opts.provider.as_deref())?;
+            tx.execute("UPDATE sessions SET account_id = ?1 WHERE name = ?2", params![account, name])?;
+        }
         let session = session_by_name(&tx, &name)?;
         tx.commit()?;
         Ok(session)
@@ -4928,8 +5000,9 @@ impl Db {
                     codex_seen_at IS NOT NULL AND codex_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2), \
                     model, model_updated_at, effort, effort_updated_at, \
                     model_updated_at IS NOT NULL AND model_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3), \
-                    effort_updated_at IS NOT NULL AND effort_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3) \
-             FROM sessions ORDER BY rowid",
+                    effort_updated_at IS NOT NULL AND effort_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3), \
+                    accounts.label, accounts.provider \
+             FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id ORDER BY sessions.rowid",
         )?;
         let rows = stmt.query_map(params![now, window, stale_before], session_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -4955,6 +5028,199 @@ impl Db {
             params![model, effort, now, name],
         )?;
         session_by_name(&self.conn, name)
+    }
+}
+
+/// An account label as the person types it: trimmed, 1 to 40 characters, no control characters.
+fn normalize_label(raw: &str) -> Result<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.chars().count() > 40 || v.chars().any(char::is_control) {
+        return Err(DbError::Invalid("an account label must be 1 to 40 characters with no control characters".into()));
+    }
+    Ok(v.to_string())
+}
+
+/// A provider as the person types it (`anthropic`, `openai`, ...): the same rule as a label.
+fn normalize_provider(raw: &str) -> Result<String> {
+    normalize_label(raw).map_err(|_| DbError::Invalid("a provider must be 1 to 40 characters with no control characters".into()))
+}
+
+/// The id of the account with this label, created on first use. The provider of an account that exists is
+/// not changed by a later name; a new account without one is `unknown`.
+fn ensure_account(conn: &Connection, label: &str, provider: Option<&str>) -> Result<i64> {
+    let provider = match provider {
+        Some(p) => normalize_provider(p)?,
+        None => "unknown".to_string(),
+    };
+    conn.execute(
+        "INSERT INTO accounts (provider, label) VALUES (?1, ?2) ON CONFLICT(label) DO NOTHING",
+        params![provider, label],
+    )?;
+    Ok(conn.query_row("SELECT id FROM accounts WHERE label = ?1", params![label], |r| r.get(0))?)
+}
+
+/// One reading of an account window, as the person or the host sends it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitInput {
+    /// `5h` or `weekly`.
+    pub window: String,
+    /// 0 to 100.
+    pub used_percent: f64,
+    /// When the window resets (UTC, `2026-11-20T14:00:00.000Z` or without the milliseconds), when known.
+    pub resets_at: Option<String>,
+    /// Where the reading came from: `statusline`, `bridge` or `manual`.
+    pub source: String,
+}
+
+/// An account and its windows, as the overview shows them. Each window is always there: a window with no
+/// reading has `used_percent` null and state `unknown`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AccountView {
+    pub label: String,
+    pub provider: String,
+    pub sessions: i64,
+    /// The percent from which a window is a warning (the same for every account).
+    pub warn_percent: f64,
+    pub windows: Vec<WindowView>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct WindowView {
+    pub window: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub source: Option<String>,
+    pub state: String,
+    pub age_secs: Option<i64>,
+}
+
+impl Db {
+    /// How old a reading of an account window may be before it is stale (`DRTASKS_ACCOUNT_STALE_SECS`).
+    pub fn set_account_stale_secs(&mut self, secs: f64) {
+        self.account_stale = secs;
+    }
+
+    /// The percent from which an account window is shown as a warning (`DRTASKS_QUOTA_WARN_PERCENT`).
+    pub fn set_quota_warn_percent(&mut self, percent: f64) {
+        self.quota_warn = percent;
+    }
+
+    /// The session registered with this Claude Code session id (`session_key`), with its account label when it
+    /// has one. `None` when no session has that key.
+    pub fn session_by_key(&self, session_key: &str) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT sessions.name, accounts.label FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id \
+                 WHERE sessions.session_key = ?1",
+                params![session_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// `sessions set --account`: link a session to an account (created on first use). The session must be
+    /// the one it was registered with when a key is kept (see `check_session_key`).
+    pub fn set_account(&mut self, name: &str, label: &str, provider: Option<&str>, session_key: Option<&str>) -> Result<Session> {
+        self.check_session_key(name, session_key)?;
+        let label = normalize_label(label)?;
+        let account = ensure_account(&self.conn, &label, provider)?;
+        self.conn.execute("UPDATE sessions SET account_id = ?1 WHERE name = ?2", params![account, name])?;
+        session_by_name(&self.conn, name)
+    }
+
+    /// `POST /api/accounts/:label/limits`: store one reading per window (a reading of a window replaces the
+    /// one before). Nothing is stored when any window is refused: an unknown window, a percent outside 0 to
+    /// 100, a reset time that is not a UTC time. Returns the account's windows after the change.
+    pub fn post_account_limits(&mut self, label: &str, provider: Option<&str>, windows: &[LimitInput]) -> Result<AccountView> {
+        let label = normalize_label(label)?;
+        if windows.is_empty() {
+            return Err(DbError::Invalid("give at least one window: window (5h or weekly), used_percent (0 to 100)".into()));
+        }
+        let mut checked = Vec::new();
+        for w in windows {
+            if !crate::account::window_ok(&w.window) {
+                return Err(DbError::Invalid(format!("the window must be 5h or weekly, not {}", w.window)));
+            }
+            if !crate::account::percent_ok(w.used_percent) {
+                return Err(DbError::Invalid(format!("the used percent must be a number from 0 to 100, not {}", w.used_percent)));
+            }
+            if let Some(at) = w.resets_at.as_deref() {
+                if crate::dashboard::epoch_secs(at).is_none() {
+                    return Err(DbError::Invalid(format!("the reset time must be a UTC time like 2026-11-20T14:00:00Z, not {at}")));
+                }
+            }
+            let source = w.source.trim();
+            if source.is_empty() || source.chars().count() > 40 {
+                return Err(DbError::Invalid("the source of a reading must be 1 to 40 characters".into()));
+            }
+            checked.push((w, source.to_string()));
+        }
+        let now = self.now()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let account = ensure_account(&tx, &label, provider)?;
+        for (w, source) in &checked {
+            tx.execute(
+                "INSERT INTO account_limits (account_id, window, used_percent, resets_at, updated_at, source) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(account_id, window) DO UPDATE SET used_percent = excluded.used_percent, \
+                     resets_at = excluded.resets_at, updated_at = excluded.updated_at, source = excluded.source",
+                params![account, w.window, w.used_percent, w.resets_at, now, source],
+            )?;
+        }
+        tx.commit()?;
+        self.account_view(&label)
+    }
+
+    /// The accounts with their windows and states at the current time, and how many sessions use each.
+    pub fn accounts(&self) -> Result<Vec<AccountView>> {
+        let labels: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT label FROM accounts ORDER BY label")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        labels.iter().map(|l| self.account_view(l)).collect()
+    }
+
+    fn account_view(&self, label: &str) -> Result<AccountView> {
+        let now = self.now()?;
+        let now_secs = crate::dashboard::epoch_secs(&now).unwrap_or(0) as f64;
+        let (id, provider): (i64, String) = self.conn.query_row(
+            "SELECT id, provider FROM accounts WHERE label = ?1",
+            params![label],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let sessions: i64 = self.conn.query_row("SELECT COUNT(*) FROM sessions WHERE account_id = ?1", params![id], |r| r.get(0))?;
+        let mut windows = Vec::new();
+        for window in crate::account::WINDOWS {
+            let row: Option<(f64, Option<String>, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT used_percent, resets_at, updated_at, source FROM account_limits WHERE account_id = ?1 AND window = ?2",
+                    params![id, window],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let reading = row.as_ref().and_then(|(_, resets, at, _)| {
+                let updated = crate::dashboard::epoch_secs(at)? as f64;
+                let resets_at = match resets {
+                    Some(r) => Some(crate::dashboard::epoch_secs(r)? as f64),
+                    None => None,
+                };
+                Some(crate::account::Reading { updated_at: updated, resets_at })
+            });
+            let state = crate::account::freshness(reading, now_secs, self.account_stale).as_str().to_string();
+            let (used, resets, at, source) = match row {
+                Some((u, r, at, src)) => (Some(u), r, Some(at), Some(src)),
+                None => (None, None, None, None),
+            };
+            let age_secs = reading.map(|r| (now_secs - r.updated_at).max(0.0) as i64);
+            // a reset window shows no percent as current: the old one is kept in the database, not shown
+            let used_percent = if state == "reset" { None } else { used };
+            windows.push(WindowView { window: window.to_string(), used_percent, resets_at: resets, updated_at: at, source, state, age_secs });
+        }
+        Ok(AccountView { label: label.to_string(), provider, sessions, warn_percent: self.quota_warn, windows })
     }
 }
 
@@ -5213,6 +5479,36 @@ mod tests {
         // and it is re-delivered to the same name
         assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, t.id);
         assert_eq!(db.list_sessions().unwrap().len(), 1);
+    }
+
+    /// A database written by schema version 19 (before the accounts) keeps its sessions and gets the
+    /// account tables and the column, through migration 20, with no data lost.
+    #[test]
+    fn a_database_from_schema_version_19_gets_the_accounts_and_keeps_its_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS[..19].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sessions (name, project, role, last_seen, model, model_updated_at, codex_thread) \
+             VALUES ('dev-1', 'p1', 'dev', '2026-11-20T10:00:00.000Z', 'claude-old', '2026-11-20T10:00:00.000Z', 'thr-1')",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        let (model, thread): (Option<String>, Option<String>) = conn
+            .query_row("SELECT model, codex_thread FROM sessions WHERE name = 'dev-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((model.as_deref(), thread.as_deref()), (Some("claude-old"), Some("thr-1")), "the session keeps its data");
+        let accounts: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0)).unwrap();
+        assert_eq!(accounts, 0, "the new tables are empty");
+        let account_col: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'account_id'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(account_col, 1, "the session has its account column, unset");
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/:id/cancel", post(cancel_task))
         .route("/tasks/:id/ready", post(ready_task))
         .route("/tasks/:id/note", post(note_task))
+        .route("/tasks/:id/owner-note", post(owner_note_task))
         .route("/tasks/:id/issue", post(issue_task))
         .route("/tasks/:id/segments", get(list_segments))
         .route("/tasks/:id/segments/start", post(segment_start))
@@ -250,6 +251,10 @@ pub fn router(state: AppState) -> Router {
         .route("/limits", post(report_limit))
         .route("/sessions/:name/display", post(set_display))
         .route("/sessions/:name/values", post(set_values))
+        .route("/sessions/:name/account", post(set_session_account))
+        .route("/accounts", get(list_accounts))
+        .route("/statusline", post(statusline_report))
+        .route("/accounts/:label/limits", post(post_account_limits))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -282,6 +287,11 @@ struct RegisterReq {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// The provider account of the session (`register --account`) and its provider (`--provider`).
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 async fn register(
@@ -299,6 +309,8 @@ async fn register(
             codex_thread: req.codex_thread,
             model: req.model,
             effort: req.effort,
+            account: req.account,
+            provider: req.provider,
         },
     )?;
     // a taken-over session's open wait notices the new key and ends
@@ -358,6 +370,138 @@ struct ValuesReq {
     effort: Option<String>,
     #[serde(default)]
     session_key: Option<String>,
+}
+
+/// The accounts with their windows and states (`drtasks accounts`, `GET /api/accounts`).
+pub(crate) async fn list_accounts(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    let accounts = s.db().accounts()?;
+    Ok(Json(json!(accounts)))
+}
+
+/// One window of a reading as the body of `POST /api/accounts/:label/limits` gives it.
+#[derive(Deserialize)]
+struct AccountWindowReq {
+    window: String,
+    used_percent: f64,
+    #[serde(default)]
+    resets_at: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AccountLimitsReq {
+    /// The provider, when the account is created by this call (`anthropic`, `openai`, ...).
+    #[serde(default)]
+    provider: Option<String>,
+    /// Several windows in one call; a single window may also be given at the top level.
+    #[serde(default)]
+    windows: Option<Vec<AccountWindowReq>>,
+    #[serde(flatten)]
+    single: Option<AccountWindowReq>,
+}
+
+/// Store the readings of an account (T-93): numbers only, pushed by the host. Answers with the account.
+async fn post_account_limits(
+    State(s): State<AppState>,
+    Path(label): Path<String>,
+    Json(req): Json<AccountLimitsReq>,
+) -> ApiResult<Json<Value>> {
+    let windows = match (req.windows, req.single) {
+        (Some(list), _) => list,
+        (None, Some(one)) => vec![one],
+        (None, None) => return Err(ApiError::from(crate::db::DbError::Invalid("give the window: window (5h or weekly), used_percent (0 to 100), or windows: [...]".into()))),
+    };
+    let inputs: Vec<crate::db::LimitInput> = windows
+        .into_iter()
+        .map(|w| crate::db::LimitInput {
+            window: w.window,
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            source: w.source.unwrap_or_else(|| "manual".to_string()),
+        })
+        .collect();
+    let account = s.db().post_account_limits(&label, req.provider.as_deref(), &inputs)?;
+    Ok(Json(json!(account)))
+}
+
+#[derive(Deserialize)]
+struct SessionAccountReq {
+    account: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    session_key: Option<String>,
+}
+
+/// The body of a status line report: the session's Claude Code id, the account label to use when the session
+/// has none (`DRTASKS_ACCOUNT`), and the windows that are present.
+#[derive(Deserialize)]
+struct StatuslineReq {
+    session_key: String,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    windows: Vec<AccountWindowReq>,
+}
+
+/// `drtasks statusline` (T-94): the 5-hour and weekly readings of the session's account. The session is found by
+/// its Claude Code id; a session with no account takes the label given (and is linked to it), and without any
+/// label the reading is dropped with a hint, so nothing is guessed. An unknown session is 404.
+async fn statusline_report(
+    State(s): State<AppState>,
+    Json(req): Json<StatuslineReq>,
+) -> ApiResult<Json<Value>> {
+    let key = req.session_key.trim().to_string();
+    let found = s.db().session_by_key(&key)?;
+    let Some((name, account)) = found else {
+        return Err(ApiError::from(crate::db::DbError::NotFound("no session has this status line session id".into())));
+    };
+    let had_account = account.is_some();
+    let label = match account {
+        Some(label) => Some(label),
+        None => req.account.clone().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()),
+    };
+    let Some(label) = label else {
+        return Ok(Json(json!({
+            "stored": false,
+            "account": null,
+            "hint": "this session has no account: give one with drtasks register --account <label> (or set DRTASKS_ACCOUNT), and the next status line reports it",
+        })));
+    };
+    if !had_account {
+        // the session takes the label it was given (a provider guessed as anthropic, as `register` does)
+        s.db().set_account(&name, &label, Some("anthropic"), None)?;
+    }
+    let source = req.source.unwrap_or_else(|| "claude_statusline".to_string());
+    let inputs: Vec<crate::db::LimitInput> = req
+        .windows
+        .into_iter()
+        .map(|w| crate::db::LimitInput {
+            window: w.window,
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            source: source.clone(),
+        })
+        .collect();
+    if inputs.is_empty() {
+        return Ok(Json(json!({"stored": false, "account": label, "hint": "no window in the status line"})));
+    }
+    s.db().post_account_limits(&label, None, &inputs)?;
+    s.wake_waiters();
+    Ok(Json(json!({"stored": true, "account": label})))
+}
+
+/// `sessions set --account`: link a session to a provider account (created on first use).
+async fn set_session_account(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<SessionAccountReq>,
+) -> ApiResult<Json<Value>> {
+    let session = s.db().set_account(&name, &req.account, req.provider.as_deref(), req.session_key.as_deref())?;
+    s.wake_waiters();
+    Ok(Json(json!({"name": session.name, "account": session.account_label, "provider": session.account_provider})))
 }
 
 /// `sessions set`: the model and/or the effort of a session, each with the time it was set.
@@ -994,6 +1138,26 @@ struct NoteReq {
     name: Option<String>,
 }
 
+/// A note to every session of the item's owner role (the bridge uses it when a Codex agent does not
+/// start the work it was handed). Answers with the sessions that got it; an empty list when none is
+/// registered for the role.
+async fn owner_note_task(State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<OwnerNoteReq>) -> ApiResult<Json<Value>> {
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(ApiError::from(DbError::Invalid("the note is empty".into())));
+    }
+    let to = s.db().owner_note(&id, text)?;
+    if !to.is_empty() {
+        s.wake_waiters();
+    }
+    Ok(Json(json!({ "to": to })))
+}
+
+#[derive(Deserialize)]
+struct OwnerNoteReq {
+    text: String,
+}
+
 /// Send a note to the session that holds the item. Answers with the item, the session it is for
 /// and whether it was delivered at once (that session has a connection open and took it) or is
 /// queued until its next `hold`, `wait` or `register`.
@@ -1259,6 +1423,7 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
                 "effort": sess.effort,
                 "effort_updated_at": sess.effort_updated_at,
                 "effort_stale": sess.effort_stale,
+                "account": sess.account_label.as_ref().map(|label| json!({"label": label, "provider": sess.account_provider})),
                 "state": state,
                 "held": held.get(&sess.name).cloned().unwrap_or_default(),
             })

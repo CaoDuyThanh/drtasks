@@ -1,3 +1,5 @@
+import { ProviderLogo } from "@/components/ProviderLogo";
+import { sessionProvider } from "@/lib/provider";
 import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -7,7 +9,9 @@ import { SessionChip } from "@/components/SessionChip";
 import { TokensSection } from "@/components/TokensSection";
 import { TaskLink } from "@/components/TaskLink";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchDashboard, type DashboardData } from "@/lib/api";
+import { QuotaWindow } from "@/components/QuotaWindow";
+import { accountBadge, accountsOfProject, overWarn, sessionCountText, warnSentence } from "@/lib/accounts";
+import { fetchAccounts, fetchDashboard, fetchSessions, type Account, type DashboardData } from "@/lib/api";
 import { attentionTotal, formatAge, limitedReasonText, reviewReasonText, statusRows } from "@/lib/dashboard";
 import { EMPTY_FILTERS, filtersToParams } from "@/lib/filters";
 import { useProjectSelection } from "@/lib/project";
@@ -85,11 +89,20 @@ function AttentionGroup({ title, empty, children, count }: { title: string; empt
   );
 }
 
-function NeedsAttention({ attention }: { attention: DashboardData["attention"] }) {
-  const total = attentionTotal(attention);
+function NeedsAttention({ attention, quota }: { attention: DashboardData["attention"]; quota: Account[] }) {
+  const warnings = quota.flatMap((a) => overWarn(a).map((w) => ({ account: a, window: w })));
+  const total = attentionTotal(attention) + warnings.length;
   return (
     <Section id="dash-attention" title={`Needs attention (${total})`}>
       {total === 0 && <p className="text-sm text-muted-foreground">Nothing needs attention right now.</p>}
+      <AttentionGroup title="Quota at the warning percent" empty="No quota is at the warning percent." count={warnings.length}>
+        {warnings.map(({ account, window }) => (
+          <li key={`${account.label}-${window.window}`}>
+            {warnSentence(account, window)}
+            <span className="text-muted-foreground"> ({accountBadge(account)})</span>
+          </li>
+        ))}
+      </AttentionGroup>
       <AttentionGroup title="Reviews waiting" empty="No review waits." count={attention.reviews_waiting.length}>
         {attention.reviews_waiting.map((r) => (
           <li key={r.id}>
@@ -134,6 +147,37 @@ function NeedsAttention({ attention }: { attention: DashboardData["attention"] }
   );
 }
 
+/** The accounts of the project asked for (all of them with no project): each window's percent, reset time and state. */
+function Quota({ accounts }: { accounts: Account[] }) {
+  return (
+    <Section id="dash-quota" title="Quota">
+      {accounts.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No account reports a quota.</p>
+      ) : (
+        <ul aria-label="Quota" className="space-y-4">
+          {accounts.map((a) => {
+            const warned = new Set(overWarn(a).map((w) => w.window));
+            return (
+              <li key={a.label} data-testid={`quota-${a.label}`} className="space-y-2">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                  <span className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="min-w-0 break-words font-medium">{accountBadge(a)}</span>
+                    <ProviderLogo provider={a.provider} />
+                  </span>
+                  <span className="text-muted-foreground">{sessionCountText(a.sessions)}</span>
+                </div>
+                {a.windows.map((w) => (
+                  <QuotaWindow key={w.window} window={w} warn={warned.has(w.window)} />
+                ))}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Section>
+  );
+}
+
 function Agents({ agents, project }: { agents: DashboardData["agents"]; project: string | undefined }) {
   return (
     <Section id="dash-agents" title="Agents">
@@ -144,6 +188,7 @@ function Agents({ agents, project }: { agents: DashboardData["agents"]; project:
           {agents.map((a) => (
             <li key={a.name} data-testid={`agent-${a.name}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
               <span className="font-medium">{a.display_name || a.name}</span>
+              <ProviderLogo provider={sessionProvider(a)} />
               <span className="text-muted-foreground">{a.role}</span>
               {!project && <span className="text-muted-foreground">{a.project}</span>}
               <SessionChip state={a.state} />
@@ -215,6 +260,9 @@ export function Dashboard() {
     queryFn: ({ signal }) => fetchDashboard(project, days, signal),
   });
   const data = query.data;
+  const accounts = useQuery({ queryKey: ["accounts"], queryFn: ({ signal }) => fetchAccounts(signal) });
+  const sessions = useQuery({ queryKey: ["sessions"], queryFn: ({ signal }) => fetchSessions(signal) });
+  const shownAccounts = accountsOfProject(accounts.data ?? [], sessions.data ?? [], project);
 
   return (
     <main className="container min-w-0 space-y-4 py-6">
@@ -240,7 +288,8 @@ export function Dashboard() {
             />
           )}
           <WorkByStatus counts={data.status_counts} project={project} />
-          <NeedsAttention attention={data.attention} />
+          <NeedsAttention attention={data.attention} quota={shownAccounts} />
+          <Quota accounts={shownAccounts} />
           <Agents agents={data.agents} project={project} />
           <RecentActivity events={data.activity} />
         </div>
