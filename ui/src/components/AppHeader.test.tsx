@@ -112,6 +112,32 @@ describe("AppHeader time range", () => {
   });
 });
 
+describe("AppHeader controls", () => {
+  const tokens = (el: Element) => (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+
+  it("sets the Time range and the Project selectors up as one family: label first, on the left, the same classes", async () => {
+    mockBackend({ overview: overview() });
+    renderWithApp(<AppHeader />, "/?range=custom&range_from=2026-03-01&range_to=2026-03-08");
+    await screen.findByText("3 of 10 points done");
+    const range = screen.getByLabelText("Time range");
+    const project = screen.getByLabelText("Project");
+    for (const select of [range, project]) {
+      const group = select.parentElement as HTMLElement;
+      expect(group.children[0].tagName, "the label comes first, then the select").toBe("LABEL");
+      expect(group.children[1]).toBe(select);
+      expect(tokens(group), "the label sits to the left of the select, on one line").toEqual(expect.arrayContaining(["flex", "items-center", "gap-2"]));
+      expect(tokens(group)).not.toContain("flex-col");
+    }
+    expect(tokens(range)).toEqual(tokens(project));
+    expect(tokens(screen.getByText("Time range"))).toEqual(tokens(screen.getByText("Project")));
+    // the custom dates are the same height and look as the selects
+    for (const date of [screen.getByLabelText("From date"), screen.getByLabelText("To date")]) {
+      expect(tokens(date)).toEqual(expect.arrayContaining(["h-8", "py-0", "text-sm"]));
+      expect((date.parentElement as HTMLElement).children[0].tagName).toBe("LABEL");
+    }
+  });
+});
+
 describe("AppHeader status chips", () => {
   it("count the work items per status and link to the tree filtered by that status", async () => {
     mockBackend({ overview: overview() });

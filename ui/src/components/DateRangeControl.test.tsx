@@ -24,4 +24,17 @@ describe("DateRangeControl", () => {
     fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2026-03-02" } });
     expect(onChange).toHaveBeenCalledWith("custom", "2026-03-02", "2026-03-08");
   });
+
+  it("puts each label to the left of its field, in the same row, with the date label last", () => {
+    const { container } = render(<DateRangeControl range="custom" from="2026-03-01" to="2026-03-08" label="Mar 1, 2026 – Mar 8, 2026" onChange={() => {}} />);
+    const root = container.firstElementChild as HTMLElement;
+    expect(Array.from(root.children).map((c) => c.tagName)).toEqual(["DIV", "DIV", "DIV", "SPAN"]);
+    for (const group of Array.from(root.children).slice(0, 3)) {
+      expect(group.children[0].tagName).toBe("LABEL");
+      expect(group.className).toContain("items-center");
+      expect(group.className).not.toContain("flex-col");
+    }
+    expect(root.className).toContain("items-center");
+    expect(root.lastElementChild).toHaveTextContent("Mar 1, 2026 – Mar 8, 2026");
+  });
 });

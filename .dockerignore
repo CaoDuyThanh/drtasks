@@ -47,3 +47,8 @@ spike/
 .idea/
 .DS_Store
 Thumbs.db
+
+# --- Agent tooling (local, not part of the image) ---------------------------
+.claude/
+CLAUDE.md
+.playwright-mcp/

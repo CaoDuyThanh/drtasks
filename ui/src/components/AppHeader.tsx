@@ -10,6 +10,7 @@ import { EMPTY_FILTERS, filtersToParams, parseFilters } from "@/lib/filters";
 import { matchesDateRange, resolveDateRange } from "@/lib/dateRange";
 import { points } from "@/lib/format";
 import { useConnection, type Connection } from "@/lib/live";
+import { HEADER_GROUP, HEADER_LABEL, HEADER_SELECT } from "@/components/headerControl";
 import { useProjectSelection } from "@/lib/project";
 import { STATUSES, statusInfo, type StatusGroup } from "@/lib/status";
 import { cn } from "@/lib/utils";
@@ -138,11 +139,11 @@ export function AppHeader() {
 
       <div className="container flex flex-wrap items-center gap-x-6 gap-y-2 pb-3">
         <DateRangeControl range={filters.range} from={filters.rangeFrom} to={filters.rangeTo} label={range.label} onChange={updateRange} />
-        <div className="flex items-center gap-2">
-          <label htmlFor="header-project" className="text-xs font-medium text-muted-foreground">
+        <div className={HEADER_GROUP}>
+          <label htmlFor="header-project" className={HEADER_LABEL}>
             Project
           </label>
-          <Select id="header-project" value={project ?? ""} onChange={(e) => select(e.target.value)} className="h-8 w-auto min-w-[9rem] py-0 text-sm">
+          <Select id="header-project" value={project ?? ""} onChange={(e) => select(e.target.value)} className={HEADER_SELECT}>
             <option value="">All projects</option>
             {projects.map((p) => (
               <option key={p} value={p}>
@@ -152,7 +153,7 @@ export function AppHeader() {
           </Select>
         </div>
 
-        <div className="flex min-w-0 flex-1 items-center gap-3 text-sm">
+        <div className="flex min-w-[16rem] flex-1 items-center gap-3 text-sm">
           {summary ? (
             <>
               <div className="min-w-0">
