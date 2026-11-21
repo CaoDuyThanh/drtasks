@@ -3,14 +3,15 @@ import { sessionProvider } from "@/lib/provider";
 
 export interface SessionFilters {
   q: string;
+  /** The shared header selection: empty means all projects. */
   project: string;
-  role: string;
-  state: string;
-  provider: "" | "claude" | "codex";
-  account: string;
+  role: string[];
+  state: string[];
+  provider: ("claude" | "codex")[];
+  account: string[];
 }
 
-export const EMPTY_SESSION_FILTERS: SessionFilters = { q: "", project: "", role: "", state: "", provider: "", account: "" };
+export const EMPTY_SESSION_FILTERS: SessionFilters = { q: "", project: "", role: [], state: [], provider: [], account: [] };
 
 const KEYS = {
   q: "session_q",
@@ -21,14 +22,14 @@ const KEYS = {
 } as const;
 
 export function parseSessionFilters(params: URLSearchParams): SessionFilters {
-  const provider = params.get(KEYS.provider);
+  const values = (key: string) => [...new Set(params.getAll(key).filter((value) => value !== ""))];
   return {
     q: params.get(KEYS.q) ?? "",
     project: params.get("project") ?? "",
-    role: params.get(KEYS.role) ?? "",
-    state: params.get(KEYS.state) ?? "",
-    provider: provider === "claude" || provider === "codex" ? provider : "",
-    account: params.get(KEYS.account) ?? "",
+    role: values(KEYS.role),
+    state: values(KEYS.state),
+    provider: values(KEYS.provider).filter((value): value is "claude" | "codex" => value === "claude" || value === "codex"),
+    account: values(KEYS.account),
   };
 }
 
@@ -36,10 +37,10 @@ export function sessionFiltersToParams(filters: SessionFilters): URLSearchParams
   const params = new URLSearchParams();
   if (filters.project) params.set("project", filters.project);
   if (filters.q) params.set(KEYS.q, filters.q);
-  if (filters.role) params.set(KEYS.role, filters.role);
-  if (filters.state) params.set(KEYS.state, filters.state);
-  if (filters.provider) params.set(KEYS.provider, filters.provider);
-  if (filters.account) params.set(KEYS.account, filters.account);
+  for (const value of filters.role) params.append(KEYS.role, value);
+  for (const value of filters.state) params.append(KEYS.state, value);
+  for (const value of filters.provider) params.append(KEYS.provider, value);
+  for (const value of filters.account) params.append(KEYS.account, value);
   return params;
 }
 
@@ -52,19 +53,18 @@ export function withSessionFilters(base: URLSearchParams, filters: SessionFilter
 }
 
 export function hasSessionFilters(filters: SessionFilters): boolean {
-  return Object.values(filters).some((value) => value !== "");
+  return !!filters.q.trim() || filters.role.length > 0 || filters.state.length > 0 || filters.provider.length > 0 || filters.account.length > 0;
 }
 
 export function matchesSessionFilters(session: Session, filters: SessionFilters): boolean {
   if (filters.project && session.project !== filters.project) return false;
-  if (filters.role && session.role !== filters.role) return false;
-  if (filters.state && session.state !== filters.state) return false;
-  if (filters.provider) {
+  if (filters.role.length && !filters.role.includes(session.role)) return false;
+  if (filters.state.length && !filters.state.includes(session.state)) return false;
+  if (filters.provider.length) {
     const provider = sessionProvider(session);
-    if (filters.provider === "claude" && provider !== "anthropic") return false;
-    if (filters.provider === "codex" && provider !== "openai") return false;
+    if (!filters.provider.some((selected) => (selected === "claude" && provider === "anthropic") || (selected === "codex" && provider === "openai"))) return false;
   }
-  if (filters.account && session.account?.label !== filters.account) return false;
+  if (filters.account.length && !filters.account.includes(session.account?.label ?? "")) return false;
   const q = filters.q.trim().toLowerCase();
   if (q && ![session.name, session.display_name ?? "", session.model ?? ""].some((value) => value.toLowerCase().includes(q))) return false;
   return true;

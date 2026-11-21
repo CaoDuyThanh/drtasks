@@ -201,7 +201,7 @@ export function AppHeader() {
           <ul aria-label="Work items by status" className="flex flex-wrap gap-1.5">
             {statusesWithItems(summary.by_status).map((status) => {
               const { label, group } = statusInfo(status);
-              const search = queryString(filtersToParams({ ...EMPTY_FILTERS, project: project ?? "", status, range: filters.range, rangeFrom: filters.rangeFrom, rangeTo: filters.rangeTo }));
+              const search = queryString(filtersToParams({ ...EMPTY_FILTERS, project: project ?? "", status: [status], range: filters.range, rangeFrom: filters.rangeFrom, rangeTo: filters.rangeTo }));
               return (
                 <li key={status}>
                   <Link

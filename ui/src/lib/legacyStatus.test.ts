@@ -41,7 +41,7 @@ describe("a legacy status that the server no longer returns", () => {
 
   it("can still be used as a filter in a URL, and then matches only items with exactly that status", () => {
     const f = parseFilters(new URLSearchParams("status=awaiting_confirmation"));
-    expect(f.status).toBe("awaiting_confirmation");
+    expect(f.status).toEqual(["awaiting_confirmation"]);
     expect(matchesFilters(task("T-1", { status: "awaiting_confirmation" }), f)).toBe(true);
     expect(matchesFilters(task("T-2", { status: "in_progress" }), f)).toBe(false);
     expect(matchesFilters(task("T-2", { status: "in_progress" }), EMPTY_FILTERS)).toBe(true);

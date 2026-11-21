@@ -42,10 +42,10 @@ describe("the Cancelled filter", () => {
   });
 
   it("round-trips through the query string and survives withFilters", () => {
-    const f = { ...EMPTY_FILTERS, kind: "task", cancelled: true };
+    const f = { ...EMPTY_FILTERS, kind: ["task"], cancelled: true };
     expect(filtersToParams(f).toString()).toBe("kind=task&cancelled=1");
     expect(parseFilters(filtersToParams(f))).toEqual(f);
-    const next = withFilters(new URLSearchParams("zoom=day&cancelled=1&kind=bug"), { ...EMPTY_FILTERS, kind: "task" });
+    const next = withFilters(new URLSearchParams("zoom=day&cancelled=1&kind=bug"), { ...EMPTY_FILTERS, kind: ["task"] });
     expect(next.toString()).toBe("zoom=day&kind=task");
   });
 
@@ -61,8 +61,8 @@ describe("the Cancelled filter", () => {
     expect(matchesFilters(live, EMPTY_FILTERS, { hideCancelled: true })).toBe(true);
     expect(matchesFilters(cancelled, { ...EMPTY_FILTERS, cancelled: true }, { hideCancelled: true })).toBe(true);
     // asking for the status itself is asking for them
-    expect(matchesFilters(cancelled, { ...EMPTY_FILTERS, status: "cancelled" }, { hideCancelled: true })).toBe(true);
-    expect(matchesFilters(live, { ...EMPTY_FILTERS, status: "cancelled" }, { hideCancelled: true })).toBe(false);
+    expect(matchesFilters(cancelled, { ...EMPTY_FILTERS, status: ["cancelled"] }, { hideCancelled: true })).toBe(true);
+    expect(matchesFilters(live, { ...EMPTY_FILTERS, status: ["cancelled"] }, { hideCancelled: true })).toBe(false);
   });
 });
 

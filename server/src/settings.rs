@@ -16,10 +16,10 @@
 //!   agent is limited, before the pin is dropped.
 //! - `DRTASKS_LIMIT_DEFAULT_SECS` (default 3600): how long a session is limited when the end of its
 //!   limit is not known.
-//! - `DRTASKS_REVIEW_WAIT_SECS` (default 1800, 0 = off): how long a review may stay in review with no
-//!   reachable reviewer before the owner role is told with a note.
-//! - `DRTASKS_REVIEW_TIMER_RESET` (default 1): 1 = a reviewer that connects stops that timer and a
-//!   drop starts it again from zero; 0 = the timer is never reset once it runs.
+//! - `DRTASKS_REVIEW_WAIT_SECS` (default 1800, 0 = off): the first wait before the owner role gets
+//!   a digest of unattended work (queued, stalled, blocked-answer and limited-agent items).
+//! - `DRTASKS_REVIEW_BACKOFF_FACTOR` (default 2, at least 2): the whole-number multiplier for the next digest delay.
+//! - `DRTASKS_REVIEW_BACKOFF_CAP_SECS` (default 86400): the maximum delay between digests.
 //! - `DRTASKS_REVIEW_OVERRIDE` (default 1): 1 = the owner role may decide a review it does not hold,
 //!   with `--override` and a comment; 0 = only the reviewer that holds a review decides it.
 
@@ -165,17 +165,19 @@ impl CodexSettings {
 /// The rules for a review that no reviewer can take (see the README, "Reviewer availability").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReviewSettings {
-    /// Seconds a review may wait with no reachable reviewer before the owner role is told. 0: off.
+    /// Seconds a review may wait for a reviewer before its owner-role digest. 0: off.
     pub wait_secs: i64,
-    /// Whether a reviewer that connects stops the timer (a drop then starts it from zero).
-    pub timer_reset: bool,
+    /// Whole-number multiplier for the next digest delay.
+    pub backoff_factor: i64,
+    /// Maximum seconds between repeated digests.
+    pub backoff_cap_secs: i64,
     /// Whether the owner role may decide a review it does not hold, with `--override` (DRTASKS_REVIEW_OVERRIDE).
     pub override_allowed: bool,
 }
 
 impl Default for ReviewSettings {
     fn default() -> Self {
-        ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: true }
+        ReviewSettings { wait_secs: 1800, backoff_factor: 2, backoff_cap_secs: 86_400, override_allowed: true }
     }
 }
 
@@ -189,19 +191,25 @@ impl ReviewSettings {
                 _ => return Err("DRTASKS_REVIEW_WAIT_SECS must be a whole number of seconds, 0 or more".to_string()),
             },
         };
-        let timer_reset = match get("DRTASKS_REVIEW_TIMER_RESET").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-            None => d.timer_reset,
-            Some(v) if v == "1" => true,
-            Some(v) if v == "0" => false,
-            Some(_) => return Err("DRTASKS_REVIEW_TIMER_RESET must be 0 or 1".to_string()),
+        let backoff_factor = match number(&get, "DRTASKS_REVIEW_BACKOFF_FACTOR")? {
+            None => d.backoff_factor,
+            Some(n) if n >= 2 => n,
+            Some(_) => return Err("DRTASKS_REVIEW_BACKOFF_FACTOR must be a whole number of at least 2".to_string()),
         };
+        let backoff_cap_secs = match number(&get, "DRTASKS_REVIEW_BACKOFF_CAP_SECS")? {
+            None => d.backoff_cap_secs,
+            Some(n) => n,
+        };
+        if wait_secs > 0 && backoff_cap_secs < wait_secs {
+            return Err("DRTASKS_REVIEW_BACKOFF_CAP_SECS must be at least DRTASKS_REVIEW_WAIT_SECS".to_string());
+        }
         let override_allowed = match get("DRTASKS_REVIEW_OVERRIDE").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             None => d.override_allowed,
             Some(v) if v == "1" => true,
             Some(v) if v == "0" => false,
             Some(_) => return Err("DRTASKS_REVIEW_OVERRIDE must be 0 or 1".to_string()),
         };
-        Ok(ReviewSettings { wait_secs, timer_reset, override_allowed })
+        Ok(ReviewSettings { wait_secs, backoff_factor, backoff_cap_secs, override_allowed })
     }
 }
 
@@ -217,13 +225,14 @@ mod tests {
     #[test]
     fn the_review_settings_are_read_from_the_environment_with_their_defaults() {
         let none = |_: &str| None::<String>;
-        assert_eq!(ReviewSettings::from_env(none).unwrap(), ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: true });
+        assert_eq!(ReviewSettings::from_env(none).unwrap(), ReviewSettings { wait_secs: 1800, backoff_factor: 2, backoff_cap_secs: 86_400, override_allowed: true });
         assert_eq!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "0")])).unwrap().wait_secs, 0);
-        let s = ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "90"), ("DRTASKS_REVIEW_TIMER_RESET", "0")])).unwrap();
-        assert_eq!(s, ReviewSettings { wait_secs: 90, timer_reset: false, override_allowed: true });
+        let s = ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "90"), ("DRTASKS_REVIEW_BACKOFF_FACTOR", "3"), ("DRTASKS_REVIEW_BACKOFF_CAP_SECS", "900")])).unwrap();
+        assert_eq!(s, ReviewSettings { wait_secs: 90, backoff_factor: 3, backoff_cap_secs: 900, override_allowed: true });
         assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "-1")])).is_err());
         assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_WAIT_SECS", "soon")])).is_err());
-        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_TIMER_RESET", "yes")])).is_err());
+        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_BACKOFF_FACTOR", "1")])).is_err());
+        assert!(ReviewSettings::from_env(env(&[("DRTASKS_REVIEW_BACKOFF_CAP_SECS", "89")])).is_err(), "cap cannot be below a nonzero first wait");
     }
 
     #[test]

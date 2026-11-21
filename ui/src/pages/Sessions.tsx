@@ -30,7 +30,7 @@ function SessionsSkeleton() {
  */
 export function Sessions() {
   const [params, setParams] = useSearchParams();
-  const { project, select } = useProjectSelection();
+  const { project } = useProjectSelection();
   const { sessions, tasks, heldSince, pings } = useSessionsData();
   const tasksById = useMemo(() => new Map((tasks.data ?? []).map((t) => [t.id, t])), [tasks.data]);
   const filters = useMemo(() => parseSessionFilters(params), [params]);
@@ -51,12 +51,10 @@ export function Sessions() {
         sessions={allSessions}
         filters={filters}
         onChange={(next, replace) => {
-          if (next.project !== filters.project) select(next.project);
           setParams((prev) => withSessionFilters(prev, next), { replace });
         }}
         onClear={() => {
-          select("");
-          setParams((prev) => withSessionFilters(prev, EMPTY_SESSION_FILTERS));
+          setParams((prev) => withSessionFilters(prev, { ...EMPTY_SESSION_FILTERS, project: filters.project }));
         }}
       />
 

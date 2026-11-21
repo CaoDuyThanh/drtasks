@@ -1,6 +1,7 @@
 import { type ReactNode, useId } from "react";
 import { Button } from "@/components/ui/button";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { MultiSelectDropdown, type MultiSelectOption } from "@/components/MultiSelectDropdown";
 import type { Session } from "@/lib/api";
 import { hasSessionFilters, type SessionFilters } from "@/lib/sessionFilters";
 import { cn } from "@/lib/utils";
@@ -29,11 +30,10 @@ export function SessionFilterBar({
   onClear: () => void;
 }) {
   const set = <K extends keyof SessionFilters>(key: K, value: SessionFilters[K], replace = false) => onChange({ ...filters, [key]: value }, replace);
-  const options = {
-    projects: unique([...sessions.map((session) => session.project), filters.project]),
-    roles: unique(sessions.map((session) => session.role)),
-    accounts: unique(sessions.map((session) => session.account?.label)),
-  };
+  const roles = unique(sessions.map((session) => session.role)).map((value): MultiSelectOption => ({ value, label: value }));
+  const states: MultiSelectOption[] = ["listening", "busy", "idle", "stalled", "limited"].map((value) => ({ value, label: value }));
+  const providers: MultiSelectOption[] = [{ value: "claude", label: "Claude" }, { value: "codex", label: "Codex" }];
+  const accounts = unique(sessions.map((session) => session.account?.label)).map((value): MultiSelectOption => ({ value, label: value }));
 
   return (
     <form role="search" aria-label="Filter sessions" className="space-y-3" onSubmit={(event) => event.preventDefault()}>
@@ -41,21 +41,10 @@ export function SessionFilterBar({
         <Field label="Search" className="min-w-[14rem] flex-[2]">
           {(id) => <Input id={id} type="search" value={filters.q} placeholder="Search names and models" autoComplete="off" onChange={(event) => set("q", event.target.value, true)} />}
         </Field>
-        <Field label="Project">
-          {(id) => <Select id={id} value={filters.project} onChange={(event) => set("project", event.target.value)}><option value="">All</option>{options.projects.map((value) => <option key={value} value={value}>{value}</option>)}</Select>}
-        </Field>
-        <Field label="Role">
-          {(id) => <Select id={id} value={filters.role} onChange={(event) => set("role", event.target.value)}><option value="">All</option>{options.roles.map((value) => <option key={value} value={value}>{value}</option>)}</Select>}
-        </Field>
-        <Field label="State">
-          {(id) => <Select id={id} value={filters.state} onChange={(event) => set("state", event.target.value)}><option value="">All</option>{["listening", "busy", "idle", "stalled", "limited"].map((value) => <option key={value} value={value}>{value}</option>)}</Select>}
-        </Field>
-        <Field label="Provider">
-          {(id) => <Select id={id} value={filters.provider} onChange={(event) => set("provider", event.target.value as SessionFilters["provider"])}><option value="">All</option><option value="claude">Claude</option><option value="codex">Codex</option></Select>}
-        </Field>
-        <Field label="Account">
-          {(id) => <Select id={id} value={filters.account} onChange={(event) => set("account", event.target.value)}><option value="">All</option>{options.accounts.map((value) => <option key={value} value={value}>{value}</option>)}</Select>}
-        </Field>
+        {roles.length > 0 && <MultiSelectDropdown label="Role" options={roles} selected={filters.role} onChange={(next) => set("role", next)} />}
+        <MultiSelectDropdown label="State" options={states} selected={filters.state} onChange={(next) => set("state", next)} />
+        <MultiSelectDropdown label="Provider" options={providers} selected={filters.provider} onChange={(next) => set("provider", next as SessionFilters["provider"])} />
+        {accounts.length > 0 && <MultiSelectDropdown label="Account" options={accounts} selected={filters.account} onChange={(next) => set("account", next)} />}
         {hasSessionFilters(filters) && <Button type="button" variant="ghost" size="sm" onClick={onClear}>Clear filters</Button>}
       </div>
     </form>

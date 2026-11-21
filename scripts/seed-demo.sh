@@ -74,10 +74,14 @@ trap cleanup EXIT
 TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export DRTASKS_URL="http://127.0.0.1:$PORT"
 export DRTASKS_TOKEN="$TOKEN"
+# A demo session must never enter the host bridge or inherit the Codex shell's thread.
+export DRTASKS_BRIDGE_STATE="$STATE/bridge.json"
+unset CODEX_THREAD_ID
 # the demo must not read the transcript of the session it is started from (the CLI counts tokens
 # from CLAUDE_CODE_SESSION_ID): its costs are written below, from a plan
 unset CLAUDE_CODE_SESSION_ID
 mkdir -p "$STATE"
+export HOME="$STATE/home"
 : >"$PIDS"
 printf '%s' "$TOKEN" >"$STATE/token"
 chmod 600 "$STATE/token"

@@ -27,18 +27,21 @@ describe("home and backlog routes", () => {
     expect(screen.getByRole("link", { name: "Backlog" })).toHaveAttribute("aria-current", "page");
   });
 
-  it("keeps the Sessions project filter and header project selector in sync", async () => {
-    mockBackend({ sessions: [session("dev-1", { project: "drtasks" }), session("rev-1", { project: "website" })] });
+  it("keeps Sessions scoped by the header project only, including All projects", async () => {
+    mockBackend({ overview: { projects: ["drtasks", "website"], totals: { done_points: 0, total_points: 0, unpointed: 0 }, by_status: {} }, sessions: [session("dev-1", { project: "drtasks" }), session("rev-1", { project: "website" })] });
     renderWithApp(<AppRoutes />, "/sessions");
     const bar = await screen.findByRole("search", { name: "Filter sessions" });
-    const sessionProject = within(bar).getByLabelText("Project");
+    expect(within(bar).queryByLabelText("Project")).not.toBeInTheDocument();
     const headerProject = screen.getByLabelText("Project", { selector: "select#header-project" });
     await screen.findByText("Showing 2 of 2 sessions");
-    await userEvent.selectOptions(sessionProject, "website");
-    expect(headerProject).toHaveValue("website");
+    await userEvent.selectOptions(headerProject, "website");
     expect(screen.getByTestId("location")).toHaveTextContent("/sessions?project=website");
-    await userEvent.selectOptions(headerProject, "drtasks");
-    expect(sessionProject).toHaveValue("drtasks");
+    expect(headerProject).toHaveValue("website");
     expect(screen.getByText("Showing 1 of 2 sessions")).toBeInTheDocument();
+    expect(screen.getByTestId("session-rev-1")).toBeInTheDocument();
+    await userEvent.selectOptions(headerProject, "");
+    expect(screen.getByTestId("location")).toHaveTextContent("/sessions");
+    expect(screen.getByText("Showing 2 of 2 sessions")).toBeInTheDocument();
+    expect(screen.getByTestId("session-dev-1")).toBeInTheDocument();
   });
 });

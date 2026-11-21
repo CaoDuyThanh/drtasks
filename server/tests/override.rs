@@ -116,7 +116,7 @@ fn the_reviewer_holding_the_review_decides_it_without_any_flag_as_before() {
 #[test]
 fn with_the_override_switched_off_the_owner_is_refused_with_a_clear_message() {
     let mut db = setup();
-    db.set_review_settings(ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: false });
+    db.set_review_settings(ReviewSettings { override_allowed: false, ..ReviewSettings::default() });
     let t = in_review(&mut db);
     let m = conflict_text(db.approve_as_with(&t.id, Some("arch-1"), Some("ok"), true).unwrap_err());
     assert!(m.contains("DRTASKS_REVIEW_OVERRIDE=0"), "{m}");
@@ -131,7 +131,7 @@ fn with_the_override_switched_off_the_owner_is_refused_with_a_clear_message() {
 #[test]
 fn the_person_without_a_name_is_unaffected_by_the_switch() {
     let mut db = setup();
-    db.set_review_settings(ReviewSettings { wait_secs: 1800, timer_reset: true, override_allowed: false });
+    db.set_review_settings(ReviewSettings { override_allowed: false, ..ReviewSettings::default() });
     let t = in_review(&mut db);
     assert_eq!(db.approve_as_with(&t.id, None, None, true).unwrap().status, "done");
 }

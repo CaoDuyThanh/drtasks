@@ -19,6 +19,9 @@ SESSION="e2e-dev"
 TMP="$(mktemp -d)"
 # The CLI keeps a small idle-time file per session under XDG_STATE_HOME; keep the test sessions out of the real one.
 export XDG_STATE_HOME="$TMP/state"
+export HOME="$TMP/home"
+export DRTASKS_BRIDGE_STATE="$TMP/bridge.json"
+unset CODEX_THREAD_ID
 STEP="start"
 
 step() { STEP="$1"; echo "== $1"; }

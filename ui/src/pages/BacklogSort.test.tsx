@@ -53,6 +53,11 @@ const levels = () => bodyRows().map((r) => Number(r.getAttribute("aria-level")))
 const header = (name: string) => within(screen.getByRole("treegrid")).getByRole("columnheader", { name });
 const sortButton = (name: string) => within(header(name)).getByRole("button");
 const click = (name: string) => userEvent.click(sortButton(name));
+async function chooseKind(value: string) {
+  const control = screen.getByRole("combobox", { name: "Kind" });
+  await userEvent.click(control);
+  await userEvent.click(within(screen.getByRole("listbox", { name: "Kind" })).getByRole("option", { name: value }));
+}
 const status = () => screen.getByTestId("sort-status");
 
 describe("the headers", () => {
@@ -252,7 +257,7 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
 
   it("changing a filter returns to page 1 and keeps the sort", async () => {
     await backlog("/backlog?page=2&sort=points&dir=desc", many());
-    await userEvent.selectOptions(screen.getByLabelText("Kind"), "task");
+    await chooseKind("Task");
     expect(params().get("page")).toBeNull();
     expect(params().get("sort")).toBe("points");
     expect(params().get("dir")).toBe("desc");

@@ -57,6 +57,11 @@ const ms = (iso: string) => Date.parse(iso);
 const input = (name: "From" | "To") => screen.getByLabelText(name) as HTMLInputElement;
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const task_ = (id: string) => timelineTasks().find((t) => t.id === id)!;
+async function chooseKind(value: string) {
+  const control = screen.getByRole("combobox", { name: "Kind" });
+  await userEvent.click(control);
+  await userEvent.click(within(screen.getByRole("listbox", { name: "Kind" })).getByRole("option", { name: value }));
+}
 const closeTo = (a: Range | null, b: Range, slack = 1500) => {
   expect(a).not.toBeNull();
   expect(Math.abs(a!.from - b.from)).toBeLessThanOrEqual(slack);
@@ -761,6 +766,14 @@ describe("Gantt: the overview strip is part of the chart", () => {
 });
 
 describe("Gantt filters (shared with the other views)", () => {
+  it("follows the shared project query without a duplicate Project control", async () => {
+    const tasks = timelineTasks().map((item, index) => ({ ...item, project: index === 4 ? "website" : "drtasks" }));
+    await chart("/gantt?project=website", tasks);
+    expect(rowIds()).toContain("T-5");
+    expect(rowIds()).not.toContain("T-4");
+    expect(screen.queryByText("Project")).not.toBeInTheDocument();
+  });
+
   it("hide the rows that do not match, and show matching children of a hidden parent at the top level", async () => {
     await chart("/gantt?kind=bug");
     expect(rowIds()).toEqual(["T-5"]);
@@ -772,16 +785,21 @@ describe("Gantt filters (shared with the other views)", () => {
     expect(rowIds()).toEqual(["T-4", "T-10", "T-11", "T-12", "T-13"]);
   });
 
+  it("matches any of several repeated status values", async () => {
+    await chart("/gantt?status=done&status=in_progress");
+    expect(rowIds()).toEqual(["T-1", "T-2", "T-3", "T-4", "T-5", "T-10", "T-11", "T-12", "T-13"]);
+  });
+
   it("while nobody chose a range, the view fits the rows that are shown", async () => {
     await chart();
-    await userEvent.selectOptions(screen.getByLabelText("Kind"), "bug");
+    await chooseKind("Bug");
     expect(input("From")).toHaveValue(toInputValue(allRange([task_("T-5")], NOW).from));
     expect(params().get("from")).toBeNull(); // still the default: nothing is written
   });
 
   it("once a range is chosen, a filter does not move it", async () => {
     await chart("/gantt?from=2026-11-04T00:00:00Z&to=2026-11-08T00:00:00Z");
-    await userEvent.selectOptions(screen.getByLabelText("Kind"), "bug");
+    await chooseKind("Bug");
     expect(input("From")).toHaveValue("2026-11-04T00:00");
     expect(params().get("from")).toBe("2026-11-04T00:00:00Z");
   });

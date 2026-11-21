@@ -21,6 +21,11 @@ const header = (key: string) => screen.getByTestId(`column-header-${key}`);
 const cards = (key: string) =>
   [...document.querySelectorAll(`[data-column="${key}"]`)].flatMap((list) => within(list as HTMLElement).queryAllByTestId("card-id").map((e) => e.textContent));
 const card = (id: string) => screen.getAllByTestId("card-id").find((e) => e.textContent === id)!.closest("article") as HTMLElement;
+async function toggleFilter(label: string, value: string) {
+  const control = screen.getByRole("combobox", { name: label });
+  if (control.getAttribute("aria-expanded") !== "true") await userEvent.click(control);
+  await userEvent.click(within(screen.getByRole("listbox", { name: label })).getByRole("option", { name: value }));
+}
 
 async function board(url = "/", tasks = boardTasks(), pings: Record<string, string> = {}) {
   const backend = mockBackend({ tasks, pings });
@@ -303,11 +308,22 @@ describe("Kanban swimlanes", () => {
 });
 
 describe("Kanban filters", () => {
+  it("follows the shared project query without a duplicate Project control", async () => {
+    await board("/?project=website", [task("T-1", { project: "drtasks" }), task("T-2", { project: "website" })]);
+    expect(screen.getAllByTestId("card-id").map((e) => e.textContent)).toEqual(["T-2"]);
+    expect(screen.queryByText("Project")).not.toBeInTheDocument();
+  });
+
+  it("All projects shows cards from every project", async () => {
+    await board("/", [task("T-1", { project: "drtasks" }), task("T-2", { project: "website" })]);
+    expect(screen.getAllByTestId("card-id").map((e) => e.textContent)).toEqual(["T-1", "T-2"]);
+  });
+
   it("use the same toolbar and URL filters as the tree view", async () => {
     await board("/?role=reviewer");
-    expect(screen.getByLabelText("Role")).toHaveValue("reviewer");
+    expect(screen.getByRole("combobox", { name: "Role" })).toHaveTextContent("reviewer");
     expect(screen.getAllByTestId("card-id").map((e) => e.textContent)).toEqual(["T-7"]);
-    await userEvent.selectOptions(screen.getByLabelText("Role"), "");
+    await toggleFilter("Role", "reviewer");
     expect(screen.getAllByTestId("card-id")).toHaveLength(10);
     await userEvent.click(within(screen.getByRole("group", { name: "Tags" })).getByRole("button", { name: "a11y" }));
     expect(url()).toBe("/?tag=a11y");
@@ -316,20 +332,20 @@ describe("Kanban filters", () => {
 
   it("keep the lane and the empty-columns setting when a filter changes", async () => {
     await board("/?lane=role&empty=1");
-    await userEvent.selectOptions(screen.getByLabelText("Status"), "done");
+    await toggleFilter("Status", "Done");
     expect(url()).toBe("/?lane=role&empty=1&status=done");
   });
 
   it("find the same items as the tree view for the same URL", async () => {
-    const query = "/?status=in_progress&kind=bug";
+    const query = "/?status=in_progress&status=done&kind=bug&kind=task";
     await board(query);
     const onBoard = screen.getAllByTestId("card-id").map((e) => e.textContent);
     document.body.innerHTML = "";
     renderWithApp(<Backlog />, query);
     await screen.findByRole("treegrid");
     const inTree = screen.getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("link")[0].textContent);
-    expect(onBoard).toEqual(["T-5"]);
-    expect(inTree).toEqual(onBoard);
+    expect([...onBoard].sort()).toEqual(["T-14", "T-5", "T-7"]);
+    expect([...inTree].sort()).toEqual([...onBoard].sort());
   });
 });
 

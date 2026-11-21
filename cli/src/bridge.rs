@@ -12,7 +12,7 @@
 
 use crate::answer;
 use crate::codex::{Codex, CodexLink, Reading};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -135,6 +135,35 @@ pub fn default_state_path() -> Option<PathBuf> {
     }
     let home = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty())?;
     Some(PathBuf::from(home).join(".config/drtasks/bridge.json"))
+}
+
+/// The host bridge uses the default server. An explicit state path selects an isolated bridge; a
+/// registration against any other server must not add itself to the default host bridge state.
+pub fn registration_state_path(server_url: &str, state_override: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(path) = state_override.filter(|p| !p.trim().is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    if server_url.trim_end_matches('/') != "http://127.0.0.1:8787" {
+        return None;
+    }
+    let home = home.filter(|p| !p.trim().is_empty())?;
+    Some(PathBuf::from(home).join(".config/drtasks/bridge.json"))
+}
+
+/// Whether a state entry is safe to use for this server session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Deliver,
+    Mismatch,
+    Unknown,
+}
+
+pub fn route(agent: &Agent, server_threads: &HashMap<String, String>) -> Route {
+    match server_threads.get(&agent.name) {
+        Some(thread) if thread == &agent.thread => Route::Deliver,
+        Some(_) => Route::Mismatch,
+        None => Route::Unknown,
+    }
 }
 
 /// Removes the Codex session `name` from the state file (T-112), so the bridge stops checking its thread at its next
@@ -498,6 +527,19 @@ impl Waits for Remote<'_> {
 }
 
 impl Server for Remote<'_> {
+    fn codex_threads(&mut self) -> Result<Option<HashMap<String, String>>, String> {
+        let v = self.client.get("/api/sessions", &[]).map_err(|e| e.to_string())?;
+        let mut threads = HashMap::new();
+        for session in v.as_array().into_iter().flatten() {
+            if let (Some(name), Some(thread)) = (session["name"].as_str(), session["codex_thread"].as_str()) {
+                if !thread.trim().is_empty() {
+                    threads.insert(name.to_string(), thread.to_string());
+                }
+            }
+        }
+        Ok(Some(threads))
+    }
+
     fn sync_holds(&mut self, wanted: &[(String, String, String)]) {
         let Some(socket) = crate::codex::default_socket_path() else { return };
         let watches: Vec<crate::hold::Watch> =
@@ -577,6 +619,11 @@ impl Server for Remote<'_> {
 /// What the bridge asks of the server besides the work: the heartbeat of a reachable agent, a progress note
 /// on a task (the acknowledgement), and a note to the owner role of a task.
 pub trait Server: Waits {
+    /// The server's Codex thread for each registered session. None is for non-production
+    /// implementations that do not model Codex routing; production must return the server record.
+    fn codex_threads(&mut self) -> Result<Option<HashMap<String, String>>, String> {
+        Ok(None)
+    }
     fn heartbeat(&mut self, name: &str) -> Result<(), String>;
     /// The account's rate-limit reading, posted for the account (T-95). The default does nothing.
     fn post_limits(&mut self, _post: &crate::quota::Post) -> Result<(), String> {
@@ -757,15 +804,58 @@ pub fn run(
         }
     };
     let mut last: HashMap<String, bool> = HashMap::new();
+    let mut route_warnings = HashSet::new();
+    let mut server_warning = false;
     let mut counter = 0u64;
     let mut done = 0;
     let mut quota = crate::quota::QuotaState::default();
     loop {
         let mut state = BridgeState::load(state_path)?;
+        let server_threads = match server.codex_threads() {
+            Ok(threads) => threads,
+            Err(e) => {
+                if !server_warning {
+                    say(&format!("could not read the server's Codex session threads; no work will be delivered until they can be checked: {e}"));
+                    server_warning = true;
+                }
+                Some(HashMap::new())
+            }
+        };
+        let mut eligible = HashSet::new();
+        let route_matches = |agent: &Agent| server_threads.as_ref().map_or(true, |threads| route(agent, threads) == Route::Deliver);
+        for agent in &state.agents {
+            let routed = match &server_threads {
+                None => true,
+                Some(threads) => match route(agent, threads) {
+                    Route::Deliver => true,
+                    Route::Mismatch => {
+                        if route_warnings.insert(agent.name.clone()) {
+                            say(&format!(
+                                "{}: bridge thread {} does not match the server's thread {}; refusing delivery",
+                                agent.name, agent.thread, threads[&agent.name]
+                            ));
+                        }
+                        false
+                    }
+                    Route::Unknown => {
+                        if route_warnings.insert(agent.name.clone()) {
+                            say(&format!("{}: the server has no Codex thread for this session (unknown session or no thread); ignoring this bridge entry", agent.name));
+                        }
+                        false
+                    }
+                },
+            };
+            if routed {
+                eligible.insert(agent.name.clone());
+            }
+        }
+        let routed_state = BridgeState {
+            agents: state.agents.iter().filter(|a| eligible.contains(&a.name)).cloned().collect(),
+        };
         let report = if queue_ok {
-            tick(&state, codex, &mut |name: &str| server.heartbeat(name))
+            tick(&routed_state, codex, &mut |name: &str| server.heartbeat(name))
         } else {
-            TickReport { unreachable: state.agents.iter().map(|a| a.name.clone()).collect(), ..Default::default() }
+            TickReport { unreachable: routed_state.agents.iter().map(|a| a.name.clone()).collect(), ..Default::default() }
         };
         for (name, reading) in &report.readings {
             if let Err(e) = server.report_values(name, reading) {
@@ -774,7 +864,7 @@ pub fn run(
         }
         // the Codex account's rate limits (T-95): one call, after the threads were read
         if queue_ok {
-            let names: Vec<String> = state.agents.iter().map(|a| a.name.clone()).collect();
+            let names: Vec<String> = routed_state.agents.iter().map(|a| a.name.clone()).collect();
             crate::quota::step(&mut quota, codex, server, &names, crate::config::bridge_quota().as_secs_f64(), now(), say);
         }
         for name in &report.reported {
@@ -796,10 +886,10 @@ pub fn run(
             Ok(h) => h,
             Err(e) => {
                 say(&format!("could not ask the server what the agents hold ({e}): no agent is offered work meanwhile"));
-                state.agents.iter().map(|a| a.name.clone()).collect()
+                routed_state.agents.iter().map(|a| a.name.clone()).collect()
             }
         };
-        for agent in state.agents.iter_mut().filter(|a| !holding.contains(&a.name)) {
+        for agent in state.agents.iter_mut().filter(|a| eligible.contains(&a.name) && !holding.contains(&a.name)) {
             agent.delivered.clear();
         }
         // the holds the bridge keeps for the agents that hold an item (T-97): one per agent and item it holds
@@ -807,6 +897,7 @@ pub fn run(
             let wanted: Vec<(String, String, String)> = state
                 .agents
                 .iter()
+                .filter(|a| eligible.contains(&a.name))
                 .filter(|a| holding.contains(&a.name))
                 .filter_map(|a| a.delivered.last().map(|t| (a.name.clone(), t.clone(), a.thread.clone())))
                 .collect();
@@ -818,7 +909,7 @@ pub fn run(
         state = state.merged_onto(&fresh);
         for arrival in server.arrived() {
             match arrival {
-                Arrival::Work(name, works) => match state.agents.iter_mut().find(|a| a.name == name) {
+                Arrival::Work(name, works) if eligible.contains(&name) => match state.agents.iter_mut().find(|a| a.name == name && route_matches(a)) {
                     Some(agent) => {
                         for work in works {
                             if work.ack && agent.delivered.contains(&work.task) {
@@ -835,9 +926,11 @@ pub fn run(
                         }
                     }
                     // the agent was removed while its wait was open: the work is not delivered
-                    None => say(&format!("{name}: work arrived for an agent that is no longer registered; it is dropped")),
+                    None => say(&format!("{name}: work arrived for an agent that is no longer registered or its thread changed; it is dropped")),
                 },
-                Arrival::Error(name, e) => say(&format!("{name}: could not wait for work: {e}")),
+                Arrival::Work(name, _) => say(&format!("{name}: work arrived for an unverified session; it is dropped")),
+                Arrival::Error(name, e) if eligible.contains(&name) => say(&format!("{name}: could not wait for work: {e}")),
+                Arrival::Error(_, _) => {}
             }
         }
         // a wait is open for each reachable agent that may take work (none without queue)
@@ -845,6 +938,8 @@ pub fn run(
             state
                 .agents
                 .iter()
+                .filter(|a| eligible.contains(&a.name))
+                .filter(|a| route_matches(a))
                 .filter(|a| report.reported.contains(&a.name))
                 .map(|a| (a.name.clone(), a.deliveries.is_empty() && !holding.contains(&a.name)))
                 .collect()
@@ -855,7 +950,47 @@ pub fn run(
         if queue_ok {
             let fresh = BridgeState::load(state_path)?;
             state = state.merged_onto(&fresh);
-            for agent in state.agents.iter_mut().filter(|a| report.reported.contains(&a.name) && delivering(&fresh, &a.name)) {
+            let delivery_threads = match server.codex_threads() {
+                Ok(threads) => threads,
+                Err(e) => {
+                    if !server_warning {
+                        say(&format!("could not recheck the server's Codex session threads; no work will be delivered until they can be checked: {e}"));
+                        server_warning = true;
+                    }
+                    Some(HashMap::new())
+                }
+            };
+            let mut deliverable = HashSet::new();
+            for agent in &state.agents {
+                if !eligible.contains(&agent.name) || !report.reported.contains(&agent.name) || !delivering(&fresh, &agent.name) {
+                    continue;
+                }
+                let matches_server = match &delivery_threads {
+                    None => true,
+                    Some(threads) => match route(agent, threads) {
+                        Route::Deliver => true,
+                        Route::Mismatch => {
+                            if route_warnings.insert(agent.name.clone()) {
+                                say(&format!(
+                                    "{}: bridge thread {} does not match the server's thread {}; refusing delivery",
+                                    agent.name, agent.thread, threads[&agent.name]
+                                ));
+                            }
+                            false
+                        }
+                        Route::Unknown => {
+                            if route_warnings.insert(agent.name.clone()) {
+                                say(&format!("{}: the server has no Codex thread for this session (unknown session or no thread); refusing delivery", agent.name));
+                            }
+                            false
+                        }
+                    },
+                };
+                if matches_server {
+                    deliverable.insert(agent.name.clone());
+                }
+            }
+            for agent in state.agents.iter_mut().filter(|a| deliverable.contains(&a.name)) {
                 deliver(agent, now(), codex, server, settings, say);
             }
             state.save(state_path)?;
@@ -948,6 +1083,8 @@ mod tests {
     /// The server as the tests need it: the heartbeats, the work it hands out, and what it was told.
     #[derive(Default)]
     struct FakeServer {
+        threads: Option<HashMap<String, String>>,
+        thread_reads: VecDeque<Option<HashMap<String, String>>>,
         beats: Vec<String>,
         work: VecDeque<Work>,
         /// One wait answer with several parts (notes, then the task), handed out once.
@@ -995,6 +1132,10 @@ mod tests {
     }
 
     impl Server for FakeServer {
+        fn codex_threads(&mut self) -> Result<Option<HashMap<String, String>>, String> {
+            Ok(self.thread_reads.pop_front().unwrap_or_else(|| self.threads.clone()))
+        }
+
         fn heartbeat(&mut self, name: &str) -> Result<(), String> {
             self.beats.push(name.into());
             Ok(())
@@ -1028,6 +1169,49 @@ mod tests {
     fn a_delivery_whose_marker_shows_is_acknowledged_whatever_else_is_true() {
         assert_eq!(decide(facts(true, false, 1, 0.0, false)), Step::Ack);
         assert_eq!(decide(facts(true, true, 2, 999.0, true)), Step::Ack);
+    }
+
+    #[test]
+    fn a_saved_codex_thread_is_usable_only_when_it_matches_the_server_record() {
+        let agent = Agent {
+            name: "dev-7".into(),
+            project: "funny_sims".into(),
+            thread: "thread-seven".into(),
+            deliveries: Vec::new(),
+            delivered: Vec::new(),
+        };
+        assert_eq!(route(&agent, &HashMap::from([("dev-7".into(), "thread-seven".into())])), Route::Deliver);
+        assert_eq!(route(&agent, &HashMap::from([("dev-7".into(), "thread-eight".into())])), Route::Mismatch);
+        assert_eq!(route(&agent, &HashMap::new()), Route::Unknown);
+    }
+
+    #[test]
+    fn registration_uses_an_explicit_isolated_bridge_state_and_skips_other_servers() {
+        let home = temp("register-isolation");
+        let isolated = home.join("tmp/bridge.json");
+        assert_eq!(
+            registration_state_path("http://127.0.0.1:8788", Some(isolated.to_str().unwrap()), Some(home.to_str().unwrap())),
+            Some(isolated)
+        );
+        assert_eq!(registration_state_path("http://127.0.0.1:8788", None, Some(home.to_str().unwrap())), None);
+        assert_eq!(
+            registration_state_path("http://127.0.0.1:8787", None, Some(home.to_str().unwrap())),
+            Some(home.join(".config/drtasks/bridge.json"))
+        );
+        let selected = registration_state_path(
+            "http://127.0.0.1:8788",
+            Some(home.join("tmp/bridge.json").to_str().unwrap()),
+            Some(home.to_str().unwrap()),
+        )
+        .unwrap();
+        remember(
+            &selected,
+            Agent { name: "demo".into(), project: "drtasks".into(), thread: "codex-thread".into(), deliveries: Vec::new(), delivered: Vec::new() },
+        )
+        .unwrap();
+        assert!(selected.exists(), "an explicitly isolated bridge can store its own session");
+        assert!(!home.join(".config/drtasks/bridge.json").exists(), "the default bridge file is untouched");
+        cleanup(&home.join("dummy"));
     }
 
     #[test]
@@ -1489,6 +1673,34 @@ mod tests {
         let mut server = FakeServer::default();
         run(&path, &mut codex, &mut server, SETTINGS, Duration::ZERO, Some(1), &|| clock.get(), &mut |_: &str| {}).unwrap();
         assert_eq!(server.beats, vec!["codex-1"], "restored without registering again");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn the_loop_warns_once_and_ignores_mismatched_and_unknown_server_sessions() {
+        let path = temp("bad-route");
+        remember(&path, agent("dev-7", "thread-seven")).unwrap();
+        remember(&path, agent("ghost", "thread-ghost")).unwrap();
+        let clock = Cell::new(0.0);
+        let mut codex = FakeCodex::new().readable(&["thread-seven", "thread-ghost"]);
+        let mut server = FakeServer {
+            threads: Some(HashMap::from([("dev-7".into(), "thread-seven".into())])),
+            thread_reads: VecDeque::from([
+                Some(HashMap::from([("dev-7".into(), "thread-seven".into())])),
+                Some(HashMap::from([("dev-7".into(), "thread-seven".into())])),
+                Some(HashMap::from([("dev-7".into(), "thread-seven".into())])),
+                Some(HashMap::from([("dev-7".into(), "thread-eight".into())])),
+            ]),
+            work: VecDeque::from([work("T-131")]),
+            ..Default::default()
+        };
+        let mut said = Vec::new();
+        run(&path, &mut codex, &mut server, SETTINGS, Duration::ZERO, Some(2), &|| clock.get(), &mut |line: &str| said.push(line.to_string())).unwrap();
+        assert_eq!(server.beats, vec!["dev-7", "dev-7"], "the unknown session is never heartbeated");
+        assert_eq!(server.offers, 1, "the unknown session is never offered work");
+        assert!(codex.queued.is_empty(), "a thread that changed during the pass never receives the message");
+        assert_eq!(said.iter().filter(|line| line.contains("does not match the server's thread")).count(), 1, "mismatch warned once: {said:?}");
+        assert_eq!(said.iter().filter(|line| line.contains("unknown session or no thread")).count(), 1, "unknown warned once: {said:?}");
         cleanup(&path);
     }
 

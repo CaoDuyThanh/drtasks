@@ -7,6 +7,10 @@
 #   scripts/screenshot.sh http://127.0.0.1:8790/ ui/screenshots/platform.png "points done"
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE_TMP="$(mktemp -d)"
+trap 'rm -rf "$STATE_TMP"' EXIT
+export DRTASKS_BRIDGE_STATE="$STATE_TMP/bridge.json"
+unset CODEX_THREAD_ID
 URL="${1:?usage: scripts/screenshot.sh <url> <out.png> [wait-for-text]}"
 OUT="${2:?usage: scripts/screenshot.sh <url> <out.png> [wait-for-text]}"
 WAIT_TEXT="${3:-}"
@@ -17,6 +21,7 @@ docker run --rm --network host --ipc=host \
   --user "$(id -u):$(id -g)" \
   -v "$ROOT":/work -w /tmp \
   -e HOME=/tmp -e URL="$URL" -e OUT="/work/$OUT" -e WAIT_TEXT="$WAIT_TEXT" \
+  -e DRTASKS_BRIDGE_STATE=/tmp/drtasks-bridge.json \
   -e WIDTH="${WIDTH:-1000}" -e HEIGHT="${HEIGHT:-640}" -e SCHEME="${SCHEME:-light}" -e FULL="${FULL:-}" \
   "mcr.microsoft.com/playwright:v$PW_VERSION-jammy" bash -c '
     set -e

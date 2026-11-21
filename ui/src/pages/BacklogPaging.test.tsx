@@ -37,6 +37,11 @@ async function backlog(url = "/backlog", tasks = tree()) {
   return backend;
 }
 
+async function chooseKind(value: string) {
+  await userEvent.click(screen.getByRole("combobox", { name: "Kind" }));
+  await userEvent.click(within(screen.getByRole("listbox", { name: "Kind" })).getByRole("option", { name: value }));
+}
+
 const url = () => screen.getByTestId("location").textContent!;
 const params = () => new URLSearchParams(url().split("?")[1] ?? "");
 const rows = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level"));
@@ -206,7 +211,7 @@ describe("the page in the URL", () => {
 describe("a change of what is listed goes back to page 1", () => {
   it("a filter", async () => {
     await backlog("/backlog?page=3&size=25");
-    await userEvent.selectOptions(screen.getByLabelText("Kind"), "task");
+    await chooseKind("Task");
     expect(params().get("page")).toBeNull();
     expect(params().get("size")).toBe("25"); // the size stays
     expect(params().get("kind")).toBe("task");

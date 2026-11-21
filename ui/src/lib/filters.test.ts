@@ -13,10 +13,11 @@ describe("the URL query string", () => {
 
   it.each([
     ["project", { project: "drtasks" }, "project=drtasks"],
-    ["status", { status: "in_review" }, "status=in_review"],
-    ["kind", { kind: "bug" }, "kind=bug"],
-    ["role", { role: "dev" }, "role=dev"],
-    ["agent", { agent: "dev-2" }, "agent=dev-2"],
+    ["status", { status: ["in_review"] }, "status=in_review"],
+    ["kind", { kind: ["bug"] }, "kind=bug"],
+    ["role", { role: ["dev"] }, "role=dev"],
+    ["agent", { agent: ["dev-2"] }, "agent=dev-2"],
+    ["several values per field", { status: ["todo", "done"], kind: ["bug", "task"], role: ["dev", "reviewer"], agent: ["dev-1", "dev-2"] }, "status=todo&status=done&kind=bug&kind=task&role=dev&role=reviewer&agent=dev-1&agent=dev-2"],
     ["tag (several)", { tags: ["ui", "a11y"] }, "tag=ui&tag=a11y"],
     ["text search", { q: "sign in" }, "q=sign+in"],
   ] as [string, Partial<Filters>, string][])("round trips %s", (_name, part, query) => {
@@ -32,10 +33,10 @@ describe("the URL query string", () => {
       cancelled: false,
       issue: "",
       project: "my project/é",
-      status: "in_review",
-      kind: "task",
-      role: "dev",
-      agent: "dev-1",
+      status: ["in_review", "done"],
+      kind: ["task", "bug"],
+      role: ["dev", "reviewer"],
+      agent: ["dev-1", "dev-2"],
       tags: ["a:b", "x.y", "ui"],
       q: 'a&b=c "quoted" #1 ü',
       range: "all",
@@ -46,8 +47,12 @@ describe("the URL query string", () => {
   });
 
   it("ignores empty values, duplicate tags and unknown parameters", () => {
-    const f = parseFilters(new URLSearchParams("status=&tag=&tag=ui&tag=ui&other=1&q="));
-    expect(f).toEqual({ ...EMPTY_FILTERS, tags: ["ui"] });
+    const f = parseFilters(new URLSearchParams("status=&status=done&status=done&tag=&tag=ui&tag=ui&other=1&q="));
+    expect(f).toEqual({ ...EMPTY_FILTERS, status: ["done"], tags: ["ui"] });
+  });
+
+  it("keeps old single-value links as one selected choice", () => {
+    expect(parseFilters(new URLSearchParams("status=todo"))).toEqual({ ...EMPTY_FILTERS, status: ["todo"] });
   });
 
   it("round trips the date range without colliding with the Gantt from/to range", () => {
@@ -75,14 +80,21 @@ describe("matchesFilters", () => {
   it("checks each field", () => {
     expect(matchesFilters(t, { ...EMPTY_FILTERS, project: "drtasks" })).toBe(true);
     expect(matchesFilters(t, { ...EMPTY_FILTERS, project: "other" })).toBe(false);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: "in_progress" })).toBe(true);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: "done" })).toBe(false);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: "bug" })).toBe(true);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: "task" })).toBe(false);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, role: "dev" })).toBe(true);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, role: "reviewer" })).toBe(false);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, agent: "dev-2" })).toBe(true);
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, agent: "dev-1" })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: ["in_progress"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: ["done"] })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: ["bug"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: ["task"] })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, role: ["dev"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, role: ["reviewer"] })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, agent: ["dev-2"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, agent: ["dev-1"] })).toBe(false);
+  });
+
+  it("matches any selected value within a field, while fields combine with AND", () => {
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: ["todo", "in_progress"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: ["task", "bug"], status: ["done", "in_progress"], role: ["reviewer", "dev"], agent: ["dev-1", "dev-2"] })).toBe(true);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: ["task", "bug"], status: ["done"] })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, status: [] })).toBe(true);
   });
 
   it("needs ALL the tags", () => {
@@ -99,7 +111,7 @@ describe("matchesFilters", () => {
   });
 
   it("all filters have to match together", () => {
-    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: "bug", status: "done" })).toBe(false);
+    expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: ["bug"], status: ["done"] })).toBe(false);
   });
 
   it("matches done and cancelled work by finish day, and open work by creation day", () => {

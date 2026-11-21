@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EMPTY_SESSION_FILTERS, matchesSessionFilters, parseSessionFilters, sessionFiltersToParams } from "@/lib/sessionFilters";
+import { EMPTY_SESSION_FILTERS, hasSessionFilters, matchesSessionFilters, parseSessionFilters, sessionFiltersToParams } from "@/lib/sessionFilters";
 import { session } from "@/test/fixtures";
 
 const sessions = [
@@ -22,18 +22,28 @@ describe("matchesSessionFilters", () => {
   });
 
   it.each([
-    ["project", "project", "drtasks"],
-    ["role", "role", "dev"],
-    ["state", "state", "listening"],
-    ["provider", "provider", "codex"],
-    ["account", "account", "work"],
+    ["role", "role", ["dev"]],
+    ["state", "state", ["listening"]],
+    ["provider", "provider", ["codex"]],
+    ["account", "account", ["work"]],
   ] as const)("filters by %s", (_label, key, value) => {
     expect(matchesSessionFilters(sessions[0], { ...EMPTY_SESSION_FILTERS, [key]: value })).toBe(true);
     expect(matchesSessionFilters(sessions[1], { ...EMPTY_SESSION_FILTERS, [key]: value })).toBe(false);
   });
 
+  it("matches any selected value within each multi-choice filter", () => {
+    const filters = { ...EMPTY_SESSION_FILTERS, role: ["dev", "reviewer"], state: ["listening", "busy"], provider: ["claude" as const, "codex" as const], account: ["work", "home"] };
+    expect(sessions.filter((s) => matchesSessionFilters(s, filters))).toEqual(sessions);
+  });
+
+  it("combines different multi-choice filters with AND and leaves out non-matches", () => {
+    const filters = { ...EMPTY_SESSION_FILTERS, role: ["dev", "reviewer"], state: ["listening"], provider: ["codex" as const], account: ["work", "home"] };
+    expect(sessions.filter((s) => matchesSessionFilters(s, filters))).toEqual([sessions[0]]);
+    expect(matchesSessionFilters(sessions[1], filters)).toBe(false);
+  });
+
   it("combines filters, and rejects a session with no match", () => {
-    const filters = { ...EMPTY_SESSION_FILTERS, q: "backend", project: "drtasks", role: "dev", state: "listening", provider: "codex" as const, account: "work" };
+    const filters = { ...EMPTY_SESSION_FILTERS, q: "backend", project: "drtasks", role: ["dev"], state: ["listening"], provider: ["codex" as const], account: ["work"] };
     expect(sessions.filter((s) => matchesSessionFilters(s, filters))).toEqual([sessions[0]]);
     expect(matchesSessionFilters(sessions[1], filters)).toBe(false);
   });
@@ -41,9 +51,21 @@ describe("matchesSessionFilters", () => {
 
 describe("session filter query strings", () => {
   it("round trips session filters without consuming the shared project parameter", () => {
-    const filters = { ...EMPTY_SESSION_FILTERS, q: "backend", project: "drtasks", role: "dev", state: "listening", provider: "codex" as const, account: "work" };
+    const filters = { ...EMPTY_SESSION_FILTERS, q: "backend", project: "drtasks", role: ["dev"], state: ["listening"], provider: ["codex" as const], account: ["work"] };
     const params = sessionFiltersToParams(filters);
     expect(params.get("project")).toBe("drtasks");
     expect(parseSessionFilters(params)).toEqual(filters);
+  });
+
+  it("round trips repeated multi-choice parameters and accepts a legacy single value", () => {
+    const params = new URLSearchParams("session_role=dev&session_role=reviewer&session_state=listening&session_state=busy&session_provider=claude&session_provider=codex&session_account=home&session_account=work");
+    expect(parseSessionFilters(params)).toMatchObject({ role: ["dev", "reviewer"], state: ["listening", "busy"], provider: ["claude", "codex"], account: ["home", "work"] });
+    const oldLink = parseSessionFilters(new URLSearchParams("session_role=dev"));
+    expect(oldLink.role).toEqual(["dev"]);
+    expect(sessionFiltersToParams(oldLink).getAll("session_role")).toEqual(["dev"]);
+  });
+
+  it("does not treat the shared header project as a clearable Sessions filter", () => {
+    expect(hasSessionFilters({ ...EMPTY_SESSION_FILTERS, project: "drtasks" })).toBe(false);
   });
 });

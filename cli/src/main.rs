@@ -1349,23 +1349,27 @@ fn run(cmd: Cmd) -> CliResult<()> {
             );
             outln!("session name: {name}");
             if let Some(thread) = codex_thread.as_deref().map(str::trim) {
-                // the host bridge reaches the thread for this session: remember it in the bridge's state file
-                let path = bridge::default_state_path().ok_or_else(|| CliError {
-                    message: "HOME is not set, so the bridge state file cannot be found".to_string(),
-                    next: "set DRTASKS_BRIDGE_STATE to the path of a state file and register again".to_string(),
-                })?;
-                let agent = bridge::Agent {
-                    name: name.to_string(),
-                    project: v["project"].as_str().unwrap_or_default().to_string(),
-                    thread: thread.to_string(),
-                    deliveries: Vec::new(),
-                    delivered: Vec::new(),
-                };
-                bridge::remember(&path, agent).map_err(|m| CliError {
-                    message: m,
-                    next: "fix the state file (or set DRTASKS_BRIDGE_STATE) and register again".to_string(),
-                })?;
-                outln!("codex thread {thread} stored; the session is reachable while drtasks bridge runs on this host");
+                let path = bridge::registration_state_path(
+                    &cfg.url,
+                    std::env::var("DRTASKS_BRIDGE_STATE").ok().as_deref(),
+                    std::env::var("HOME").ok().as_deref(),
+                );
+                if let Some(path) = path {
+                    let agent = bridge::Agent {
+                        name: name.to_string(),
+                        project: v["project"].as_str().unwrap_or_default().to_string(),
+                        thread: thread.to_string(),
+                        deliveries: Vec::new(),
+                        delivered: Vec::new(),
+                    };
+                    bridge::remember(&path, agent).map_err(|m| CliError {
+                        message: m,
+                        next: "fix the state file (or set DRTASKS_BRIDGE_STATE) and register again".to_string(),
+                    })?;
+                    outln!("codex thread {thread} stored; the session is reachable while drtasks bridge runs on this host");
+                } else {
+                    outln!("codex thread {thread} not stored: this server is not the host bridge server");
+                }
             }
             let shown = v["display_name"].as_str().unwrap_or(name);
             let origin = if display.is_some() {

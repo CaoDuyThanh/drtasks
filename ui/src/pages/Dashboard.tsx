@@ -54,7 +54,7 @@ function WorkByStatus({ counts, project }: { counts: DashboardData["status_count
       <ul aria-label="Work items by status" className="space-y-2">
         {statusRows(counts).map((row) => {
           const Icon = row.icon;
-          const search = `?${filtersToParams({ ...EMPTY_FILTERS, project: project ?? "", status: row.key }).toString()}`;
+          const search = `?${filtersToParams({ ...EMPTY_FILTERS, project: project ?? "", status: [row.key] }).toString()}`;
           return (
             <li key={row.key}>
               <Link

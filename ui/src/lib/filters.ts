@@ -4,10 +4,10 @@ import { matchesDateRange, type RangePreset, type ResolvedDateRange } from "@/li
 /** The backlog filters. They live in the URL query string, so a view can be shared. */
 export interface Filters {
   project: string;
-  status: string;
-  kind: string;
-  role: string;
-  agent: string;
+  status: string[];
+  kind: string[];
+  role: string[];
+  agent: string[];
   /** All of them must match. */
   tags: string[];
   /** Text to find in the title. */
@@ -25,14 +25,16 @@ export interface Filters {
   rangeTo: string;
 }
 
-export const EMPTY_FILTERS: Filters = { project: "", status: "", kind: "", role: "", agent: "", issue: "", tags: [], q: "", cancelled: false, range: "all", rangeFrom: "", rangeTo: "" };
+export const EMPTY_FILTERS: Filters = { project: "", status: [], kind: [], role: [], agent: [], issue: "", tags: [], q: "", cancelled: false, range: "all", rangeFrom: "", rangeTo: "" };
 
-const SINGLE = ["project", "status", "kind", "role", "agent"] as const;
+const SINGLE = ["project"] as const;
+const MULTI = ["status", "kind", "role", "agent"] as const;
 
 /** Read the filters from a query string; empty values, duplicates and unknown parameters are dropped. */
 export function parseFilters(params: URLSearchParams): Filters {
   const f: Filters = { ...EMPTY_FILTERS, tags: [] };
   for (const key of SINGLE) f[key] = params.get(key) ?? "";
+  for (const key of MULTI) f[key] = [...new Set(params.getAll(key).filter((value) => value !== ""))];
   f.tags = [...new Set(params.getAll("tag").filter((t) => t !== ""))];
   f.q = params.get("q") ?? "";
   f.cancelled = params.get("cancelled") === "1";
@@ -49,6 +51,7 @@ export function parseFilters(params: URLSearchParams): Filters {
 export function filtersToParams(f: Filters): URLSearchParams {
   const params = new URLSearchParams();
   for (const key of SINGLE) if (f[key]) params.set(key, f[key]);
+  for (const key of MULTI) for (const value of f[key]) if (value) params.append(key, value);
   for (const tag of f.tags) params.append("tag", tag);
   if (f.issue) params.set("issue", f.issue);
   if (f.q) params.set("q", f.q);
@@ -60,7 +63,7 @@ export function filtersToParams(f: Filters): URLSearchParams {
 }
 
 export function hasFilters(f: Filters): boolean {
-  return SINGLE.some((k) => f[k] !== "") || f.issue !== "" || f.tags.length > 0 || f.q.trim() !== "" || f.range !== "all" || !!f.rangeFrom || !!f.rangeTo;
+  return SINGLE.some((k) => f[k] !== "") || MULTI.some((k) => f[k].length > 0) || f.issue !== "" || f.tags.length > 0 || f.q.trim() !== "" || f.range !== "all" || !!f.rangeFrom || !!f.rangeTo;
 }
 
 /**
@@ -71,12 +74,12 @@ export function hasFilters(f: Filters): boolean {
  */
 export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: boolean; hits?: ReadonlyMap<string, unknown> | null; dateRange?: ResolvedDateRange } = {}): boolean {
   if (options.dateRange && !matchesDateRange(t, options.dateRange)) return false;
-  if (options.hideCancelled && t.status === "cancelled" && !f.cancelled && f.status !== "cancelled") return false;
+  if (options.hideCancelled && t.status === "cancelled" && !f.cancelled && !f.status.includes("cancelled")) return false;
   if (f.project && t.project !== f.project) return false;
-  if (f.status && t.status !== f.status) return false;
-  if (f.kind && t.kind !== f.kind) return false;
-  if (f.role && t.assignee_role !== f.role) return false;
-  if (f.agent && t.agent !== f.agent) return false;
+  if (f.status.length > 0 && !f.status.includes(t.status)) return false;
+  if (f.kind.length > 0 && !f.kind.includes(t.kind)) return false;
+  if (f.role.length > 0 && !f.role.includes(t.assignee_role)) return false;
+  if (f.agent.length > 0 && !f.agent.includes(t.agent ?? "")) return false;
   if (f.issue === "has" && !t.issue) return false;
   if (f.issue === "none" && t.issue) return false;
   if (!f.tags.every((tag) => t.tags.includes(tag))) return false;
@@ -92,7 +95,7 @@ export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: b
 }
 
 /** Every query parameter that belongs to the filters (the rest of the query string is the view's own). */
-export const FILTER_KEYS = [...SINGLE, "issue", "tag", "q", "cancelled", "page", "range", "range_from", "range_to"]; // `page`: a change of what is listed starts at page 1 again (`size` stays)
+export const FILTER_KEYS = [...SINGLE, ...MULTI, "issue", "tag", "q", "cancelled", "page", "range", "range_from", "range_to"]; // `page`: a change of what is listed starts at page 1 again (`size` stays)
 
 /** `base` with its filter parameters replaced by `f`; other parameters (a board's lane, ...) stay. */
 export function withFilters(base: URLSearchParams, f: Filters): URLSearchParams {

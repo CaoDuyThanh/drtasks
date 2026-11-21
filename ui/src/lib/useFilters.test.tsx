@@ -25,12 +25,12 @@ const search = () => screen.getByTestId("search").textContent;
 describe("useFilters", () => {
   it("reads the filters from the URL", () => {
     setup("/backlog?status=done&tag=a&tag=b&q=x");
-    expect(api.filters).toEqual({ ...EMPTY_FILTERS, status: "done", tags: ["a", "b"], q: "x" });
+    expect(api.filters).toEqual({ ...EMPTY_FILTERS, status: ["done"], tags: ["a", "b"], q: "x" });
   });
 
   it("writes the filters and keeps the parameters that are not filters (the board's lane and columns)", () => {
     setup("/backlog?lane=role&empty=1&status=done");
-    act(() => api.setFilters({ ...api.filters, kind: "bug", status: "" }));
+    act(() => api.setFilters({ ...api.filters, kind: ["bug"], status: [] }));
     expect(search()).toBe("?lane=role&empty=1&kind=bug");
     act(() => api.setFilters(EMPTY_FILTERS));
     expect(search()).toBe("?lane=role&empty=1");

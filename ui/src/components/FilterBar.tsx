@@ -6,6 +6,8 @@ import { EMPTY_FILTERS, hasFilters, type Filters } from "@/lib/filters";
 import { KINDS } from "@/lib/kinds";
 import { STATUSES } from "@/lib/status";
 import { cn } from "@/lib/utils";
+import { MultiChoiceFilter } from "@/components/MultiChoiceFilter";
+import { MultiSelectDropdown } from "@/components/MultiSelectDropdown";
 
 interface Option {
   value: string;
@@ -15,9 +17,9 @@ interface Option {
 const unique = (values: (string | null | undefined)[]): string[] =>
   [...new Set(values.filter((v): v is string => !!v))].sort((a, b) => a.localeCompare(b));
 
-/** Options for a select: "All", then the known ones, then values found in the data, and always the selected one. */
-function withCurrent(options: Option[], current: string): Option[] {
-  return current && !options.some((o) => o.value === current) ? [...options, { value: current, label: current }] : options;
+/** Append selected values missing from today's data so old or shared links remain visible and clearable. */
+function withCurrent(options: Option[], current: string[]): Option[] {
+  return [...options, ...current.filter((value) => !options.some((option) => option.value === value)).map((value) => ({ value, label: value }))];
 }
 
 function Field({ label, children, className }: { label: string; children: (id: string) => ReactNode; className?: string }) {
@@ -50,8 +52,7 @@ export function FilterBar({
 }) {
   const set = <K extends keyof Filters>(key: K, value: Filters[K], replace = false) => onChange({ ...filters, [key]: value }, replace);
 
-  const selects: { key: "project" | "status" | "kind" | "role" | "agent"; label: string; options: Option[] }[] = [
-    { key: "project", label: "Project", options: unique(tasks.map((t) => t.project)).map((v) => ({ value: v, label: v })) },
+  const selects: { key: "status" | "kind" | "role" | "agent"; label: string; options: Option[] }[] = [
     {
       key: "status",
       label: "Status",
@@ -84,18 +85,13 @@ export function FilterBar({
           )}
         </Field>
         {selects.map(({ key, label, options }) => (
-          <Field key={key} label={label}>
-            {(id) => (
-              <Select id={id} value={filters[key]} onChange={(e) => set(key, e.target.value)}>
-                <option value="">All</option>
-                {withCurrent(options, filters[key]).map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
+          <MultiSelectDropdown
+            key={key}
+            label={label}
+            options={withCurrent(options, filters[key])}
+            selected={filters[key]}
+            onChange={(next) => set(key, next)}
+          />
         ))}
         <Field label="Issue" className="flex-none basis-44">
           {(id) => (
@@ -125,28 +121,13 @@ export function FilterBar({
       </div>
 
       {tags.length > 0 && (
-        <div role="group" aria-label="Tags" className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-muted-foreground" aria-hidden="true">
-            Tags (all must match)
-          </span>
-          {tags.map((tag) => {
-            const on = filters.tags.includes(tag);
-            return (
-              <button
-                key={tag}
-                type="button"
-                aria-pressed={on}
-                onClick={() => set("tags", on ? filters.tags.filter((t) => t !== tag) : [...filters.tags, tag])}
-                className={cn(
-                  "rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  on ? "border-transparent bg-primary text-primary-foreground" : "bg-background hover:bg-accent",
-                )}
-              >
-                {tag}
-              </button>
-            );
-          })}
-        </div>
+        <MultiChoiceFilter
+          name="Tags"
+          label="Tags (all must match)"
+          options={tags.map((tag) => ({ value: tag, label: tag }))}
+          selected={filters.tags}
+          onChange={(next) => set("tags", next)}
+        />
       )}
     </form>
   );

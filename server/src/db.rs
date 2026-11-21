@@ -11,7 +11,7 @@ use drtasks_types::{Attachment, Cost, Waiting, EditTask, NewTask, Progress, Prog
 use crate::clock::Clock;
 use crate::settings::{AttachmentLimits, CodexSettings, LimitSettings, ReviewSettings};
 use crate::live::LiveSessions;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fmt;
@@ -1331,50 +1331,203 @@ pub struct Db {
     review: ReviewSettings,
     /// How long a Codex session stays reachable after its last heartbeat.
     codex: CodexSettings,
-    /// The review timers, per item (see `review_tick`). Kept in memory: a restart starts them again.
-    review_watch: HashMap<i64, ReviewWatch>,
+    /// When each unattended state began; kept in memory so a restart starts its first wait again.
+    attention_watch: HashMap<i64, AttentionWatch>,
+    /// The reminder schedule for each owner role and project; a restart starts it again.
+    attention_digest_watch: HashMap<(String, String), AttentionDigestSchedule>,
 }
 
-/// What `review_tick` remembers of one review: the review it is for (its completion event), when
-/// no reviewer could be reached since (None while one can), and whether the owner was told.
-/// What the review timer does for one review on one tick (T-80: the rules as a plain function).
-/// `reason` is the waiting reason of the review now. The note is due once per episode: when the
-/// review is nobody's to take and the wait has passed (or at once, when the implementer is the only
-/// eligible reviewer). A reviewer that can take it stops the timer, and with `timer_reset` a drop
-/// starts it again from zero.
-fn review_timer_due(watch: &mut ReviewWatch, reason: Option<&str>, now: f64, wait: f64, timer_reset: bool) -> bool {
-    match reason {
-        Some("only_implementer") => !std::mem::replace(&mut watch.notified, true),
-        Some("no_reviewer_connected" | "pinned_not_connected") => {
-            let since = *watch.unreachable_since.get_or_insert(now);
-            now - since >= wait && !std::mem::replace(&mut watch.notified, true)
-        }
-        // a reviewer can take it (or it is limited or busy): the timer is not running
-        _ => {
-            if timer_reset {
-                watch.unreachable_since = None;
-            }
-            false
+/// What the server remembers of one unattended state. It is deliberately in memory so a server
+/// restart starts the first-wait schedule again.
+#[derive(Debug, Clone)]
+struct AttentionWatch {
+    signature: String,
+    waiting_since: f64,
+}
+
+/// The reminder schedule for one owner-role and project pair. Pending note rows are the durable
+/// replacement key; this clock state is not persisted and restarts from the first wait.
+#[derive(Debug, Clone, Default)]
+struct AttentionDigestSchedule {
+    next_due_at: Option<f64>,
+    interval_secs: f64,
+    sent_items: HashSet<(i64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct AttentionDigestItem {
+    num: i64,
+    id: String,
+    section: &'static str,
+    waiting_since: f64,
+    reason: String,
+}
+
+/// Decide whether one digest is due for a group. A newly waiting review triggers once when it has
+/// itself crossed the first wait; otherwise reminders follow the capped exponential schedule.
+fn attention_digest_due(
+    schedule: &mut AttentionDigestSchedule,
+    now: f64,
+    wait_secs: i64,
+    backoff_factor: i64,
+    cap_secs: i64,
+    items: &[AttentionDigestItem],
+) -> bool {
+    if wait_secs <= 0 || items.is_empty() {
+        *schedule = AttentionDigestSchedule::default();
+        return false;
+    }
+    let active: HashSet<(i64, u64)> = items.iter().map(|item| (item.num, item.waiting_since.to_bits())).collect();
+    schedule.sent_items.retain(|item| active.contains(item));
+    let eligible: Vec<(i64, u64)> = items
+        .iter()
+        .filter(|item| now - item.waiting_since >= wait_secs as f64)
+        .map(|item| (item.num, item.waiting_since.to_bits()))
+        .collect();
+    let new_waiting_item = eligible.iter().any(|item| !schedule.sent_items.contains(item));
+    let repeat_due = schedule.next_due_at.is_some_and(|due| now >= due);
+    if !new_waiting_item && !repeat_due {
+        return false;
+    }
+    schedule.sent_items.extend(eligible);
+    let next_interval = if schedule.interval_secs == 0.0 {
+        (wait_secs as f64 * backoff_factor as f64).min(cap_secs as f64)
+    } else {
+        (schedule.interval_secs * backoff_factor as f64).min(cap_secs as f64)
+    };
+    schedule.interval_secs = next_interval;
+    schedule.next_due_at = Some(now + next_interval);
+    true
+}
+
+fn attention_digest_prefix(project: &str, owner_role: &str) -> String {
+    format!("Attention digest for owner role {owner_role} in project {project}:\n")
+}
+
+fn waiting_reason_text(waiting: &Waiting) -> String {
+    let agent = waiting.agent.as_deref().unwrap_or("?");
+    match waiting.reason.as_str() {
+        "no_reviewer_connected" => format!("no reviewer of role {} is connected", waiting.role),
+        "all_reviewers_busy" => format!("reviewers of role {} are connected but busy", waiting.role),
+        "pinned_not_connected" => format!("pinned reviewer {agent} is not connected"),
+        "pinned_busy" => format!("pinned reviewer {agent} is busy"),
+        "only_implementer" => format!("the only reviewer is the implementer ({agent})"),
+        "not_listening" => format!("no {} session is listening", waiting.role),
+        "pinned_not_listening" => format!("pinned agent {agent} is not listening"),
+        "limited" => waiting.first_reset.as_deref().map_or_else(
+            || format!("all sessions of role {} are limited", waiting.role),
+            |until| format!("all sessions of role {} are limited until {until}", waiting.role),
+        ),
+        "pinned_limited" => waiting.first_reset.as_deref().map_or_else(
+            || format!("pinned agent {agent} is limited"),
+            |until| format!("pinned agent {agent} is limited until {until}"),
+        ),
+        other => other.replace('_', " "),
+    }
+}
+
+/// The mutually exclusive sections in an owner digest. Dependency-blocked work is deliberately
+/// excluded: it has no unanswered agent signal. A blocked hand-in is an in-review question.
+fn attention_section(status: &str, blocked: bool, waiting_reason: Option<&str>, paused: bool) -> Option<&'static str> {
+    if status == "in_review" && blocked {
+        Some("Blocked hand-ins")
+    } else if paused || matches!(waiting_reason, Some("limited" | "pinned_limited")) {
+        Some("Waiting on a limited agent")
+    } else {
+        match status {
+            "stalled" => Some("Stalled work"),
+            "in_review" if waiting_reason.is_some() => Some("Reviews waiting"),
+            "todo" if waiting_reason.is_some() => Some("Todo not picked up"),
+            _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ReviewWatch {
-    episode: i64,
-    unreachable_since: Option<f64>,
-    notified: bool,
+fn attention_reason(section: &str, waiting: Option<&Waiting>, holder: Option<&str>, paused_until: Option<&str>) -> String {
+    match section {
+        "Blocked hand-ins" => waiting.map_or_else(
+            || "blocked hand-in is waiting for an answer".to_string(),
+            |w| format!("blocked hand-in is waiting for an answer; {}", waiting_reason_text(w)),
+        ),
+        "Waiting on a limited agent" => waiting.map_or_else(
+            || format!("{} is paused by its agent's limit", paused_until.unwrap_or("work")),
+            waiting_reason_text,
+        ),
+        "Stalled work" => format!("{} has not answered the ping", holder.unwrap_or("the holder")),
+        _ => waiting.map_or_else(|| "waiting for an agent".to_string(), waiting_reason_text),
+    }
 }
 
-/// A note that `review_tick` sent to the owner role of an item that waits for a reviewer.
+fn attention_digest_text(project: &str, owner_role: &str, now: f64, items: &[AttentionDigestItem]) -> String {
+    let mut oldest_first = items.to_vec();
+    let section_order = |section: &str| match section {
+        "Reviews waiting" => 0,
+        "Todo not picked up" => 1,
+        "Stalled work" => 2,
+        "Blocked hand-ins" => 3,
+        "Waiting on a limited agent" => 4,
+        _ => 5,
+    };
+    oldest_first.sort_by(|a, b| {
+        section_order(a.section)
+            .cmp(&section_order(b.section))
+            .then_with(|| a.waiting_since.total_cmp(&b.waiting_since))
+            .then_with(|| a.num.cmp(&b.num))
+    });
+    let mut text = format!("{}{n} items need attention:\n", attention_digest_prefix(project, owner_role), n = oldest_first.len());
+    let mut current_section = None;
+    for item in oldest_first {
+        if current_section != Some(item.section) {
+            current_section = Some(item.section);
+            text.push_str(&format!("\n{}:\n", item.section));
+        }
+        let waited = (now - item.waiting_since).max(0.0) as i64;
+        text.push_str(&format!("- {} (waited {}): {}\n", item.id, duration_text(waited), item.reason));
+    }
+    text
+}
+
+/// Select pending digest notes to drop: replace an unread digest for one group, or clear notes
+/// for groups that no longer have unattended work. `notes` contains only unread, undropped rows.
+fn attention_digest_notes_to_drop(notes: &[(i64, String)], active_prefixes: &[String], replacing: Option<&str>) -> Vec<i64> {
+    notes
+        .iter()
+        .filter_map(|(id, text)| {
+            let group = active_prefixes.iter().find(|prefix| text.starts_with(prefix.as_str()));
+            if group.is_none() || group.is_some_and(|prefix| Some(prefix.as_str()) == replacing) { Some(*id) } else { None }
+        })
+        .collect()
+}
+
+fn drop_pending_attention_digests_tx(
+    tx: &rusqlite::Transaction<'_>,
+    active_prefixes: &[String],
+    replacing: Option<&str>,
+) -> rusqlite::Result<()> {
+    let notes: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT n.event_id, COALESCE(e.text, '') \
+             FROM task_notes n JOIN task_events e ON e.id = n.event_id \
+             WHERE n.delivered_at IS NULL AND n.dropped_at IS NULL AND e.session = ?1 \
+               AND (e.text LIKE 'Attention digest for owner role %' OR e.text LIKE 'Review digest for owner role %' OR e.text LIKE 'T-% waits in review and %')",
+        )?;
+        let rows = stmt.query_map([NOTICE_SENDER], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for id in attention_digest_notes_to_drop(&notes, active_prefixes, replacing) {
+        tx.execute(&format!("UPDATE task_notes SET dropped_at = {NOW} WHERE event_id = ?1"), params![id])?;
+    }
+    Ok(())
+}
+
+/// A digest note that `review_tick` sent to every session in one owner role and project.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewNotice {
-    pub task: String,
+    pub project: String,
     pub owner_role: String,
+    pub tasks: Vec<String>,
     /// The sessions of the owner role (same project) that got the note.
     pub to: Vec<String>,
-    /// The waiting reason the notice is about (see `Waiting`).
-    pub reason: String,
 }
 
 fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -2031,29 +2184,6 @@ fn override_text(by_override: bool, comment: Option<&str>) -> Option<String> {
 /// The sender shown on the notice that the server writes itself (not a session, not the person).
 const NOTICE_SENDER: &str = "drtasks";
 
-/// The text of the note to the owner role about a review that waits: the item, why nobody can take
-/// it, and what to do next.
-fn review_notice_text(id: &str, waiting: &Waiting, wait_secs: i64) -> String {
-    let agent = waiting.agent.as_deref().unwrap_or("?");
-    let role = waiting.role.as_str(); // the reviewer role: the one that is missing
-    if waiting.reason == "only_implementer" {
-        format!(
-            "{id} waits in review and has no independent reviewer: the only reviewer is the implementer ({agent}). \
-             Read it with `drtasks show {id}`; a reviewer of role {role} other than the implementer has to connect for it to be reviewed."
-        )
-    } else {
-        let why = if waiting.reason == "pinned_not_connected" {
-            format!("its pinned reviewer {agent} is not connected")
-        } else {
-            format!("no reviewer of role {role} is connected")
-        };
-        format!(
-            "{id} waits in review and nobody can take it: {why}, for {wait_secs} seconds. \
-             Read it with `drtasks show {id}`; it is handed out as soon as a reviewer of role {role} listens."
-        )
-    }
-}
-
 /// The error for acting on an item that was cancelled: the holder (or reviewer) is told to stop.
 fn cancelled_error(task: &Task) -> DbError {
     let reason = task.cancel_reason.as_deref().and_then(|r| r.lines().next()).unwrap_or("");
@@ -2136,7 +2266,8 @@ impl Db {
             limits: LimitSettings::default(),
             review: ReviewSettings::default(),
             codex: CodexSettings::default(),
-            review_watch: HashMap::new(),
+            attention_watch: HashMap::new(),
+            attention_digest_watch: HashMap::new(),
         })
     }
 
@@ -2421,7 +2552,8 @@ impl Db {
 
     pub fn set_review_settings(&mut self, review: ReviewSettings) {
         self.review = review;
-        self.review_watch.clear();
+        self.attention_watch.clear();
+        self.attention_digest_watch.clear();
     }
 
     pub fn set_limit_settings(&mut self, limits: LimitSettings) {
@@ -2754,54 +2886,63 @@ impl Db {
         Ok(())
     }
 
-    /// The review timers (`DRTASKS_REVIEW_WAIT_SECS`): tell the owner role of every item that waits
-    /// in review with no reachable reviewer. The server's ping timer calls it. A review is
-    /// unreachable while no session of its reviewer role (or its pinned reviewer) is connected; a
-    /// connected but busy reviewer is reachable and never triggers a notice.
-    /// - `only_implementer`: the only eligible session is the implementer: the owner is told at once.
-    /// - `no_reviewer_connected` / `pinned_not_connected`: the owner is told after `wait_secs` of it.
-    ///   A reviewer that connects stops the timer; with `timer_reset` a drop starts it from zero,
-    ///   without it the timer is never reset and runs on from its first start.
-    /// Each review is announced once: a rejected item that is completed again is a new review.
-    /// The notes are stored like any note, so an owner session that is not connected gets it at its
-    /// next `hold`, `wait` or `register`. An item without an owner role has nobody to tell.
+    /// Send one scheduled owner-role and project digest for work that has not been picked up or
+    /// answered. The schedule and start times are in memory, so a restart begins a fresh first
+    /// wait; unread digest notes are replaced, not piled up.
     pub fn review_tick(&mut self) -> Result<Vec<ReviewNotice>> {
         if self.review.wait_secs == 0 {
-            self.review_watch.clear();
+            self.attention_watch.clear();
+            self.attention_digest_watch.clear();
+            self.drop_pending_attention_digests(&[], None)?;
             return Ok(Vec::new());
         }
         let now = self.clock.now_epoch();
-        let reviews: Vec<Task> = self
-            .list_tasks_query(&TaskFilter::default())?
-            .into_iter()
-            .filter(|t| t.status == "in_review" && t.reviewer_role.is_some())
-            .collect();
-        let open: HashSet<i64> = reviews.iter().filter_map(|t| parse_num(&t.id)).collect();
-        self.review_watch.retain(|num, _| open.contains(num));
-        let wait = self.review.wait_secs as f64;
-        let mut notices = Vec::new();
-        for t in &reviews {
+        let tasks = self.list_tasks_query(&TaskFilter::default())?;
+        let mut groups: BTreeMap<(String, String), Vec<AttentionDigestItem>> = BTreeMap::new();
+        let mut active = HashSet::new();
+        for t in &tasks {
             let num = parse_num(&t.id).expect("ids are T-<n>");
-            // the review this is: the completion that put the item in review
-            let episode: i64 = self.conn.query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_num = ?1 AND kind IN ('completed', 'blocked')",
-                params![num],
-                |r| r.get(0),
-            )?;
+            let waiting_reason = t.waiting.as_ref().map(|waiting| waiting.reason.as_str());
+            let Some(section) = attention_section(&t.status, t.blocked, waiting_reason, t.paused_until.is_some()) else { continue };
+            let Some(owner_role) = t.owner_role.as_deref() else { continue };
+            active.insert(num);
+            let signature = format!("{section}|{}|{}", t.status, t.updated_at);
+            let watch = self.attention_watch.entry(num).or_insert_with(|| AttentionWatch { signature: signature.clone(), waiting_since: now });
+            if watch.signature != signature {
+                *watch = AttentionWatch { signature, waiting_since: now };
+            }
+            groups.entry((t.project.clone(), owner_role.to_string())).or_default().push(AttentionDigestItem {
+                num,
+                id: t.id.clone(),
+                section,
+                waiting_since: watch.waiting_since,
+                reason: attention_reason(section, t.waiting.as_ref(), t.holder.as_deref(), t.paused_until.as_deref()),
+            });
+        }
+        self.attention_watch.retain(|num, _| active.contains(num));
+        let active_prefixes: Vec<String> = groups.keys().map(|(project, role)| attention_digest_prefix(project, role)).collect();
+        self.drop_pending_attention_digests(&active_prefixes, None)?;
+        self.attention_digest_watch.retain(|key, _| groups.contains_key(key));
+        let mut notices = Vec::new();
+        for ((project, role), items) in groups {
+            let recipients = self.owner_recipients(&project, &role)?;
+            if recipients.is_empty() {
+                continue;
+            }
+            let key = (project.clone(), role.clone());
             let due = {
-                let watch = self
-                    .review_watch
-                    .entry(num)
-                    .or_insert(ReviewWatch { episode, unreachable_since: None, notified: false });
-                if watch.episode != episode {
-                    *watch = ReviewWatch { episode, unreachable_since: None, notified: false };
-                }
-                review_timer_due(watch, t.waiting.as_ref().map(|w| w.reason.as_str()), now, wait, self.review.timer_reset)
+                let schedule = self.attention_digest_watch.entry(key).or_default();
+                attention_digest_due(
+                    schedule,
+                    now,
+                    self.review.wait_secs,
+                    self.review.backoff_factor,
+                    self.review.backoff_cap_secs,
+                    &items,
+                )
             };
             if due {
-                if let (Some(waiting), Some(role)) = (t.waiting.as_ref(), t.owner_role.as_deref()) {
-                    notices.push(self.notify_owner(t, num, role, waiting)?);
-                }
+                notices.push(self.notify_owner(&project, &role, &items, now, recipients)?);
             }
         }
         Ok(notices)
@@ -2838,36 +2979,53 @@ impl Db {
         Ok(recipients)
     }
 
-    /// Store the review note for every session of the owner role `role` in the item's project.
-    fn notify_owner(&mut self, t: &Task, num: i64, role: &str, waiting: &Waiting) -> Result<ReviewNotice> {
-        let recipients: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT name FROM sessions WHERE project = ?1 AND role = ?2 ORDER BY name")?;
-            let rows = stmt
-                .query_map(params![t.project, role], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        let text = review_notice_text(&t.id, waiting, self.review.wait_secs);
+    /// The sessions to receive the digest for this owner role and project.
+    fn owner_recipients(&self, project: &str, role: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM sessions WHERE project = ?1 AND role = ?2 ORDER BY name")?;
+        let rows = stmt.query_map(params![project, role], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Store one digest on the oldest item, with a copy queued for each session in the owner role.
+    fn notify_owner(
+        &mut self,
+        project: &str,
+        role: &str,
+        items: &[AttentionDigestItem],
+        now: f64,
+        recipients: Vec<String>,
+    ) -> Result<ReviewNotice> {
+        let mut oldest_first = items.to_vec();
+        oldest_first.sort_by(|a, b| a.waiting_since.total_cmp(&b.waiting_since).then_with(|| a.num.cmp(&b.num)));
+        let carrier = oldest_first.first().expect("a digest has at least one review");
+        let text = attention_digest_text(project, role, now, items);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        drop_pending_attention_digests_tx(&tx, &[attention_digest_prefix(project, role)], Some(&attention_digest_prefix(project, role)))?;
         for name in &recipients {
-            add_event(&tx, num, "note", Some(NOTICE_SENDER), Some(&text))?;
+            add_event(&tx, carrier.num, "note", Some(NOTICE_SENDER), Some(&text))?;
             let event_id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)",
-                params![event_id, num, name],
+                params![event_id, carrier.num, name],
             )?;
         }
         tx.commit()?;
         Ok(ReviewNotice {
-            task: t.id.clone(),
+            project: project.to_string(),
             owner_role: role.to_string(),
+            tasks: oldest_first.into_iter().map(|item| item.id).collect(),
             to: recipients,
-            reason: waiting.reason.clone(),
         })
+    }
+
+    /// Replace unread digests for inactive groups, including rows left by a previous server process.
+    fn drop_pending_attention_digests(&mut self, active_prefixes: &[String], replacing: Option<&str>) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        drop_pending_attention_digests_tx(&tx, active_prefixes, replacing)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Seconds an item may run without an agent response of its holder before the holder is
@@ -4777,21 +4935,38 @@ impl Db {
     }
 
     /// Hand `session` every note that is waiting for it, oldest first, and mark them delivered:
-    /// a note is never handed out twice. Called by `hold`, `wait` and `register`.
+    /// a note is never handed out twice. Called by `wait` and `register`.
     pub fn take_notes(&mut self, session: &str) -> Result<Vec<PendingNote>> {
+        self.take_notes_matching(session, true)
+    }
+
+    /// Digests are reminders for the owner's next wait and must not end the work hold. Other
+    /// notes keep their existing hold-delivery behavior.
+    pub fn take_hold_notes(&mut self, session: &str) -> Result<Vec<PendingNote>> {
+        self.take_notes_matching(session, false)
+    }
+
+    fn take_notes_matching(&mut self, session: &str, include_attention_digests: bool) -> Result<Vec<PendingNote>> {
         if !self.has_notes(session)? {
             return Ok(Vec::new());
         }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let digest_filter = if include_attention_digests {
+            ""
+        } else {
+            "AND e.text NOT LIKE 'Attention digest for owner role %' \
+             AND e.text NOT LIKE 'Review digest for owner role %' \
+             AND e.text NOT LIKE 'T-% waits in review and %'"
+        };
         let notes: Vec<PendingNote> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT n.event_id, n.task_num, e.session, e.text, e.at \
                  FROM task_notes n JOIN task_events e ON e.id = n.event_id \
                  WHERE n.recipient = ?1 AND n.delivered_at IS NULL AND n.dropped_at IS NULL \
-                 ORDER BY n.event_id",
-            )?;
+                 {digest_filter} ORDER BY n.event_id"
+            ))?;
             let rows = stmt
                 .query_map(params![session], |r| {
                     Ok(PendingNote {
@@ -5695,75 +5870,112 @@ mod tests {
 mod rule_tests {
     use super::*;
 
-    fn fresh() -> ReviewWatch {
-        ReviewWatch { episode: 1, unreachable_since: None, notified: false }
-    }
-
-    const WAIT: f64 = 100.0;
-
-    #[test]
-    fn the_implementer_as_only_reviewer_is_due_at_once_and_only_once() {
-        let mut w = fresh();
-        assert!(review_timer_due(&mut w, Some("only_implementer"), 0.0, WAIT, true));
-        assert!(!review_timer_due(&mut w, Some("only_implementer"), 1.0, WAIT, true), "one note per review");
-    }
-
-    #[test]
-    fn no_reviewer_connected_is_due_when_the_wait_has_passed_and_not_before() {
-        let mut w = fresh();
-        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1000.0, WAIT, true), "the timer starts now");
-        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1099.0, WAIT, true), "not yet");
-        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 1100.0, WAIT, true), "the wait has passed");
-        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 1200.0, WAIT, true), "one note per review");
-    }
-
-    #[test]
-    fn a_pinned_reviewer_that_is_not_connected_counts_like_no_reviewer() {
-        let mut w = fresh();
-        assert!(!review_timer_due(&mut w, Some("pinned_not_connected"), 0.0, WAIT, true));
-        assert!(review_timer_due(&mut w, Some("pinned_not_connected"), 100.0, WAIT, true));
-    }
-
-    #[test]
-    fn a_busy_or_limited_or_free_review_never_starts_the_timer() {
-        for reason in [None, Some("all_reviewers_busy"), Some("pinned_busy"), Some("limited"), Some("pinned_limited")] {
-            let mut w = fresh();
-            assert!(!review_timer_due(&mut w, reason, 0.0, WAIT, true), "{reason:?}");
-            assert!(w.unreachable_since.is_none(), "{reason:?}: the timer is not running");
-            assert!(!review_timer_due(&mut w, reason, 1000.0, WAIT, true), "{reason:?}: never due");
+    fn digest_item(num: i64, id: &str, section: &'static str, since: f64, reason: &str) -> AttentionDigestItem {
+        AttentionDigestItem {
+            num,
+            id: id.into(),
+            section,
+            waiting_since: since,
+            reason: reason.into(),
         }
     }
 
     #[test]
-    fn a_reviewer_that_takes_the_review_stops_the_timer_with_the_reset_and_not_without() {
-        let mut with_reset = fresh();
-        review_timer_due(&mut with_reset, Some("no_reviewer_connected"), 0.0, WAIT, true);
-        review_timer_due(&mut with_reset, None, 50.0, WAIT, true);
-        assert!(with_reset.unreachable_since.is_none(), "the reset clears the start");
-
-        let mut without = fresh();
-        review_timer_due(&mut without, Some("no_reviewer_connected"), 0.0, WAIT, false);
-        review_timer_due(&mut without, None, 50.0, WAIT, false);
-        assert_eq!(without.unreachable_since, Some(0.0), "without the reset the start stays");
+    fn review_digest_schedule_uses_the_first_wait_then_backoff_up_to_the_cap() {
+        let mut schedule = AttentionDigestSchedule::default();
+        let items = [digest_item(1, "T-1", "Reviews waiting", 0.0, "no reviewer connected")];
+        assert!(!attention_digest_due(&mut schedule, 9.0, 10, 2, 40, &items));
+        assert!(attention_digest_due(&mut schedule, 10.0, 10, 2, 40, &items));
+        assert!(!attention_digest_due(&mut schedule, 29.0, 10, 2, 40, &items));
+        assert!(attention_digest_due(&mut schedule, 30.0, 10, 2, 40, &items), "first repeat after 2x wait");
+        assert!(!attention_digest_due(&mut schedule, 69.0, 10, 2, 40, &items));
+        assert!(attention_digest_due(&mut schedule, 70.0, 10, 2, 40, &items), "the next interval is capped at 40");
+        assert!(!attention_digest_due(&mut schedule, 109.0, 10, 2, 40, &items));
+        assert!(attention_digest_due(&mut schedule, 110.0, 10, 2, 40, &items), "the cap stays in effect");
     }
 
     #[test]
-    fn a_new_drop_after_a_reset_starts_the_timer_from_zero() {
-        let mut w = fresh();
-        review_timer_due(&mut w, Some("no_reviewer_connected"), 0.0, WAIT, true);
-        review_timer_due(&mut w, None, 50.0, WAIT, true); // a reviewer connects: the timer stops
-        // the reviewer drops at 500: due only a full wait later
-        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 500.0, WAIT, true));
-        assert!(!review_timer_due(&mut w, Some("no_reviewer_connected"), 599.0, WAIT, true));
-        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 600.0, WAIT, true));
+    fn a_new_review_is_announced_when_it_reaches_the_first_wait_before_the_group_repeat() {
+        let mut schedule = AttentionDigestSchedule::default();
+        let first = [digest_item(1, "T-1", "Reviews waiting", 0.0, "reviewers busy")];
+        assert!(attention_digest_due(&mut schedule, 10.0, 10, 2, 100, &first));
+        let both = [
+            digest_item(1, "T-1", "Reviews waiting", 0.0, "reviewers busy"),
+            digest_item(2, "T-2", "Todo not picked up", 11.0, "no developer connected"),
+        ];
+        assert!(attention_digest_due(&mut schedule, 21.0, 10, 2, 100, &both), "the new item crossed its first wait before the group repeat");
+        assert!(!attention_digest_due(&mut schedule, 22.0, 10, 2, 100, &both), "one digest covers the new item");
     }
 
     #[test]
-    fn without_the_reset_a_drop_keeps_the_old_start_and_is_due_at_once() {
-        let mut w = fresh();
-        review_timer_due(&mut w, Some("no_reviewer_connected"), 0.0, WAIT, false);
-        review_timer_due(&mut w, None, 50.0, WAIT, false);
-        assert!(review_timer_due(&mut w, Some("no_reviewer_connected"), 500.0, WAIT, false), "the old start has passed");
+    fn no_waiting_reviews_stops_and_resets_the_group_schedule() {
+        let mut schedule = AttentionDigestSchedule::default();
+        let items = [digest_item(1, "T-1", "Reviews waiting", 0.0, "pinned reviewer busy")];
+        assert!(attention_digest_due(&mut schedule, 10.0, 10, 2, 40, &items));
+        assert!(!attention_digest_due(&mut schedule, 11.0, 10, 2, 40, &[]));
+        assert!(schedule.next_due_at.is_none());
+        assert!(schedule.sent_items.is_empty());
+    }
+
+    #[test]
+    fn attention_digest_text_has_sections_and_sorts_oldest_first() {
+        let items = [
+            digest_item(2, "T-2", "Todo not picked up", 4800.0, "no developer connected"),
+            digest_item(1, "T-1", "Reviews waiting", 0.0, "no reviewer connected"),
+        ];
+        let text = attention_digest_text("p1", "architect", 7200.0, &items);
+        assert!(text.contains("2 items need attention"), "{text}");
+        assert!(text.contains("Reviews waiting:") && text.contains("Todo not picked up:"), "{text}");
+        assert!(text.find("T-1").unwrap() < text.find("T-2").unwrap(), "oldest first: {text}");
+        assert!(text.contains("T-1 (waited 2 h): no reviewer connected"), "{text}");
+        assert!(text.contains("T-2 (waited 40 min): no developer connected"), "{text}");
+    }
+
+    #[test]
+    fn replacement_drops_only_the_unread_digest_for_the_same_group() {
+        let p1 = attention_digest_prefix("p1", "architect");
+        let p2 = attention_digest_prefix("p2", "architect");
+        let pending = vec![
+            (1, format!("{p1}old digest")),
+            (2, format!("{p2}other group")),
+            (3, "T-3 waits in review and nobody can take it".into()),
+        ];
+        let active = vec![p1.clone(), p2.clone()];
+        assert_eq!(attention_digest_notes_to_drop(&pending, &active, Some(&p1)), [1, 3]);
+        assert_eq!(attention_digest_notes_to_drop(&pending, &active, None), [3], "the old one-item notice is folded into the digest");
+        assert_eq!(attention_digest_notes_to_drop(&pending, &[p2], None), [1, 3], "drop a digest for a group with no waiting work");
+    }
+
+    #[test]
+    fn each_unanswered_case_uses_the_shared_schedule_with_an_injected_clock() {
+        let cases = [
+            ("in_review", false, Some("all_reviewers_busy"), false, Some("Reviews waiting")),
+            ("todo", false, Some("not_listening"), false, Some("Todo not picked up")),
+            ("stalled", false, None, false, Some("Stalled work")),
+            ("in_review", true, None, false, Some("Blocked hand-ins")),
+            ("todo", false, Some("limited"), false, Some("Waiting on a limited agent")),
+            ("in_progress", false, None, true, Some("Waiting on a limited agent")),
+            ("blocked", false, None, false, None),
+            ("in_progress", false, None, false, None),
+        ];
+        for (index, (status, blocked, reason, paused, expected)) in cases.into_iter().enumerate() {
+            let section = attention_section(status, blocked, reason, paused);
+            assert_eq!(section, expected, "status={status}, reason={reason:?}");
+            if let Some(section) = section {
+                let mut schedule = AttentionDigestSchedule::default();
+                let item = [digest_item(index as i64, "T-1", section, 50.0, "reason")];
+                assert!(!attention_digest_due(&mut schedule, 59.0, 10, 2, 40, &item), "{section} before first wait");
+                assert!(attention_digest_due(&mut schedule, 60.0, 10, 2, 40, &item), "{section} at first wait");
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_and_limited_digest_reasons_are_explicit() {
+        let waiting = Waiting { reason: "pinned_limited".into(), role: "reviewer".into(), agent: Some("rev-1".into()), ..Default::default() };
+        assert!(attention_reason("Blocked hand-ins", Some(&waiting), None, None).contains("blocked hand-in is waiting for an answer"));
+        assert!(attention_reason("Waiting on a limited agent", Some(&waiting), None, None).contains("pinned agent rev-1 is limited"));
+        assert!(attention_reason("Stalled work", None, Some("dev-1"), None).contains("dev-1 has not answered the ping"));
     }
 
     type Chain = HashMap<i64, (Option<String>, Option<i64>)>;

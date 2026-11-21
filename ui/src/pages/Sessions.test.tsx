@@ -10,6 +10,7 @@ import { renderWithApp } from "@/test/render";
 beforeEach(() => {
   FakeEventSource.reset();
   vi.stubGlobal("EventSource", FakeEventSource);
+  localStorage.clear();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-17T12:00:00.000Z"));
 });
@@ -95,14 +96,36 @@ describe("Sessions page", () => {
     expect(screen.queryByTestId("session-rev-1")).not.toBeInTheDocument();
   });
 
-  it("updates the project query through the header selection and clears back to all sessions", async () => {
-    await page();
-    await userEvent.selectOptions(screen.getByLabelText("Project"), "website");
-    expect(screen.getByTestId("location")).toHaveTextContent("/sessions?project=website");
+  it("keeps the shared header project while clearing filters and shows all projects when the header is set to All projects", async () => {
+    await page({}, "/sessions?project=website&session_state=listening");
+    expect(screen.getByTestId("location")).toHaveTextContent("/sessions?project=website&session_state=listening");
     expect(screen.getByText("Showing 1 of 5 sessions")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/sessions?project=website");
+    expect(screen.getByText("Showing 1 of 5 sessions")).toBeInTheDocument();
+  });
+
+  it("matches repeated multi-choice query values with OR within fields and AND between fields", async () => {
+    await page({ sessions: [
+      session("dev-1", { project: "drtasks", role: "dev", state: "listening", model: "gpt-6.1-terra", account: { label: "work", provider: "openai" } }),
+      session("rev-1", { project: "website", role: "reviewer", state: "busy", model: "claude-sonnet", account: { label: "home", provider: "anthropic" } }),
+    ] }, "/sessions?session_role=dev&session_role=reviewer&session_state=listening&session_state=busy&session_provider=claude&session_provider=codex&session_account=work&session_account=home");
+    expect(screen.getByText("Showing 2 of 2 sessions")).toBeInTheDocument();
+    expect(row("dev-1")).toBeInTheDocument();
+    expect(row("rev-1")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(screen.getByTestId("location")).toHaveTextContent("/sessions");
-    expect(screen.getByText("Showing 5 of 5 sessions")).toBeInTheDocument();
+    expect(screen.getByText("Showing 2 of 2 sessions")).toBeInTheDocument();
+  });
+
+  it("continues to read a legacy single-value role URL", async () => {
+    await page({ sessions: [
+      session("dev-1", { role: "dev" }),
+      session("rev-1", { role: "reviewer", project: "website" }),
+    ] }, "/sessions?session_role=dev");
+    expect(screen.getByText("Showing 1 of 2 sessions")).toBeInTheDocument();
+    expect(row("dev-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-rev-1")).not.toBeInTheDocument();
   });
 
   it("shows a clear empty result message when filters match nothing", async () => {

@@ -76,7 +76,7 @@ impl AppState {
     /// holder (a holder without an open `hold` simply does not receive it). Returns how many pings
     /// were sent. The database lock is held only inside this synchronous function.
     pub fn ping_tick(&self) -> usize {
-        let (due, stalled, limits_changed, reviews) = {
+        let (due, stalled, limits_changed, notices) = {
             let mut db = self.db();
             let limits = match db.limits_tick() {
                 Ok(t) => t,
@@ -93,22 +93,22 @@ impl AppState {
                     return 0;
                 }
             };
-            // the owner of a review that nobody takes is told (DRTASKS_REVIEW_WAIT_SECS)
-            let reviews = match db.review_tick() {
+            // owner roles receive one scheduled digest for unanswered or unclaimed work
+            let notices = match db.review_tick() {
                 Ok(notices) => notices,
                 Err(e) => {
-                    eprintln!("review check failed: {e}");
+                    eprintln!("attention digest check failed: {e}");
                     Vec::new()
                 }
             };
             let stalled = db.list_tasks(None, Some("stalled")).map(|t| t.len()).unwrap_or(0);
-            (due, stalled, limits_changed, reviews)
+            (due, stalled, limits_changed, notices)
         };
         for ping in &due {
             self.live.deliver_ping(&ping.holder, &ping.task);
         }
         let stalled_changed = self.stalled_seen.swap(stalled, Ordering::Relaxed) != stalled;
-        if limits_changed || !reviews.is_empty() {
+        if limits_changed || !notices.is_empty() {
             self.wake_waiters(); // a recovered session's wait looks at the queue; an owner has a note
         } else if !due.is_empty() {
             self.wake_waiters(); // the open holds look for their ping
@@ -640,8 +640,8 @@ async fn hold(State(s): State<AppState>, Query(q): Query<HoldQuery>) -> ApiResul
         if let HoldState::Ended(why) = state {
             return ended_answer(&q.task, why);
         }
-        // a note for this session ends the hold at once: the agent acts on it and holds again
-        let notes = { s.db().take_notes(&q.name)? };
+        // regular notes end the hold; owner digests stay queued until the session waits again
+        let notes = { s.db().take_hold_notes(&q.name)? };
         if !notes.is_empty() {
             s.bump(); // the UI shows the note as delivered
             return Ok(Json(json!({ "notes": notes_json(&notes), "task": q.task })));
