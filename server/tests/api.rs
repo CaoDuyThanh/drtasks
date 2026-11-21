@@ -341,6 +341,28 @@ async fn register_returns_prompt_with_name_substituted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// T-111: `register` prints the Codex prompt for a session with a Codex thread, the role prompt otherwise
+/// (the choice itself is a plain function in `prompts.rs`; this checks the wiring).
+#[tokio::test]
+async fn register_prints_the_codex_prompt_only_for_a_session_with_a_codex_thread() {
+    let dir = std::env::temp_dir().join(format!("drtasks-prompts-codex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("dev.md"), "DEV {name}").unwrap();
+    std::fs::write(dir.join("codex.md"), "CODEX {name} in {project}").unwrap();
+    let app = app_with(300, dir.clone());
+
+    let (_, v) = post(&app, "/api/register", json!({"name": "dev-1", "project": "p", "role": "dev"})).await;
+    assert_eq!(v["prompt"], "DEV dev-1");
+    let (_, v) = post(&app, "/api/register", json!({"name": "codex-1", "project": "p", "role": "dev", "codex_thread": "019e0000-0000-7000-8000-000000000001"})).await;
+    assert_eq!(v["prompt"], "CODEX codex-1 in p");
+    // registering again without the flag keeps the stored thread, so it keeps the Codex prompt
+    let (_, v) = post(&app, "/api/register", json!({"name": "codex-1", "project": "p", "role": "dev"})).await;
+    assert_eq!(v["prompt"], "CODEX codex-1 in p");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn sessions_state() {
     let app = app(2000);

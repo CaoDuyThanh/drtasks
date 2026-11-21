@@ -315,3 +315,26 @@ fn every_role_prompt_says_what_ends_a_wait_and_that_a_keep_warm_line_is_not_an_e
         assert!(all.contains("only") && all.contains("real work"), "{role}: wait ends only with real work, a refusal or the give-up");
     }
 }
+
+#[test]
+fn the_codex_prompt_says_the_bridge_listens_and_the_agent_never_runs_wait_or_hold() {
+    let p = prompt("codex");
+    assert!(p.starts_with("You are {name}"), "{}", &p[..40.min(p.len())]);
+    // only the supported placeholders
+    let mut rest = p.as_str();
+    while let Some(i) = rest.find('{') {
+        let j = rest[i..].find('}').map(|j| i + j).expect("unclosed brace in codex.md");
+        assert!(["name", "project", "role"].contains(&&rest[i + 1..j]), "codex.md has a stray {{{}}}", &rest[i + 1..j]);
+        rest = &rest[j + 1..];
+    }
+    let lower = p.to_lowercase();
+    assert!(lower.contains("bridge") && lower.contains("listens") && lower.contains("holds"), "the bridge listens and holds");
+    assert!(p.contains("Do NOT run `drtasks wait` or `drtasks hold`"), "the agent must not run wait or hold");
+    assert!(lower.contains("sandbox"), "why: they cannot reach the server from the sandbox");
+    assert!(p.contains("[drtasks delivery <id>]"), "the marker of a delivery message");
+    for cmd in ["drtasks progress", "drtasks complete", "drtasks release"] {
+        assert!(p.contains(&format!("`{cmd} ")) && p.contains("--name {name}"), "codex.md must name `{cmd}` with --name {{name}}");
+    }
+    // the shell commands that a Claude session runs in the background are not told here
+    assert!(!lower.contains("run_in_background") && !p.contains("drtasks wait --name {name}"), "no wait loop for a Codex agent");
+}

@@ -106,7 +106,7 @@ fn tools() -> Vec<Tool> {
                 arg("name", "--name", Kind::Str, false, true, "Session name to use. Default: generated as <role>-<n>."),
                 arg("display", "--display", Kind::Str, false, true, "A readable name to show. Default: the Claude Code session title, else the session name."),
                 arg("takeover", "--takeover", Kind::Bool, false, false, "Take the name over from another LIVE session that was registered with a different Claude Code session."),
-                arg("codex_thread", "--codex-thread", Kind::Str, false, true, "The Codex thread this session works in. The session is reachable while the host bridge (drtasks bridge) runs and can read the thread."),
+                arg("codex_thread", "--codex-thread", Kind::Str, false, true, "The Codex thread this session works in. Codex passes it with the call, so leave it out. The session is reachable while the host bridge (drtasks bridge) runs and can read the thread."),
                 arg("model", "--model", Kind::Str, false, true, "The model you run on (shown by drtasks sessions; unknown until set)."),
                 arg("effort", "--effort", Kind::Str, false, true, "Your reasoning effort, for example low, medium, high (shown by drtasks sessions; unknown until set)."),
                 arg("account", "--account", Kind::Str, false, true, "The provider account you use, by a label you choose (created on first use); sessions that name the same label share its quota."),
@@ -158,6 +158,13 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             desc: "Give the item you hold back to the queue (for example when the person says no to the folder and branch).",
             args: vec![id_arg(), name_arg()],
+        },
+        Tool {
+            name: "drtasks_deregister",
+            sub: "deregister",
+            read_only: false,
+            desc: "Leave drtasks on purpose: the item you hold goes back to the queue, your Codex thread is cleared and the bridge stops checking it. You stay in the list, idle, until you register again.",
+            args: vec![name_arg()],
         },
         Tool {
             name: "drtasks_progress",
@@ -746,9 +753,20 @@ fn tools_call(params: &Value) -> Result<Value, (i64, String)> {
     let Some(tool) = table.iter().find(|t| t.name == name) else {
         return Err((-32602, format!("Unknown tool: {name}")));
     };
+    // Codex puts the thread of the caller in every tool call: a registration that names no thread gets it (T-113)
+    let from_call = if tool.sub == "register" { crate::codex::thread_in_call(params) } else { None };
+    let with_thread = |map: &Map<String, Value>| -> Map<String, Value> {
+        let mut map = map.clone();
+        if let Some(t) = from_call.as_deref() {
+            if matches!(map.get("codex_thread"), None | Some(Value::Null)) {
+                map.insert("codex_thread".to_string(), Value::String(t.to_string()));
+            }
+        }
+        map
+    };
     let (is_error, text) = match &params["arguments"] {
-        Value::Null => call_tool(tool, &Map::new()),
-        Value::Object(map) => call_tool(tool, map),
+        Value::Null => call_tool(tool, &with_thread(&Map::new())),
+        Value::Object(map) => call_tool(tool, &with_thread(map)),
         _ => (true, error_text("the tool arguments must be an object", &format!("call {name} again with a JSON object of arguments"))),
     };
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))

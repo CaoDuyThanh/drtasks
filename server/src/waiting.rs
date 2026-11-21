@@ -5,6 +5,14 @@
 use drtasks_types::Waiting;
 use std::collections::HashSet;
 
+/// Whether a session is shown as listening or connected (T-111). A Claude session is when it has an open
+/// `wait` or `hold`. A Codex session is listened for by the host bridge, so it also needs the bridge to reach
+/// its thread now (a client has it open): a wait that is still running for a thread that was just closed
+/// does not make it listening.
+pub fn shows_open(has_codex_thread: bool, codex_reachable: bool, has_open_connection: bool) -> bool {
+    has_open_connection && (!has_codex_thread || codex_reachable)
+}
+
 /// A registered session, as the rules see it. `limited_until` is set only while the limit lasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sess {
@@ -111,6 +119,15 @@ fn unpinned_reason(q: &Queued, s: &Snapshot) -> Option<Waiting> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_codex_session_shows_open_only_while_its_thread_is_reachable() {
+        assert!(shows_open(false, false, true), "a Claude session: an open connection is enough");
+        assert!(!shows_open(false, false, false), "no connection");
+        assert!(shows_open(true, true, true), "Codex, reachable, bridge wait open");
+        assert!(!shows_open(true, false, true), "Codex, thread not open any more: the last wait does not count");
+        assert!(!shows_open(true, true, false), "Codex, reachable but nothing listens");
+    }
+
     use super::*;
 
     fn sess(name: &str, project: &str, role: &str) -> Sess {

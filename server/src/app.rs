@@ -252,6 +252,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/:name/display", post(set_display))
         .route("/sessions/:name/values", post(set_values))
         .route("/sessions/:name/account", post(set_session_account))
+        .route("/sessions/:name/deregister", post(deregister_session))
         .route("/accounts", get(list_accounts))
         .route("/statusline", post(statusline_report))
         .route("/accounts/:label/limits", post(post_account_limits))
@@ -313,9 +314,18 @@ async fn register(
             provider: req.provider,
         },
     )?;
+    // a session that deregistered may wait and take work again once it registers
+    s.live.rejoin(&session.name);
     // a taken-over session's open wait notices the new key and ends
     s.wake_waiters();
-    let prompt = prompts::prompt_for(&s.prompts_dir, &session.role, &session.name, &session.project);
+    // a session with a Codex thread is listened for by the host bridge: it gets the Codex prompt
+    let prompt = prompts::prompt_for_session(
+        &s.prompts_dir,
+        &session.role,
+        &session.name,
+        &session.project,
+        session.codex_thread.as_deref(),
+    );
     // registering again under the same name reattaches to the items the session still holds
     let held = s.db().held_by(&session.name)?;
     // notes that were sent while the session had no connection are delivered now
@@ -504,6 +514,36 @@ async fn set_session_account(
     Ok(Json(json!({"name": session.name, "account": session.account_label, "provider": session.account_provider})))
 }
 
+#[derive(Deserialize, Default)]
+struct DeregisterReq {
+    #[serde(default)]
+    session_key: Option<String>,
+}
+
+/// `drtasks deregister` (T-112): the session leaves drtasks on purpose. Its open waits end with `deregistered`, what
+/// it holds goes back to the queue and its Codex thread is cleared (see `Db::deregister`). Deregistering twice is
+/// not an error.
+async fn deregister_session(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<DeregisterReq>,
+) -> ApiResult<Json<Value>> {
+    // the key is checked before the session is marked as left: a wrong key must not end a live session's wait
+    s.db().check_session_key(&name, req.session_key.as_deref())?;
+    // marked before the items are released: a wait that is open now cannot claim one of them back
+    s.live.leave(&name);
+    let out = s.db().deregister(&name, req.session_key.as_deref())?;
+    s.wake_waiters();
+    Ok(Json(json!({
+        "name": name,
+        "role": out.role,
+        "project": out.project,
+        "released": out.released,
+        "released_reviews": out.released_reviews,
+        "codex_thread_cleared": out.codex_thread.is_some(),
+    })))
+}
+
 /// `sessions set`: the model and/or the effort of a session, each with the time it was set.
 async fn set_values(
     State(s): State<AppState>,
@@ -690,6 +730,10 @@ async fn wait(
         body
     };
     loop {
+        // a session that deregistered (T-112) takes no work and waits no longer: its answer says so
+        if s.live.has_left(&q.name) {
+            return Ok(Json(json!({ "deregistered": true })));
+        }
         // Create and enable the Notified future BEFORE looking at the queue, so a task created
         // between the check and the select! below cannot be missed.
         let notified = s.notify.notified();
@@ -1399,7 +1443,7 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
         .map(|sess| {
             let state = if sess.limited_until.is_some() {
                 "limited"
-            } else if listening.contains(&sess.name) {
+            } else if crate::waiting::shows_open(sess.codex_thread.is_some(), sess.codex_reachable, listening.contains(&sess.name)) {
                 "listening"
             } else if stalled.contains(&sess.name) {
                 "stalled"

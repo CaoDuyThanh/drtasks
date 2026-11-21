@@ -376,6 +376,17 @@ fn normalize_display(raw: &str) -> Result<String> {
     Ok(d.to_string())
 }
 
+/// What `deregister` gave back (T-112): the items and reviews the session held (now in the queue), its Codex
+/// thread if it had one (now cleared), and its role and project for the answer.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Deregistered {
+    pub released: Vec<String>,
+    pub released_reviews: Vec<String>,
+    pub codex_thread: Option<String>,
+    pub role: String,
+    pub project: String,
+}
+
 /// What a registration may carry besides name, project and role.
 #[derive(Default, Clone, Debug)]
 pub struct RegisterOptions {
@@ -4451,6 +4462,40 @@ impl Db {
         Ok(task)
     }
 
+    /// `drtasks deregister` (T-112): the session leaves drtasks on purpose. What it holds goes back to the queue, as
+    /// `release` and `release_review` put it there, its Codex thread is cleared, and the row stays, so the list
+    /// shows it idle until it registers again. Calling it again is not an error: nothing is held then and nothing
+    /// is cleared. An unknown session is `NotFound`.
+    pub fn deregister(&mut self, name: &str, session_key: Option<&str>) -> Result<Deregistered> {
+        self.check_session_key(name, session_key)?;
+        let (role, project, thread): (String, String, Option<String>) = self.conn.query_row(
+            "SELECT role, project, codex_thread FROM sessions WHERE name = ?1",
+            params![name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut out = Deregistered { role, project, codex_thread: thread.clone(), ..Deregistered::default() };
+        for task in self.held_by(name)? {
+            match task.status.as_str() {
+                "in_progress" => {
+                    self.release(&task.id, name)?;
+                    out.released.push(task.id);
+                }
+                "reviewing" => {
+                    self.release_review(&task.id, name)?;
+                    out.released_reviews.push(task.id);
+                }
+                _ => {}
+            }
+        }
+        if thread.is_some() {
+            self.conn.execute(
+                "UPDATE sessions SET codex_thread = NULL, codex_seen_at = NULL WHERE name = ?1",
+                params![name],
+            )?;
+        }
+        Ok(out)
+    }
+
     /// The architect's `approve` (no session): an item that is in review, with or without a
     /// reviewer role, at any stage of its review, becomes `done`.
     pub fn approve(&mut self, id: &str, comment: Option<&str>) -> Result<Task> {
@@ -5462,6 +5507,44 @@ mod tests {
         ));
         // nothing was created by the failed calls
         assert!(db.list_tasks(None, None).unwrap().is_empty());
+    }
+
+    /// `deregister` (T-112): the held item goes back to the queue, the Codex thread is cleared, the row stays
+    /// (idle, listed), a second call changes nothing, and an unknown session is refused.
+    #[test]
+    fn deregister_gives_the_held_item_back_clears_the_thread_and_is_idempotent() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("codex-1"), "p1", "dev").unwrap();
+        db.conn
+            .execute(
+                "UPDATE sessions SET codex_thread = 'thr-1', codex_seen_at = '2026-11-20T10:00:00.000Z' WHERE name = 'codex-1'",
+                [],
+            )
+            .unwrap();
+        let t = db.create_task(nt("p1", "held", "dev")).unwrap();
+        assert_eq!(db.claim_for("codex-1").unwrap().unwrap().id, t.id);
+
+        let out = db.deregister("codex-1", None).unwrap();
+        assert_eq!(out.released, vec![t.id.clone()]);
+        assert!(out.released_reviews.is_empty());
+        assert_eq!(out.codex_thread.as_deref(), Some("thr-1"));
+        assert_eq!((out.role.as_str(), out.project.as_str()), ("dev", "p1"));
+        let back = super::load_task(&db.conn, &t.id).unwrap();
+        assert_eq!(back.status, "todo", "the item is back in the queue");
+        assert_ne!(back.holder.as_deref(), Some("codex-1"), "the session no longer holds it");
+
+        let thread: Option<String> = db
+            .conn
+            .query_row("SELECT codex_thread FROM sessions WHERE name = 'codex-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(thread.is_none(), "the Codex thread is cleared");
+        let listed = db.list_sessions().unwrap();
+        let row = listed.iter().find(|s| s.name == "codex-1").expect("the session stays in the list");
+        assert!(row.codex_thread.is_none(), "and it is idle: no thread, nothing held");
+
+        let again = db.deregister("codex-1", None).unwrap();
+        assert!(again.released.is_empty() && again.codex_thread.is_none(), "deregistering twice is not an error");
+        assert!(matches!(db.deregister("nobody", None), Err(DbError::NotFound(_))));
     }
 
     #[test]

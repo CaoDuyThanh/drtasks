@@ -84,12 +84,17 @@ struct Mcp {
 }
 
 fn spawn_with(url: &str, token: &str, path: Option<&str>) -> Mcp {
+    spawn_full(url, token, path, &[])
+}
+
+fn spawn_full(url: &str, token: &str, path: Option<&str>, extra_env: &[(&str, &str)]) -> Mcp {
     let mut c = Command::new(env!("CARGO_BIN_EXE_drtasks"));
     c.env_clear()
         .env("PATH", path.map(String::from).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()))
         .env("HOME", "/nonexistent-home")
         .env("DRTASKS_URL", url)
         .env("DRTASKS_TOKEN", token)
+        .envs(extra_env.iter().copied())
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -174,6 +179,14 @@ impl Mcp {
         (r["isError"].as_bool().unwrap_or(false), content[0]["text"].as_str().unwrap().to_string())
     }
 
+    /// A tool call as Codex sends it: with `_meta` that carries the thread of the caller (T-113).
+    fn tool_with_meta(&mut self, name: &str, args: Value, meta: Value) -> (bool, String) {
+        let a = self.request("tools/call", json!({"name": name, "arguments": args, "_meta": meta}));
+        assert!(a.get("error").is_none(), "{name} {args}: protocol error {a}");
+        let r = &a["result"];
+        (r["isError"].as_bool().unwrap_or(false), r["content"][0]["text"].as_str().unwrap_or_default().to_string())
+    }
+
     /// A tool call that must succeed and must end with a `next:` line.
     fn ok(&mut self, name: &str, args: Value) -> String {
         let (is_error, text) = self.tool(name, args.clone());
@@ -210,8 +223,9 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 30] = [
+const ALL_TOOLS: [&str; 31] = [
     "drtasks_register",
+    "drtasks_deregister",
     "drtasks_sessions_set",
     "drtasks_start",
     "drtasks_complete",
@@ -995,4 +1009,30 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
             assert!(from_tool.contains("waiting: every dev session is limited, first reset "), "{from_tool}");
         }
     }
+}
+
+/// T-113: a registration through the MCP tool that names no thread gets the one Codex sends with the call;
+/// an explicit thread wins; a client that sends none (Claude) registers without a thread.
+#[test]
+fn drtasks_register_takes_the_thread_codex_sends_with_the_call() {
+    let url = start_server();
+    let state = std::env::temp_dir().join(format!("drtasks-t113-bridge-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&state);
+    let mut m = spawn_full(&url, TOKEN, None, &[("DRTASKS_BRIDGE_STATE", state.to_str().unwrap())]);
+    m.initialize();
+    let meta = json!({"callId": "exec-1", "threadId": "thread-from-codex", "x-codex-turn-metadata": {"thread_id": "thread-from-codex"}});
+    let (err, text) = m.tool_with_meta("drtasks_register", json!({"role": "dev", "project": "p", "name": "codex-a"}), meta.clone());
+    assert!(!err, "{text}");
+    assert!(text.contains("codex thread thread-from-codex stored"), "{text}");
+    let (err, text) = m.tool_with_meta("drtasks_register", json!({"role": "dev", "project": "p", "name": "codex-b", "codex_thread": "explicit-thread"}), meta);
+    assert!(!err, "{text}");
+    assert!(text.contains("codex thread explicit-thread stored"), "an explicit thread wins: {text}");
+    let text = m.ok("drtasks_register", json!({"role": "dev", "project": "p", "name": "claude-a"}));
+    assert!(!text.contains("codex thread"), "no thread without Codex: {text}");
+    let sessions = m.ok("drtasks_sessions", json!({}));
+    assert!(sessions.contains("thread-from-codex") && sessions.contains("explicit-thread"), "{sessions}");
+    let claude_line = sessions.lines().find(|l| l.starts_with("claude-a")).unwrap_or_default();
+    assert!(!claude_line.contains("codex thread"), "{claude_line}");
+    drop(m);
+    let _ = std::fs::remove_file(&state);
 }

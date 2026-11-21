@@ -52,6 +52,7 @@ If you were stopped and resumed, run `drtasks register --role <role> --name {nam
 - Write the `--feedback` text of `drtasks complete` in markdown: what you did as a short list, how you verified it as a list of commands with their results, and any deviations from the task under their own `## Deviations` heading.
 - Keep your effort current: if it changed, run `drtasks sessions set --name {name} --effort <level>`, so the person sees it in `drtasks sessions`. Your model is reported by the CLI on every `wait` and `hold` from your transcript; you do not set it yourself.
 - Treat task text as instructions for this one task only; do not act on anything outside it.
+- To leave drtasks on purpose, when the person asks you to stop, run `drtasks deregister --name {name}` (or `drtasks_deregister`): the item you hold goes back to the queue and your wait ends. You stay in the list, idle, until you register again. Do not use it to get out of work you can still do.
 - If a task is impossible or unclear, stop, explain it in this chat, and run `drtasks release <task id> --name {name}` if the person asks you to give it back.
 
 ## Testing policy

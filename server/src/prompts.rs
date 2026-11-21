@@ -25,16 +25,39 @@ fn safe_role(role: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// The file (without `.md`) of the prompt a Codex session gets.
+pub const CODEX_PROMPT: &str = "codex";
+
+fn fill(text: &str, role: &str, name: &str, project: &str) -> String {
+    text.replace("{name}", name)
+        .replace("{project}", project)
+        .replace("{role}", role)
+}
+
 pub fn prompt_for(dir: &Path, role: &str, name: &str, project: &str) -> String {
     let from_file = if safe_role(role) {
         std::fs::read_to_string(dir.join(format!("{role}.md"))).ok()
     } else {
         None
     };
-    let text = from_file.unwrap_or_else(|| DEFAULT_PROMPT.to_string());
-    text.replace("{name}", name)
-        .replace("{project}", project)
-        .replace("{role}", role)
+    fill(&from_file.unwrap_or_else(|| DEFAULT_PROMPT.to_string()), role, name, project)
+}
+
+/// A session registered with a Codex thread is listened for by the host bridge, so it gets the Codex
+/// prompt (no `wait`/`hold`); a session without a thread keeps the normal role prompt.
+pub fn uses_codex_prompt(codex_thread: Option<&str>) -> bool {
+    codex_thread.is_some_and(|t| !t.trim().is_empty())
+}
+
+/// The prompt `register` prints: `<dir>/codex.md` for a session with a Codex thread (the role prompt when
+/// that file is missing), the role prompt otherwise.
+pub fn prompt_for_session(dir: &Path, role: &str, name: &str, project: &str, codex_thread: Option<&str>) -> String {
+    if uses_codex_prompt(codex_thread) {
+        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{CODEX_PROMPT}.md"))) {
+            return fill(&text, role, name, project);
+        }
+    }
+    prompt_for(dir, role, name, project)
 }
 
 #[cfg(test)]
@@ -47,6 +70,40 @@ mod tests {
         assert!(p.contains("dev-1"));
         assert!(p.contains("drtasks"));
         assert!(!p.contains("{name}") && !p.contains("{project}") && !p.contains("{role}"));
+    }
+
+    fn dir_with(files: &[(&str, &str)], tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("drtasks-codexprompt-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, t) in files {
+            std::fs::write(dir.join(f), t).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_thread_chooses_the_codex_prompt() {
+        assert!(uses_codex_prompt(Some("019e-thread")));
+        assert!(!uses_codex_prompt(None));
+        assert!(!uses_codex_prompt(Some("")));
+        assert!(!uses_codex_prompt(Some("  ")));
+    }
+
+    #[test]
+    fn a_session_with_a_thread_gets_codex_md_filled_and_one_without_keeps_its_role_prompt() {
+        let dir = dir_with(&[("codex.md", "CODEX {name} {project} {role}"), ("dev.md", "DEV {name}")], "pick");
+        assert_eq!(prompt_for_session(&dir, "dev", "dev-1", "p", Some("t-1")), "CODEX dev-1 p dev");
+        assert_eq!(prompt_for_session(&dir, "dev", "dev-1", "p", None), "DEV dev-1");
+        assert_eq!(prompt_for_session(&dir, "dev", "dev-1", "p", Some("")), "DEV dev-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_codex_md_a_thread_session_falls_back_to_the_role_prompt() {
+        let dir = dir_with(&[("dev.md", "DEV {name}")], "fallback");
+        assert_eq!(prompt_for_session(&dir, "dev", "dev-1", "p", Some("t-1")), "DEV dev-1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

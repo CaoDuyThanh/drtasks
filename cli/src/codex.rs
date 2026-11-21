@@ -25,6 +25,31 @@ pub fn reading_from(result: &Value) -> Option<Reading> {
     Some(Reading { model: text("model"), effort: text("reasoningEffort") })
 }
 
+/// The environment variable that Codex sets for the commands an agent runs in its shell tool (the thread id).
+/// The MCP server process that Codex starts does NOT have it (checked against the real Codex, T-113): it is
+/// started once, before a thread exists.
+pub const THREAD_ENV: &str = "CODEX_THREAD_ID";
+
+/// The thread id that Codex puts in every MCP `tools/call` (T-113): `params._meta.threadId`, else
+/// `params._meta["x-codex-turn-metadata"].thread_id`. A client that is not Codex sends neither: `None`.
+pub fn thread_in_call(params: &Value) -> Option<String> {
+    let meta = params.get("_meta")?;
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    text(meta.get("threadId")).or_else(|| text(meta.get("x-codex-turn-metadata").and_then(|m| m.get("thread_id"))))
+}
+
+/// The Codex thread a registering session works in: the one it was given (`--codex-thread`), else the one
+/// Codex put in the tool call, else `CODEX_THREAD_ID` of the shell. A blank value counts as not given, so a
+/// Claude session (none of the three) has no thread.
+pub fn thread_for_register(explicit: Option<&str>, from_call: Option<&str>, from_env: Option<&str>) -> Option<String> {
+    [explicit, from_call, from_env]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
 /// Whether a Codex thread can be read right now, and what the app-server says about it.
 pub trait CodexLink {
     /// Whether the thread can be read now.
@@ -670,6 +695,31 @@ mod tests {
         assert!(link.reachable("good"), "the next check connects again and is reachable");
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_thread_of_a_tool_call_is_read_from_the_codex_meta() {
+        let tid = "01a1fc17-044d-73f0-ad1e-491c5f6677ce";
+        // as Codex 0.166 sends it (T-113): both places carry the id
+        let call = json!({"name": "drtasks_register", "_meta": {"callId": "x", "threadId": tid, "x-codex-turn-metadata": {"thread_id": "other"}}});
+        assert_eq!(thread_in_call(&call).as_deref(), Some(tid), "threadId wins");
+        let only_turn = json!({"_meta": {"x-codex-turn-metadata": {"thread_id": tid}}});
+        assert_eq!(thread_in_call(&only_turn).as_deref(), Some(tid));
+        // a client that is not Codex sends no thread: none, and blank is none
+        assert_eq!(thread_in_call(&json!({"name": "drtasks_register", "arguments": {}})), None);
+        assert_eq!(thread_in_call(&json!({"_meta": {"progressToken": 1}})), None);
+        assert_eq!(thread_in_call(&json!({"_meta": {"threadId": "  "}})), None);
+        assert_eq!(thread_in_call(&json!({"_meta": {"threadId": 7}})), None);
+    }
+
+    #[test]
+    fn a_registering_session_takes_its_thread_from_the_flag_then_the_call_then_the_environment() {
+        assert_eq!(thread_for_register(Some("flag"), Some("call"), Some("env")).as_deref(), Some("flag"), "an explicit thread wins");
+        assert_eq!(thread_for_register(None, Some("call"), Some("env")).as_deref(), Some("call"));
+        assert_eq!(thread_for_register(None, None, Some(" env ")).as_deref(), Some("env"), "trimmed");
+        assert_eq!(thread_for_register(Some("  "), None, Some("env")).as_deref(), Some("env"), "a blank flag is not given");
+        assert_eq!(thread_for_register(None, None, None), None, "a Claude session has no thread");
+        assert_eq!(thread_for_register(None, Some(""), Some("")), None);
     }
 
     #[test]

@@ -291,7 +291,8 @@ enum Cmd {
         #[arg(long)]
         provider: Option<String>,
         /// The Codex thread this session works in: the session is reachable while `drtasks bridge` runs
-        /// on this host and can read the thread (a stored id alone is not reachability)
+        /// on this host and can read the thread (a stored id alone is not reachability). Default: the
+        /// CODEX_THREAD_ID that Codex sets for its agent's shell commands
         #[arg(long)]
         codex_thread: Option<String>,
     },
@@ -365,6 +366,12 @@ enum Cmd {
     /// Give a held task back to the queue
     Release {
         id: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Leave drtasks on purpose (T-112): what the session holds goes back to the queue, its Codex thread is cleared and
+    /// the bridge stops checking that thread. The session stays in the list, idle, until it registers again.
+    Deregister {
         #[arg(long)]
         name: String,
     },
@@ -815,6 +822,32 @@ const SERVER_HINT: &str = "the server is not reachable: tell the person (it may 
                            started with scripts/deploy.sh), then run the same command again";
 
 /// Turn a client error into a CliError; `fallback` is the `next:` text for other errors.
+/// The `next:` line after a registration. A Codex session (with a thread) never runs `wait` or `hold`: the host
+/// bridge does (T-113), so its next step is to wait for the delivery message in its thread.
+fn register_next(name: &str, codex: bool, working: Option<&str>) -> String {
+    match (codex, working) {
+        (true, Some(id)) => format!("do not run drtasks hold: the host bridge holds {id} for you; continue the work on {id} where you left off"),
+        (true, None) => "do not run drtasks wait: the host bridge listens for you; work arrives as a message in this thread that starts with the delivery marker".to_string(),
+        (false, Some(id)) => format!("run in the background: drtasks hold {id} --name {name}   then continue the work on {id} where you left off"),
+        (false, None) => format!("run in the background: drtasks wait --name {name}"),
+    }
+}
+
+#[cfg(test)]
+mod register_next_tests {
+    use super::register_next;
+
+    #[test]
+    fn a_codex_session_is_told_not_to_run_wait_or_hold_and_a_claude_session_keeps_its_next_step() {
+        assert_eq!(register_next("dev-1", false, None), "run in the background: drtasks wait --name dev-1");
+        assert!(register_next("dev-1", false, Some("T-5")).starts_with("run in the background: drtasks hold T-5 --name dev-1"));
+        let idle = register_next("codex-1", true, None);
+        assert!(idle.starts_with("do not run drtasks wait") && idle.contains("bridge"), "{idle}");
+        let busy = register_next("codex-1", true, Some("T-5"));
+        assert!(busy.starts_with("do not run drtasks hold") && busy.contains("T-5"), "{busy}");
+    }
+}
+
 fn from_client(e: Error, fallback: String) -> CliError {
     let next = match &e {
         Error::Unreachable(_) => SERVER_HINT.to_string(),
@@ -1258,6 +1291,8 @@ fn run(cmd: Cmd) -> CliResult<()> {
             provider,
         } => {
             let project = resolve_project(project)?;
+            // the Codex thread: --codex-thread, else the one Codex sets in the shell of its agent (T-113)
+            let codex_thread = codex::thread_for_register(codex_thread.as_deref(), None, std::env::var(codex::THREAD_ENV).ok().as_deref());
             // the readable name: --display, else the Claude Code session title, else the session name
             let from_title = if display.is_none() {
                 title::reader_from_env().and_then(|mut r| r.current())
@@ -1359,22 +1394,13 @@ fn run(cmd: Cmd) -> CliResult<()> {
             match working {
                 Some(t) => {
                     outln!();
-                    outln!(
-                        "{}",
-                        next(&format!(
-                            "run in the background: drtasks hold {} --name {name}   then continue the work on {} where you left off",
-                            t.id, t.id
-                        ))
-                    );
+                    outln!("{}", next(&register_next(name, codex_thread.is_some(), Some(&t.id))));
                 }
                 None => {
                     if !held.is_empty() {
                         outln!();
                     }
-                    outln!(
-                        "{}",
-                        next(&format!("run in the background: drtasks wait --name {name}"))
-                    );
+                    outln!("{}", next(&register_next(name, codex_thread.is_some(), None)));
                 }
             }
         }
@@ -1450,7 +1476,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
                         backoff.contact();
                         let task = v.get("task").is_some_and(|t| !t.is_null());
                         let notes = v["notes"].as_array().is_some_and(|a| !a.is_empty());
-                        if task || notes || v.get("continuation").is_some() {
+                        // the session left drtasks (T-112): this wait ends with that answer, it is not repeated
+                        let left = v.get("deregistered") == Some(&Value::Bool(true));
+                        if task || notes || left || v.get("continuation").is_some() {
                             warm::mark_work(&name); // work arrived: the idle time starts again
                             break Ok(v);
                         }
@@ -1467,6 +1495,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 }
             };
             match answered {
+                Ok(v) if v.get("deregistered") == Some(&Value::Bool(true)) => {
+                    outln!("{name} has left drtasks (deregistered): this wait is over");
+                    outln!("{}", next(&format!("to join again: drtasks register --role <role> --name {name}")));
+                }
                 // notes that were sent while the session had no connection come before any task
                 Ok(v) if print_notes(&v) && v.get("task").map_or(true, Value::is_null) && v.get("continuation").is_none() => {
                     outln!("{}", next(&format!("{NOTE_ADVICE}, then run in the background: drtasks wait --name {name}")));
@@ -1575,6 +1607,43 @@ fn run(cmd: Cmd) -> CliResult<()> {
             outln!(
                 "{}",
                 next(&format!("run in the background: drtasks wait --name {name}"))
+            );
+        }
+        Cmd::Deregister { name } => {
+            let key = config::session_key();
+            // the bridge state first (T-112): a Codex session the bridge looks after is no longer checked from its next
+            // pass, and nothing more is queued into its thread. A bridge that is not running is no reason to fail.
+            let bridge_note = match bridge::default_state_path() {
+                None => "the bridge state has no path (HOME is not set), so there is nothing to remove".to_string(),
+                Some(path) => match bridge::forget(&path, &name) {
+                    Ok(true) => format!("removed from {}: the bridge stops checking its Codex thread at its next pass", path.display()),
+                    Ok(false) => "not in the bridge state: no Codex thread was checked for it".to_string(),
+                    Err(e) => {
+                        eprintln!("warning: {e}");
+                        "the bridge state could not be changed (see the warning above)".to_string()
+                    }
+                },
+            };
+            let v = c
+                .post(&format!("/api/sessions/{name}/deregister"), json!({"session_key": key}))
+                .map_err(|e| from_client_for(e, "check the session with: drtasks sessions".to_string(), &name))?;
+            let role = v["role"].as_str().unwrap_or("<role>").to_string();
+            let project = v["project"].as_str().unwrap_or("<project>").to_string();
+            let released: Vec<String> = ["released", "released_reviews"]
+                .iter()
+                .flat_map(|k| v[*k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)))
+                .collect();
+            outln!("deregistered {name}: the session left drtasks");
+            if released.is_empty() {
+                outln!("nothing was held");
+            } else {
+                outln!("gave back to the queue: {}", released.join(", "));
+            }
+            outln!("codex thread: {}", if v["codex_thread_cleared"] == Value::Bool(true) { "cleared" } else { "none" });
+            outln!("bridge: {bridge_note}");
+            outln!(
+                "{}",
+                next(&format!("to join again: drtasks register --role {role} --project {project} --name {name}"))
             );
         }
         Cmd::Release { id, name } => {

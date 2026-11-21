@@ -89,6 +89,30 @@ impl BridgeState {
         std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
+    /// Removes the Codex session `name` (T-112): the bridge stops checking its thread, and its deliveries go with it.
+    /// Whether it was there.
+    pub fn forget(&mut self, name: &str) -> bool {
+        let before = self.agents.len();
+        self.agents.retain(|a| a.name != name);
+        before != self.agents.len()
+    }
+
+    /// The state to write after a pass (T-112): the agents of `fresh` (the file as it is now), each with what the
+    /// pass did for it (its deliveries and the marks of what was delivered) when its thread is still the same. An
+    /// agent that `fresh` lacks was removed meanwhile by `deregister` and is not written back; one that `fresh`
+    /// has and `self` lacks was registered meanwhile and is kept.
+    pub fn merged_onto(&self, fresh: &BridgeState) -> BridgeState {
+        let agents = fresh
+            .agents
+            .iter()
+            .map(|f| match self.agents.iter().find(|a| a.name == f.name) {
+                Some(mine) if mine.thread == f.thread => Agent { deliveries: mine.deliveries.clone(), delivered: mine.delivered.clone(), ..f.clone() },
+                _ => f.clone(),
+            })
+            .collect();
+        BridgeState { agents }
+    }
+
     /// Adds the agent, or replaces the entry of the same name. A delivery in progress is kept when the
     /// thread stays the same (registering again must not lose a message that may be in the thread).
     pub fn remember(&mut self, agent: Agent) {
@@ -111,6 +135,27 @@ pub fn default_state_path() -> Option<PathBuf> {
     }
     let home = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty())?;
     Some(PathBuf::from(home).join(".config/drtasks/bridge.json"))
+}
+
+/// Removes the Codex session `name` from the state file (T-112), so the bridge stops checking its thread at its next
+/// pass. Whether it was there. A missing file has nothing to remove (false, and no file is made); a damaged one is
+/// an error that names it, and is left as it is.
+pub fn forget(path: &Path, name: &str) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut state = BridgeState::load(path)?;
+    let removed = state.forget(name);
+    if removed {
+        state.save(path)?;
+    }
+    Ok(removed)
+}
+
+/// Whether the bridge may deliver work into the thread of `name` (T-112): it is in the state file with a thread. A
+/// session that deregistered is not in it, and one that registered again is.
+pub fn delivering(state: &BridgeState, name: &str) -> bool {
+    state.agents.iter().any(|a| a.name == name && !a.thread.is_empty())
 }
 
 /// Records a Codex session in the state file: `register --codex-thread` does this.
@@ -284,6 +329,9 @@ impl WorkSource for HttpWork {
     /// is a delivery of its own (its text is what `drtasks wait` prints for it).
     fn next_work(&mut self, name: &str) -> Result<Vec<Work>, String> {
         let v = self.client.wait(name, None, Some(WAIT_WINDOW_SECS), None).map_err(|e| e.to_string())?;
+        if v.get("deregistered") == Some(&serde_json::Value::Bool(true)) {
+            return Err(LEFT_BY_SERVER.to_string());
+        }
         let mut works: Vec<Work> = v["notes"]
             .as_array()
             .into_iter()
@@ -361,10 +409,22 @@ impl Waits for ThreadWaits {
 
     fn arrived(&mut self) -> Vec<Arrival> {
         let mut out = Vec::new();
-        for w in self.waits.values() {
-            while let Ok(a) = w.rx.try_recv() {
-                out.push(a);
+        let mut ended = Vec::new();
+        for (name, w) in &self.waits {
+            loop {
+                match w.rx.try_recv() {
+                    Ok(a) => out.push(a),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    // the thread ended (its session left): the next sync starts a wait again only for a listed agent
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        ended.push(name.clone());
+                        break;
+                    }
+                }
             }
+        }
+        for name in ended {
+            self.waits.remove(&name);
         }
         out
     }
@@ -375,6 +435,9 @@ use std::sync::atomic::Ordering;
 /// The window of one wait of the bridge: short, so that a wait that must end (an agent removed, the bridge
 /// stopped) ends within it, and the server sees the agent listening again at once after each window.
 const WAIT_WINDOW_SECS: u64 = 30;
+
+/// The error of a wait whose session deregistered (T-112): its wait ends and is not repeated.
+pub const LEFT_BY_SERVER: &str = "the session left drtasks (deregistered)";
 
 /// How long a failed wait waits before it is tried again.
 const WAIT_RETRY: Duration = Duration::from_secs(2);
@@ -395,6 +458,8 @@ fn wait_loop(
             continue;
         }
         match source.next_work(&name) {
+            // the session left drtasks: no wait is repeated for it (the thread ends, and so does its channel)
+            Err(e) if e == LEFT_BY_SERVER => break,
             Ok(works) if works.is_empty() => {} // the server's window ended with nothing: wait again at once
             Ok(works) => {
                 free.store(false, Ordering::SeqCst);
@@ -747,7 +812,10 @@ pub fn run(
                 .collect();
             server.sync_holds(&wanted);
         }
-        // the work the long waits brought: each part is queued as a delivery of its own, in order
+        // the work the long waits brought: each part is queued as a delivery of its own, in order. The file is read
+        // again first: an agent that `deregister` removed meanwhile gets nothing queued (T-112).
+        let fresh = BridgeState::load(state_path)?;
+        state = state.merged_onto(&fresh);
         for arrival in server.arrived() {
             match arrival {
                 Arrival::Work(name, works) => match state.agents.iter_mut().find(|a| a.name == name) {
@@ -785,7 +853,9 @@ pub fn run(
         };
         server.sync(&free);
         if queue_ok {
-            for agent in state.agents.iter_mut().filter(|a| report.reported.contains(&a.name)) {
+            let fresh = BridgeState::load(state_path)?;
+            state = state.merged_onto(&fresh);
+            for agent in state.agents.iter_mut().filter(|a| report.reported.contains(&a.name) && delivering(&fresh, &a.name)) {
                 deliver(agent, now(), codex, server, settings, say);
             }
             state.save(state_path)?;
@@ -1510,5 +1580,112 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one wait for one delivery");
         assert!(waits.arrived().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    //! T-112: a session that deregisters leaves the bridge state, the bridge writes nothing back for it, delivers
+    //! nothing to it, and its wait ends. Plain functions and a temporary state file; never the real one.
+    use super::*;
+
+    fn agent(name: &str, thread: &str) -> Agent {
+        Agent { name: name.into(), project: "p1".into(), thread: thread.into(), deliveries: Vec::new(), delivered: Vec::new() }
+    }
+
+    fn temp_state(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("drtasks-bridge-leave-{tag}-{}-{nanos}.json", std::process::id()))
+    }
+
+    #[test]
+    fn forget_removes_only_that_session_and_says_whether_it_was_there() {
+        let path = temp_state("forget");
+        BridgeState { agents: vec![agent("codex-1", "thr-1"), agent("codex-2", "thr-2")] }.save(&path).unwrap();
+        assert_eq!(forget(&path, "codex-1"), Ok(true));
+        let left = BridgeState::load(&path).unwrap();
+        assert_eq!(left.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["codex-2"]);
+        assert_eq!(forget(&path, "codex-1"), Ok(false), "a second forget is not an error");
+        assert_eq!(forget(&path, "nobody"), Ok(false));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn forget_without_a_state_file_has_nothing_to_remove_and_makes_no_file() {
+        let path = temp_state("missing");
+        assert_eq!(forget(&path, "codex-1"), Ok(false));
+        assert!(!path.exists(), "no file is made");
+    }
+
+    #[test]
+    fn forget_of_a_damaged_file_is_an_error_that_names_it_and_leaves_it_as_it_is() {
+        let path = temp_state("damaged");
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = forget(&path, "codex-1").unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_pass_writes_back_neither_a_session_that_deregistered_meanwhile_nor_drops_one_registered_meanwhile() {
+        // what the pass had in memory: codex-1 with a delivery, codex-2 whose thread changed since
+        let mut mine = agent("codex-1", "thr-1");
+        mine.delivered.push("T-1".into());
+        let mut moved = agent("codex-2", "old");
+        moved.delivered.push("T-2".into());
+        let memory = BridgeState { agents: vec![mine, moved] };
+        // the file now: codex-1 has deregistered (gone), codex-2 has a new thread, codex-3 registered meanwhile
+        let fresh = BridgeState { agents: vec![agent("codex-2", "new"), agent("codex-3", "thr-3")] };
+        let merged = memory.merged_onto(&fresh);
+        assert_eq!(merged.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["codex-2", "codex-3"]);
+        assert!(merged.agents[0].delivered.is_empty(), "a changed thread keeps no delivery of the old one");
+        assert_eq!(merged.agents[0].thread, "new");
+        let same = BridgeState { agents: vec![agent("codex-1", "thr-1")] }.merged_onto(&BridgeState { agents: vec![agent("codex-1", "thr-1")] });
+        assert_eq!(same.agents.len(), 1);
+    }
+
+    #[test]
+    fn a_pass_keeps_the_deliveries_of_a_session_whose_thread_is_the_same() {
+        let mut mine = agent("codex-1", "thr-1");
+        mine.delivered.push("T-1".into());
+        let memory = BridgeState { agents: vec![mine.clone()] };
+        let fresh = BridgeState { agents: vec![agent("codex-1", "thr-1")] };
+        assert_eq!(memory.merged_onto(&fresh).agents[0].delivered, vec!["T-1".to_string()]);
+    }
+
+    /// Delivery is decided from the state file: registered with a thread (yes), deregistered (no, it is removed),
+    /// registered again (yes), and an empty thread never (T-112).
+    #[test]
+    fn work_is_delivered_only_while_the_session_is_registered_with_a_thread() {
+        let mut state = BridgeState { agents: vec![agent("codex-1", "thr-1")] };
+        assert!(delivering(&state, "codex-1"), "registered: delivered");
+        state.forget("codex-1");
+        assert!(!delivering(&state, "codex-1"), "deregistered: nothing is delivered");
+        state.remember(agent("codex-1", "thr-1"));
+        assert!(delivering(&state, "codex-1"), "registered again: delivered again");
+        assert!(!delivering(&BridgeState { agents: vec![agent("codex-1", "")] }, "codex-1"));
+    }
+
+    /// The wait of a session that left ends after its answer and is not repeated: one call, no delivery, and its
+    /// channel ends (the thread is gone).
+    #[test]
+    fn a_wait_for_a_session_that_left_ends_and_is_not_repeated() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        struct Left(Arc<AtomicUsize>);
+        impl WorkSource for Left {
+            fn next_work(&mut self, _name: &str) -> Result<Vec<Work>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(LEFT_BY_SERVER.to_string())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let make: Arc<dyn Fn() -> Box<dyn WorkSource> + Send + Sync> = Arc::new(move || Box::new(Left(c.clone())));
+        let (tx, rx) = mpsc::channel();
+        wait_loop("codex-1".into(), make, tx, Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the wait is not repeated");
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "nothing is delivered and the thread is gone");
     }
 }

@@ -74,8 +74,8 @@ async fn several_windows_come_in_one_call_and_two_sessions_with_one_label_share_
         "/api/accounts/work/limits",
         true,
         Some(json!({"provider": "anthropic", "windows": [
-            {"window": "5h", "used_percent": 10, "resets_at": "2026-11-20T18:00:00Z"},
-            {"window": "weekly", "used_percent": 55, "resets_at": "2026-11-25T00:00:00Z"}]})),
+            {"window": "5h", "used_percent": 10, "resets_at": "2099-11-20T18:00:00Z"},
+            {"window": "weekly", "used_percent": 55, "resets_at": "2099-11-25T00:00:00Z"}]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");

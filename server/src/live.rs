@@ -76,6 +76,9 @@ pub struct LiveSessions {
     pings: Mutex<HashSet<(String, String)>>,
     /// Told (debounced) whenever a connection opens or closes: the UI change stream.
     listener: Mutex<Option<Arc<Debounce>>>,
+    /// The sessions that deregistered (T-112) and have not registered again: their waits end with
+    /// `deregistered` and they take no work.
+    left: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +132,21 @@ impl LiveSessions {
         if let Some(d) = listener {
             d.poke();
         }
+    }
+
+    /// `name` left drtasks on purpose (`deregister`): its waits end, and it takes no work until it registers again.
+    pub fn leave(&self, name: &str) {
+        lock(&self.left).insert(name.to_string());
+    }
+
+    /// Whether `name` left drtasks and has not registered again since.
+    pub fn has_left(&self, name: &str) -> bool {
+        lock(&self.left).contains(name)
+    }
+
+    /// `name` registered again: it may wait and take work again.
+    pub fn rejoin(&self, name: &str) {
+        lock(&self.left).remove(name);
     }
 
     /// A `wait` request of `name` is open while the guard lives.
@@ -195,5 +213,26 @@ impl Drop for ConnectionGuard {
             }
         }
         self.live.announce();
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::LiveSessions;
+
+    /// A session that left stays left until it registers again; leaving twice and rejoining an unknown
+    /// session are not errors (T-112).
+    #[test]
+    fn leaving_is_kept_until_the_session_registers_again_and_is_idempotent() {
+        let live = LiveSessions::default();
+        assert!(!live.has_left("dev-1"));
+        live.leave("dev-1");
+        live.leave("dev-1");
+        assert!(live.has_left("dev-1"));
+        assert!(!live.has_left("dev-2"), "only the session that left");
+        live.rejoin("dev-1");
+        assert!(!live.has_left("dev-1"), "registering again clears it");
+        live.rejoin("never-left");
+        assert!(!live.has_left("never-left"));
     }
 }

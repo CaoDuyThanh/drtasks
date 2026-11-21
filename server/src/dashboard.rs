@@ -155,6 +155,7 @@ fn attention(items: &[&Task], now: &str) -> Value {
 fn agents(input: &Input, items: &[&Task]) -> Value {
     let mut out: Vec<Value> = Vec::new();
     for s in input.sessions.iter().filter(|s| input.project.map_or(true, |p| s.project == p)) {
+        let connected = |s: &Session| crate::waiting::shows_open(s.codex_thread.is_some(), s.codex_reachable, input.connected.contains(&s.name));
         let holds: Vec<&&Task> = items
             .iter()
             .filter(|t| {
@@ -168,7 +169,7 @@ fn agents(input: &Input, items: &[&Task]) -> Value {
             "stalled"
         } else if !holds.is_empty() {
             "busy"
-        } else if input.connected.contains(&s.name) {
+        } else if connected(s) {
             "listening"
         } else {
             "offline"
@@ -179,7 +180,7 @@ fn agents(input: &Input, items: &[&Task]) -> Value {
             "role": s.role,
             "project": s.project,
             "state": state,
-            "connected": input.connected.contains(&s.name),
+            "connected": connected(s),
             "limited_until": s.limited_until,
             "holds": holds.iter().map(|t| json!({ "id": t.id, "title": t.title, "status": t.status })).collect::<Vec<_>>(),
             // the provider logo of the row: the account's provider, else Codex for a Codex thread (T-104)
