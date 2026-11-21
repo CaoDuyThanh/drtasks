@@ -124,7 +124,7 @@ describe("the detail", () => {
 });
 
 describe("the backlog column", () => {
-  async function backlog(path = "/", tasks = items()) {
+  async function backlog(path = "/backlog", tasks = items()) {
     mockBackend({ tasks });
     const view = renderWithApp(<Backlog />, path);
     await screen.findByRole("treegrid");
@@ -174,7 +174,7 @@ describe("the backlog column", () => {
   });
 
   it("a hostile value is plain text", async () => {
-    const { container } = await backlog("/", [task("T-1", { title: "Hostile", issue: "javascript:alert(1)", issue_label: "javascript:alert(1)" })]);
+    const { container } = await backlog("/backlog", [task("T-1", { title: "Hostile", issue: "javascript:alert(1)", issue_label: "javascript:alert(1)" })]);
     await showIssueColumn();
     expect(container.querySelector("a[href^='javascript']")).toBeNull();
     expect(within(row("Hostile")).getByText("javascript:alert(1)")).toBeInTheDocument();
@@ -185,7 +185,7 @@ describe("the backlog column", () => {
     await showIssueColumn();
     const order = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelector("td")!.textContent);
     await userEvent.click(within(screen.getByRole("columnheader", { name: "Issue" })).getByRole("button"));
-    expect(url()).toBe("/?sort=issue");
+    expect(url()).toBe("/backlog?sort=issue");
     expect(order()).toEqual(["T-1", "T-2", "T-3"]); // "acme/widgets#123" before "PROJ-7" (case-insensitive), none last
     await userEvent.click(within(screen.getByRole("columnheader", { name: "Issue" })).getByRole("button"));
     expect(order()).toEqual(["T-2", "T-1", "T-3"]); // descending: PROJ-7 first, acme/widgets#123 second, the empty one still last
@@ -195,29 +195,29 @@ describe("the backlog column", () => {
 describe("the Issue filter", () => {
   it("is a select next to the other filters: has an issue, has none, kept in the URL", async () => {
     mockBackend({ tasks: items() });
-    renderWithApp(<Backlog />, "/");
+    renderWithApp(<Backlog />, "/backlog");
     await screen.findByRole("treegrid");
     const select = screen.getByLabelText("Issue") as HTMLSelectElement;
     expect([...select.options].map((o) => o.textContent)).toEqual(["All", "Has an issue", "Has none"]);
     const titles = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelectorAll("td")[2].textContent);
     await userEvent.selectOptions(select, "Has an issue");
-    expect(url()).toBe("/?issue=has");
+    expect(url()).toBe("/backlog?issue=has");
     expect(titles()).toEqual(["Has a GitHub issue", "Has a Jira ticket"]);
     await userEvent.selectOptions(select, "Has none");
-    expect(url()).toBe("/?issue=none");
+    expect(url()).toBe("/backlog?issue=none");
     expect(titles()).toEqual(["Has none"]);
     await userEvent.selectOptions(select, "All");
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
     expect(titles()).toHaveLength(3);
   });
 
   it("is read from the URL (an unknown value is ignored) and cleared by Clear filters", async () => {
     mockBackend({ tasks: items() });
-    renderWithApp(<Backlog />, "/?issue=has");
+    renderWithApp(<Backlog />, "/backlog?issue=has");
     await screen.findByRole("treegrid");
     expect((screen.getByLabelText("Issue") as HTMLSelectElement).value).toBe("has");
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
     expect(parseFilters(new URLSearchParams("issue=banana")).issue).toBe("");
   });
 

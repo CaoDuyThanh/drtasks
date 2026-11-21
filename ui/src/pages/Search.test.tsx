@@ -46,13 +46,13 @@ describe("the Backlog", () => {
   const shownTitles = () => within(screen.getByRole("treegrid")).queryAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelectorAll("td")[2].textContent);
 
   it("finds an item by a word in its description or acceptance criteria, which the title search could not", async () => {
-    await backlog("/?q=zebra");
+    await backlog("/backlog?q=zebra");
     await waitFor(() => expect(shownTitles().some((t) => t?.includes("Other thing"))).toBe(true));
     expect(shownTitles().filter((t) => t?.includes("Plan the migration"))).toHaveLength(0);
   });
 
   it("says which field matched, with the excerpt, as plain text", async () => {
-    await backlog("/?q=zebra");
+    await backlog("/backlog?q=zebra");
     const line = await screen.findByTestId("search-match");
     expect(line).toHaveTextContent("Matched in acceptance criteria");
     expect(line).toHaveTextContent("1. check the [zebra] stripes");
@@ -60,13 +60,13 @@ describe("the Backlog", () => {
   });
 
   it("shows nothing extra for a match in the title: the title is right there", async () => {
-    await backlog("/?q=migration");
+    await backlog("/backlog?q=migration");
     await waitFor(() => expect(shownTitles()).toHaveLength(1));
     expect(screen.queryByTestId("search-match")).not.toBeInTheDocument();
   });
 
   it("asks the read-only search route with the text, cancelled items included (the page hides them itself) and the biggest limit", async () => {
-    const backend = await backlog("/?q=database");
+    const backend = await backlog("/backlog?q=database");
     await waitFor(() => expect(backend.calls.some((c) => c.startsWith("/ui/api/search"))).toBe(true));
     const call = backend.calls.find((c) => c.startsWith("/ui/api/search"))!;
     const params = new URLSearchParams(call.split("?")[1]);
@@ -77,21 +77,21 @@ describe("the Backlog", () => {
   });
 
   it("makes no request when there is nothing to search for", async () => {
-    const backend = await backlog("/");
+    const backend = await backlog("/backlog");
     await new Promise((r) => setTimeout(r, 400));
     expect(backend.calls.filter((c) => c.startsWith("/ui/api/search"))).toHaveLength(0);
   });
 
   it("typing searches after a short pause, and the URL keeps the search", async () => {
-    const backend = await backlog("/");
+    const backend = await backlog("/backlog");
     await userEvent.type(box(), "zebra");
-    expect(url()).toBe("/?q=zebra");
+    expect(url()).toBe("/backlog?q=zebra");
     await waitFor(() => expect(backend.calls.filter((c) => c.startsWith("/ui/api/search"))).toHaveLength(1)); // one request for the word, not one per letter
     await screen.findByTestId("search-match");
   });
 
   it("keeps showing title matches while the answer is on its way, and when the search fails", async () => {
-    await backlog("/?q=migration", { search: "error" });
+    await backlog("/backlog?q=migration", { search: "error" });
     await waitFor(() => expect(shownTitles()).toEqual(expect.arrayContaining([expect.stringContaining("Plan the migration")])));
     expect(shownTitles().filter((t) => t?.includes("Other thing"))).toHaveLength(0);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -105,24 +105,24 @@ describe("the Backlog", () => {
       partial: false,
       hits: [{ id: "T-3", kind: "task", status: "todo", title: "Other thing", project: "drtasks", field: "title", excerpt: "[Other] thing", score: -1 }],
     };
-    await backlog("/?q=other", { search: () => result });
+    await backlog("/backlog?q=other", { search: () => result });
     expect(await screen.findByText(/best 200 of 350/)).toBeInTheDocument();
   });
 
   it("a search is a filter like the others: Clear filters empties it", async () => {
-    await backlog("/?q=zebra&kind=task");
+    await backlog("/backlog?q=zebra&kind=task");
     await userEvent.click(await screen.findByRole("button", { name: "Clear filters" }));
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
     expect(box().value).toBe("");
   });
 
   it("the search box is labelled for what it does", async () => {
-    await backlog("/");
+    await backlog("/backlog");
     expect(box()).toHaveAttribute("placeholder", expect.stringMatching(/text/i));
   });
 
   it("a live refresh asks the search again", async () => {
-    const backend = await backlog("/?q=zebra");
+    const backend = await backlog("/backlog?q=zebra");
     await screen.findByTestId("search-match");
     act(() => {
       FakeEventSource.last.open();
@@ -137,7 +137,7 @@ describe("the Backlog", () => {
 describe("a hostile excerpt", () => {
   it("stays text: no script element, no javascript: link", async () => {
     mockBackend({ tasks: items() });
-    const { container } = renderWithApp(<Backlog />, "/?q=focus");
+    const { container } = renderWithApp(<Backlog />, "/backlog?q=focus");
     const line = await screen.findByTestId("search-match");
     expect(line).toHaveTextContent("<script>alert(1)</script>");
     expect(container.querySelector("script")).toBeNull();

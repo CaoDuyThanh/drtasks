@@ -36,6 +36,14 @@ describe("ProviderLogo", () => {
     expect(logo).toHaveAttribute("data-logo", "neutral");
     expect(within(logo).getByText("mistral")).toBeInTheDocument();
   });
+
+  it("shows an accessible question mark when the provider is unknown", () => {
+    render(<ProviderLogo provider={null} />);
+    const logo = screen.getByTestId("provider-logo");
+    expect(logo).toHaveAttribute("data-logo", "unknown");
+    expect(within(logo).getByText("provider unknown")).toBeVisible();
+    expect(within(logo).getByRole("img", { name: "provider unknown" }).tagName.toLowerCase()).toBe("svg");
+  });
 });
 
 describe("AccountsStrip", () => {
@@ -61,9 +69,14 @@ describe("SessionCard", () => {
     expect(within(screen.getByTestId("session-dev-2")).getByTestId("provider-logo")).toHaveAttribute("data-logo", "codex");
   });
 
-  it("a session with neither shows the Claude logo", () => {
+  it("a session with neither shows the unknown mark", () => {
     renderWithApp(<SessionCard session={session("dev-3")} tasksById={noTasks} heldSince={{}} pings={{}} />);
-    expect(within(screen.getByTestId("session-dev-3")).getByTestId("provider-logo")).toHaveAttribute("data-logo", "claude");
+    expect(within(screen.getByTestId("session-dev-3")).getByTestId("provider-logo")).toHaveAttribute("data-logo", "unknown");
+  });
+
+  it("uses a recognized model when no account or thread identifies a session", () => {
+    renderWithApp(<SessionCard session={session("dev-5", { model: "gpt-6.1-terra" })} tasksById={noTasks} heldSince={{}} pings={{}} />);
+    expect(within(screen.getByTestId("session-dev-5")).getByTestId("provider-logo")).toHaveAttribute("data-logo", "codex");
   });
 
   it("an unknown account provider shows the neutral mark with the provider's name", () => {

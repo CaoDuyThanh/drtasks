@@ -341,21 +341,21 @@ impl WorkSource for HttpWork {
         let Some(t) = v.get("task").filter(|t| t.is_object()) else { return Ok(works) };
         let task: drtasks_types::Task = serde_json::from_value(t.clone()).map_err(|e| format!("the server sent a task this CLI cannot read: {e}"))?;
         let continuation = v.get("continuation") == Some(&serde_json::Value::Bool(true));
-        let feedback = if !continuation && answer::is_review_of(&task, name) { self.implementer_feedback(&task.id) } else { String::new() };
-        let text = answer::work_text(&task, name, continuation, &feedback, &answer::current_branch(), &answer::current_folder());
+        let events = if continuation { Vec::new() } else { self.history(&task.id) };
+        let text = answer::work_text(&task, name, continuation, &events, &answer::current_branch(), &answer::current_folder());
         works.push(Work { task: task.id.clone(), ack: true, text });
         Ok(works)
     }
 }
 
 impl HttpWork {
-    /// What the implementer completed with, from the item's history (empty when it cannot be read).
-    fn implementer_feedback(&self, task: &str) -> String {
+    /// The item's history, for what a review shows and for an answer to a blocked question (empty when it cannot
+    /// be read: the text then has neither).
+    fn history(&self, task: &str) -> Vec<drtasks_types::TaskEvent> {
         self.client
             .get(&format!("/api/tasks/{task}"), &[])
             .ok()
-            .and_then(|v| v["events"].as_array().cloned())
-            .and_then(|events| events.iter().rev().find(|e| e["kind"] == "completed").and_then(|e| e["text"].as_str().map(String::from)))
+            .and_then(|v| serde_json::from_value(v["events"].clone()).ok())
             .unwrap_or_default()
     }
 }

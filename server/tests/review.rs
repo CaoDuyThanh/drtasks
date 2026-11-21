@@ -581,7 +581,7 @@ fn build_v5_file(path: &PathBuf) {
          INSERT INTO task_events (task_num, at, kind) VALUES (1,'2026-11-17T00:00:00.000Z','created'),(2,'2026-11-17T00:00:02.000Z','created'),(3,'2026-11-17T00:00:03.000Z','created');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 5).unwrap();
@@ -614,7 +614,7 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let n = db.create_task(work("new reviewed", Some("reviewer"))).unwrap();
         assert_eq!(n.id, "T-4");
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -631,6 +631,6 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.reviewer_role.as_deref(), Some("reviewer"));
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     cleanup(&path);
 }

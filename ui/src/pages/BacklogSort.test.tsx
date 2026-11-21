@@ -38,7 +38,7 @@ function items(): Task[] {
   ];
 }
 
-async function backlog(path = "/", tasks = items()) {
+async function backlog(path = "/backlog", tasks = items()) {
   const backend = mockBackend({ tasks });
   renderWithApp(<Backlog />, path);
   await screen.findByRole("treegrid");
@@ -63,7 +63,7 @@ describe("the headers", () => {
       expect(header(name)).toHaveAttribute("aria-sort", "none");
     }
     expect(rowIds()).toEqual(["T-1", "T-2", "T-3", "T-4", "T-5", "T-6", "T-7", "T-8", "T-9", "T-10", "T-11"]); // the creation order, as before
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
   });
 
   it("the columns the chooser can add are sortable too", async () => {
@@ -84,13 +84,13 @@ describe("clicking a header", () => {
     await backlog();
     await click("Points");
     expect(header("Points")).toHaveAttribute("aria-sort", "ascending");
-    expect(url()).toBe("/?sort=points");
+    expect(url()).toBe("/backlog?sort=points");
     await click("Points");
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
-    expect(url()).toBe("/?sort=points&dir=desc");
+    expect(url()).toBe("/backlog?sort=points&dir=desc");
     await click("Points");
     expect(header("Points")).toHaveAttribute("aria-sort", "none");
-    expect(url()).toBe("/"); // the default order writes nothing
+    expect(url()).toBe("/backlog"); // the default order writes nothing
     expect(rowIds()[0]).toBe("T-1");
   });
 
@@ -194,7 +194,7 @@ describe("the flat list", () => {
     await click("Points");
     await click("Points"); // descending
     await userEvent.click(screen.getByRole("checkbox", { name: "Flat list" }));
-    expect(url()).toBe("/?sort=points&dir=desc&flat=1");
+    expect(url()).toBe("/backlog?sort=points&dir=desc&flat=1");
     const ids = rowIds();
     expect(ids.slice(0, 4)).toEqual(["T-5", "T-9", "T-4", "T-11"]); // 9, 5, 3, 1 points
     expect(new Set(levels())).toEqual(new Set([1]));
@@ -207,18 +207,18 @@ describe("the flat list", () => {
   });
 
   it("can be switched off again, which brings the tree back", async () => {
-    await backlog("/?sort=points&flat=1");
+    await backlog("/backlog?sort=points&flat=1");
     await userEvent.click(screen.getByRole("checkbox", { name: "Flat list" }));
-    expect(url()).toBe("/?sort=points");
+    expect(url()).toBe("/backlog?sort=points");
     expect(new Set(levels()).size).toBeGreaterThan(1);
   });
 
   it("is dropped with the sort", async () => {
-    await backlog("/?sort=points&flat=1");
+    await backlog("/backlog?sort=points&flat=1");
     await click("Points"); // asc -> desc
     expect(params().get("flat")).toBe("1");
     await click("Points"); // desc -> default
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
   });
 });
 
@@ -231,14 +231,14 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
   }
 
   it("the first page holds the first rows of the sorted order", async () => {
-    await backlog("/?sort=points&dir=desc&flat=1", many());
+    await backlog("/backlog?sort=points&dir=desc&flat=1", many());
     expect(screen.getByTestId("row-count")).toHaveTextContent("Rows 1 to 50 of 120");
     const pts = bodyRows().slice(0, 3).map((r) => r.querySelectorAll("td")[4].textContent);
     expect(pts[0]!.startsWith("50")).toBe(true);
   });
 
   it("a new sort, a new direction and the flat switch each return to page 1", async () => {
-    await backlog("/?page=3&sort=points", many());
+    await backlog("/backlog?page=3&sort=points", many());
     await click("Points");
     expect(params().get("page")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Next page" }));
@@ -251,7 +251,7 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
   });
 
   it("changing a filter returns to page 1 and keeps the sort", async () => {
-    await backlog("/?page=2&sort=points&dir=desc", many());
+    await backlog("/backlog?page=2&sort=points&dir=desc", many());
     await userEvent.selectOptions(screen.getByLabelText("Kind"), "task");
     expect(params().get("page")).toBeNull();
     expect(params().get("sort")).toBe("points");
@@ -259,7 +259,7 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
   });
 
   it("expanding and collapsing keeps the page and the sort", async () => {
-    await backlog("/?page=2&sort=title", many());
+    await backlog("/backlog?page=2&sort=title", many());
     expect(params().get("page")).toBe("2");
     expect(screen.getByTestId("row-count")).toHaveTextContent("Rows 51 to 100 of 120");
   });
@@ -267,28 +267,28 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
 
 describe("the sort in the URL", () => {
   it("a reload or a shared link keeps it", async () => {
-    await backlog("/?sort=points&dir=desc");
+    await backlog("/backlog?sort=points&dir=desc");
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
     expect(rowIds().indexOf("T-5")).toBeLessThan(rowIds().indexOf("T-4")); // 9 points before 3 within the story
-    expect(url()).toBe("/?sort=points&dir=desc");
+    expect(url()).toBe("/backlog?sort=points&dir=desc");
   });
 
   it.each([
-    ["an unknown column", "/?sort=banana"],
-    ["an invalid direction", "/?sort=points&dir=sideways"],
-    ["flat without a sort", "/?flat=1"],
-    ["a direction without a sort", "/?dir=desc"],
-    ["nothing useful", "/?sort=&dir=&flat="],
+    ["an unknown column", "/backlog?sort=banana"],
+    ["an invalid direction", "/backlog?sort=points&dir=sideways"],
+    ["flat without a sort", "/backlog?flat=1"],
+    ["a direction without a sort", "/backlog?dir=desc"],
+    ["nothing useful", "/backlog?sort=&dir=&flat="],
   ])("falls back to the default order for %s, without an error", async (_name, start) => {
     await backlog(start);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(rowIds()[0]).toBe("T-1");
     for (const name of ["Points", "Title"]) expect(header(name)).toHaveAttribute("aria-sort", "none");
-    await waitFor(() => expect(url()).toBe("/")); // the address is corrected
+    await waitFor(() => expect(url()).toBe("/backlog")); // the address is corrected
   });
 
   it("keeps the other parameters (a filter, the open drawer) when the sort changes", async () => {
-    await backlog("/?task=T-5&kind=task");
+    await backlog("/backlog?task=T-5&kind=task");
     await click("Points");
     expect(params().get("task")).toBe("T-5");
     expect(params().get("kind")).toBe("task");
@@ -305,36 +305,36 @@ describe("the sort in the URL", () => {
 
 describe("the column chooser and the clear button", () => {
   it("hiding the sorted column clears the sort", async () => {
-    await backlog("/?sort=points");
+    await backlog("/backlog?sort=points");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
     await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("checkbox", { name: "Points" }));
-    await waitFor(() => expect(url()).toBe("/"));
+    await waitFor(() => expect(url()).toBe("/backlog"));
     expect(rowIds()[0]).toBe("T-1");
   });
 
   it("a stored choice that hides the sorted column clears the sort too", async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ visible: ["id", "title", "status"] }));
-    await backlog("/?sort=points");
-    await waitFor(() => expect(url()).toBe("/"));
+    await backlog("/backlog?sort=points");
+    await waitFor(() => expect(url()).toBe("/backlog"));
   });
 
   it("Reset to default does not touch the sort (the columns it brings back do not change it)", async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ visible: ["id", "title", "points", "branch"] }));
-    await backlog("/?sort=points&dir=desc");
+    await backlog("/backlog?sort=points&dir=desc");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
     await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("button", { name: "Reset to default" }));
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
-    expect(url()).toBe("/?sort=points&dir=desc");
+    expect(url()).toBe("/backlog?sort=points&dir=desc");
   });
 
   it("Clear filters clears the sort too", async () => {
-    await backlog("/?kind=task&sort=points&dir=desc&page=1");
+    await backlog("/backlog?kind=task&sort=points&dir=desc&page=1");
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
   });
 
   it("a filter that is only emptied by hand (the search box) does not clear the sort", async () => {
-    await backlog("/?q=ni&sort=points");
+    await backlog("/backlog?q=ni&sort=points");
     await userEvent.clear(screen.getByLabelText("Search"));
     expect(params().get("sort")).toBe("points");
   });
@@ -342,7 +342,7 @@ describe("the column chooser and the clear button", () => {
 
 describe("a live update", () => {
   it("never changes the sort or the page", async () => {
-    const backend = await backlog("/?sort=points&dir=desc");
+    const backend = await backlog("/backlog?sort=points&dir=desc");
     act(() => {
       FakeEventSource.last.open();
       FakeEventSource.last.emit("hello", "0");
@@ -350,7 +350,7 @@ describe("a live update", () => {
     backend.tasks = [...items(), task("T-20", { parent: "T-3", title: "New arrival", points: 7 })];
     act(() => FakeEventSource.last.emit("change", "1"));
     await screen.findByText("New arrival");
-    expect(url()).toBe("/?sort=points&dir=desc");
+    expect(url()).toBe("/backlog?sort=points&dir=desc");
     // the new item is where the sort puts it: 9, 7, 3 within the story
     const ids = rowIds();
     expect(ids.indexOf("T-5")).toBeLessThan(ids.indexOf("T-20"));
@@ -376,14 +376,14 @@ describe("the Sort by select (for the stacked layout of a phone)", () => {
   it("sorts, follows the headers, and goes back to the default order", async () => {
     await backlog();
     await userEvent.selectOptions(select(), "Points, descending");
-    expect(url()).toBe("/?sort=points&dir=desc");
+    expect(url()).toBe("/backlog?sort=points&dir=desc");
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
     await click("Points"); // header: desc -> default
     expect(select().value).toBe("");
     await userEvent.selectOptions(select(), "Title, ascending");
     expect(select().value).toBe("title:asc");
     await userEvent.selectOptions(select(), "Default order");
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
   });
 
   it("announces the change like the headers do", async () => {

@@ -1,4 +1,5 @@
 import type { Task } from "@/lib/api";
+import { matchesDateRange, type RangePreset, type ResolvedDateRange } from "@/lib/dateRange";
 
 /** The backlog filters. They live in the URL query string, so a view can be shared. */
 export interface Filters {
@@ -18,9 +19,13 @@ export interface Filters {
    * option rather than a filter: it does not narrow anything and is not "a filter that is set".
    */
   cancelled: boolean;
+  /** Reporting period for summary and work views. */
+  range: RangePreset;
+  rangeFrom: string;
+  rangeTo: string;
 }
 
-export const EMPTY_FILTERS: Filters = { project: "", status: "", kind: "", role: "", agent: "", issue: "", tags: [], q: "", cancelled: false };
+export const EMPTY_FILTERS: Filters = { project: "", status: "", kind: "", role: "", agent: "", issue: "", tags: [], q: "", cancelled: false, range: "all", rangeFrom: "", rangeTo: "" };
 
 const SINGLE = ["project", "status", "kind", "role", "agent"] as const;
 
@@ -31,6 +36,10 @@ export function parseFilters(params: URLSearchParams): Filters {
   f.tags = [...new Set(params.getAll("tag").filter((t) => t !== ""))];
   f.q = params.get("q") ?? "";
   f.cancelled = params.get("cancelled") === "1";
+  const range = params.get("range");
+  f.range = range === "today" || range === "week" || range === "month" || range === "year" || range === "custom" ? range : "all";
+  f.rangeFrom = f.range === "custom" ? params.get("range_from") ?? "" : "";
+  f.rangeTo = f.range === "custom" ? params.get("range_to") ?? "" : "";
   const issue = params.get("issue");
   f.issue = issue === "has" || issue === "none" ? issue : "";
   return f;
@@ -44,11 +53,14 @@ export function filtersToParams(f: Filters): URLSearchParams {
   if (f.issue) params.set("issue", f.issue);
   if (f.q) params.set("q", f.q);
   if (f.cancelled) params.set("cancelled", "1");
+  if (f.range !== "all") params.set("range", f.range);
+  if (f.range === "custom" && f.rangeFrom) params.set("range_from", f.rangeFrom);
+  if (f.range === "custom" && f.rangeTo) params.set("range_to", f.rangeTo);
   return params;
 }
 
 export function hasFilters(f: Filters): boolean {
-  return SINGLE.some((k) => f[k] !== "") || f.issue !== "" || f.tags.length > 0 || f.q.trim() !== "";
+  return SINGLE.some((k) => f[k] !== "") || f.issue !== "" || f.tags.length > 0 || f.q.trim() !== "" || f.range !== "all" || !!f.rangeFrom || !!f.rangeTo;
 }
 
 /**
@@ -57,7 +69,8 @@ export function hasFilters(f: Filters): boolean {
  * shows them always. `hits`: the ids the server's text search found (see `useSearch`); the search
  * text is then matched against everything written about the item, not only the title.
  */
-export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: boolean; hits?: ReadonlyMap<string, unknown> | null } = {}): boolean {
+export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: boolean; hits?: ReadonlyMap<string, unknown> | null; dateRange?: ResolvedDateRange } = {}): boolean {
+  if (options.dateRange && !matchesDateRange(t, options.dateRange)) return false;
   if (options.hideCancelled && t.status === "cancelled" && !f.cancelled && f.status !== "cancelled") return false;
   if (f.project && t.project !== f.project) return false;
   if (f.status && t.status !== f.status) return false;
@@ -79,7 +92,7 @@ export function matchesFilters(t: Task, f: Filters, options: { hideCancelled?: b
 }
 
 /** Every query parameter that belongs to the filters (the rest of the query string is the view's own). */
-export const FILTER_KEYS = [...SINGLE, "issue", "tag", "q", "cancelled", "page"]; // `page`: a change of what is listed starts at page 1 again (`size` stays)
+export const FILTER_KEYS = [...SINGLE, "issue", "tag", "q", "cancelled", "page", "range", "range_from", "range_to"]; // `page`: a change of what is listed starts at page 1 again (`size` stays)
 
 /** `base` with its filter parameters replaced by `f`; other parameters (a board's lane, ...) stay. */
 export function withFilters(base: URLSearchParams, f: Filters): URLSearchParams {

@@ -42,6 +42,8 @@ export interface CardView {
   waiting: Waiting | null;
   /** The agent's last progress note starts with `BLOCKED`: it asked a question and waits for the answer (`drtasks note`). Text only, not a status. */
   waitingForAnswer: boolean;
+  /** The implementer handed the item in as blocked: its question is the feedback and it needs an answer (not a review). */
+  blockedQuestion: boolean;
 }
 
 /** One line of plain text: every run of white space (also line breaks) becomes one space; markdown is left as it is. */
@@ -71,5 +73,6 @@ export function cardView(t: Task): CardView {
     pausedUntil: WORKING.includes(t.status) ? (t.paused_until ?? null) : null,
     waiting: t.status === "todo" || t.status === "in_review" ? (t.waiting ?? null) : null,
     waitingForAnswer: REPORTING.includes(t.status) && /^\s*BLOCKED\b/.test(t.last_progress?.note ?? ""),
+    blockedQuestion: t.blocked === true && (t.status === "in_review" || t.status === "reviewing"),
   };
 }

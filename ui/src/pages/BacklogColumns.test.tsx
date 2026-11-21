@@ -45,7 +45,7 @@ function items() {
   ];
 }
 
-async function backlog(url = "/", tasks = items()) {
+async function backlog(url = "/backlog", tasks = items()) {
   mockBackend({ tasks });
   const view = renderWithApp(<Backlog />, url);
   await screen.findByRole("treegrid");
@@ -272,12 +272,12 @@ describe("remembered per browser", () => {
   });
 
   it("is a view preference, not a filter: not in the URL, and Clear filters leaves it alone", async () => {
-    await backlog("/?kind=task");
+    await backlog("/backlog?kind=task");
     await open();
     await userEvent.click(box("Branch"));
-    expect(screen.getByTestId("location").textContent).toBe("/?kind=task");
+    expect(screen.getByTestId("location").textContent).toBe("/backlog?kind=task");
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(screen.getByTestId("location").textContent).toBe("/");
+    expect(screen.getByTestId("location").textContent).toBe("/backlog");
     expect(headers()).toContain("Branch");
   });
 });
@@ -288,7 +288,7 @@ describe("with the other features of the table", () => {
       task("T-1", { kind: "epic", title: "E" }),
       ...Array.from({ length: 60 }, (_, i) => task(`T-${i + 2}`, { parent: "T-1", title: `Item ${i + 1}` })),
     ];
-    await backlog("/", many);
+    await backlog("/backlog", many);
     await open();
     for (const label of DEFAULTS.filter((l) => l !== "Title")) await userEvent.click(box(label));
     await userEvent.click(box("Created"));

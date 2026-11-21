@@ -58,7 +58,7 @@ function WorkByStatus({ counts, project }: { counts: DashboardData["status_count
           return (
             <li key={row.key}>
               <Link
-                to={{ pathname: "/", search }}
+                to={{ pathname: "/backlog", search }}
                 className="grid grid-cols-[minmax(7rem,auto)_1fr_2.5rem] items-center gap-3 rounded-md px-1 py-1 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="flex items-center gap-1.5">

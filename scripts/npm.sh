@@ -11,6 +11,7 @@ exec docker run --rm --init \
   --user "$(id -u):$(id -g)" \
   -v "$ROOT":/work \
   -w /work/ui \
+  -e TZ \
   -e HOME=/work/.npm-home \
   -e npm_config_cache=/work/.npm-home/cache \
   -e npm_config_update_notifier=false \

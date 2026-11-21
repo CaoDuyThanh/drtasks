@@ -10,6 +10,8 @@ const LABELS: Record<string, string> = {
   pin_dropped: "Pin dropped",
   completed: "Completed",
   rejected: "Rejected",
+  blocked: "Blocked: question",
+  answered: "Answered",
   approved: "Approved",
   released: "Released",
   cancelled: "Cancelled",

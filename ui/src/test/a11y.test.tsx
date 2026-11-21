@@ -108,14 +108,14 @@ beforeEach(() => {
 
 describe("accessibility (axe-core)", () => {
   it.each([
-    ["the backlog", "/", () => screen.findByRole("treegrid")],
-    ["the backlog with filters", "/?status=in_progress&tag=ui", () => screen.findByRole("treegrid")],
+    ["the backlog", "/backlog", () => screen.findByRole("treegrid")],
+    ["the backlog with filters", "/backlog?status=in_progress&tag=ui", () => screen.findByRole("treegrid")],
     ["the kanban board", "/kanban", () => screen.findAllByTestId("card-id")],
     ["the kanban board with swimlanes", "/kanban?lane=epic&empty=1", () => screen.findAllByTestId("card-id")],
     ["the task detail page", "/task/T-5", () => screen.findByTestId("detail-header")],
     ["the gantt chart", "/gantt", () => screen.findByRole("treegrid", { name: "Timeline" })],
     ["the gantt chart on the day zoom, filtered", "/gantt?zoom=day&status=in_progress", () => screen.findByRole("treegrid", { name: "Timeline" })],
-    ["the backlog with cancelled items", "/?status=cancelled", () => screen.findByRole("treegrid")],
+    ["the backlog with cancelled items", "/backlog?status=cancelled", () => screen.findByRole("treegrid")],
     ["the kanban board with the Cancelled column", "/kanban?cancelled=1", () => screen.findAllByTestId("card-id")],
     ["the gantt chart with cancelled items", "/gantt?cancelled=1", () => screen.findByRole("treegrid", { name: "Timeline" })],
     ["the detail of a cancelled item", "/task/T-30", () => screen.findByTestId("detail-header")],
@@ -125,7 +125,7 @@ describe("accessibility (axe-core)", () => {
     ["the sessions page", "/sessions", () => screen.findByRole("list", { name: "Sessions" })],
     ["the dashboard", "/dashboard", () => screen.findByRole("heading", { level: 2, name: "Work by status" })],
     ["the dashboard of one project", "/dashboard?project=drtasks", () => screen.findByRole("heading", { level: 2, name: "Work by status" })],
-    ["the task drawer over the backlog", "/?task=T-5", () => screen.findByRole("dialog")],
+    ["the task drawer over the backlog", "/backlog?task=T-5", () => screen.findByRole("dialog")],
   ])("%s has no accessibility violation", async (_name, url, ready) => {
     const { container } = renderWithApp(<AppRoutes />, url);
     await ready();
@@ -136,14 +136,14 @@ describe("accessibility (axe-core)", () => {
 
   it("the backlog with the Tokens column on has no accessibility violation", async () => {
     localStorage.setItem("drtasks.backlog.columns", JSON.stringify({ visible: ["id", "kind", "title", "status", "points", "tokens"] }));
-    const { container } = renderWithApp(<AppRoutes />, "/");
+    const { container } = renderWithApp(<AppRoutes />, "/backlog");
     await screen.findByRole("treegrid");
     await screen.findAllByTestId("tokens");
     expect(summary(await violations(container))).toEqual([]);
   });
 
   it.each([
-    ["the backlog", "/", "backlog-skeleton"],
+    ["the backlog", "/backlog", "backlog-skeleton"],
     ["the kanban board", "/kanban", "board-skeleton"],
     ["the gantt chart", "/gantt", "gantt-skeleton"],
     ["the sessions page", "/sessions", "sessions-skeleton"],
@@ -156,9 +156,9 @@ describe("accessibility (axe-core)", () => {
   });
 
   it.each([
-    ["the first page", "/"],
-    ["a middle page with another size", "/?page=2&size=25"],
-    ["the last page", "/?page=3"],
+    ["the first page", "/backlog"],
+    ["a middle page with another size", "/backlog?page=2&size=25"],
+    ["the last page", "/backlog?page=3"],
   ])("a paged backlog (%s) has no accessibility violation", async (_name, url) => {
     const many = [
       task("T-1", { kind: "epic", title: "The epic", status: "in_progress" }),
@@ -177,7 +177,7 @@ describe("accessibility (axe-core)", () => {
     ["closed", false],
     ["open with every column on", true],
   ])("the backlog with the Columns menu %s has no accessibility violation", async (_name, everything) => {
-    const { container } = renderWithApp(<AppRoutes />, "/");
+    const { container } = renderWithApp(<AppRoutes />, "/backlog");
     await screen.findByRole("treegrid");
     await screen.findByText(/points done/);
     if (everything) {
@@ -190,7 +190,7 @@ describe("accessibility (axe-core)", () => {
   });
 
   it.each([
-    ["the backlog", "/?q=table", () => screen.findAllByTestId("search-match")],
+    ["the backlog", "/backlog?q=table", () => screen.findAllByTestId("search-match")],
     ["the kanban board", "/kanban?q=table", () => screen.findAllByTestId("search-match")],
     ["the gantt chart", "/gantt?q=table", () => screen.findByRole("treegrid", { name: "Timeline" })],
   ])("%s with a search that matched outside the titles has no accessibility violation", async (_name, url, ready) => {
@@ -207,9 +207,9 @@ describe("accessibility (axe-core)", () => {
   });
 
   it.each([
-    ["sorted ascending", "/?sort=points"],
-    ["sorted descending in the tree", "/?sort=title&dir=desc"],
-    ["sorted as a flat list", "/?sort=points&dir=desc&flat=1"],
+    ["sorted ascending", "/backlog?sort=points"],
+    ["sorted descending in the tree", "/backlog?sort=title&dir=desc"],
+    ["sorted as a flat list", "/backlog?sort=points&dir=desc&flat=1"],
   ])("the backlog %s has no accessibility violation", async (_name, url) => {
     const { container } = renderWithApp(<AppRoutes />, url);
     await screen.findByRole("treegrid");
@@ -218,7 +218,7 @@ describe("accessibility (axe-core)", () => {
   });
 
   it("every page has one h1 and headings that do not skip a level", async () => {
-    for (const url of ["/", "/kanban", "/kanban?lane=role", "/gantt", "/task/T-5", "/sessions", "/dashboard"]) {
+    for (const url of ["/backlog", "/kanban", "/kanban?lane=role", "/gantt", "/task/T-5", "/sessions", "/dashboard"]) {
       const { container, unmount } = renderWithApp(<AppRoutes />, url);
       await screen.findByText(/points done/);
       await screen.findByRole("heading", { level: 1 });
@@ -234,7 +234,7 @@ describe("accessibility (axe-core)", () => {
 
   it("has landmarks: banner, navigation, main and the sessions panel", async () => {
     vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("min-width"), media: q, addEventListener: () => {}, removeEventListener: () => {} }));
-    renderWithApp(<AppRoutes />, "/");
+    renderWithApp(<AppRoutes />, "/backlog");
     await screen.findByRole("treegrid");
     expect(screen.getByRole("banner")).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();

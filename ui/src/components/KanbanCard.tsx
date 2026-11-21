@@ -3,7 +3,7 @@ import { AttachmentCount } from "@/components/AttachmentCount";
 import { IssueLink } from "@/components/IssueLink";
 import { KindIcon } from "@/components/KindIcon";
 import { RelativeTime } from "@/components/RelativeTime";
-import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker } from "@/components/WorkNotes";
+import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
 import { TaskLink } from "@/components/TaskLink";
 import type { Task } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -64,6 +64,7 @@ export function KanbanCard({ item, pingedAt, match = null }: { item: Task; pinge
 
       {view.unconfirmed && <UnconfirmedMarker />}
       {view.waitingForAnswer && <WaitingForAnswerMarker />}
+      {view.blockedQuestion && <BlockedQuestionMarker />}
       {view.stalled && <StalledNote pingedAt={pingedAt} />}
       {view.pausedUntil && <PausedMarker until={view.pausedUntil} />}
       {view.waiting && <WaitingReasonMarker waiting={view.waiting} />}

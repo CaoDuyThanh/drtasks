@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { fetchPings, fetchTasks } from "@/lib/api";
 import { isWorkItem, LANE_OPTIONS, parseLane } from "@/lib/board";
 import { hasFilters, matchesFilters } from "@/lib/filters";
+import { resolveDateRange } from "@/lib/dateRange";
 import { useSearch } from "@/lib/search";
 import { useFilters } from "@/lib/useFilters";
 
@@ -37,7 +38,8 @@ export function Kanban() {
 
   const workItems = useMemo(() => (all ?? []).filter(isWorkItem), [all]);
   const search = useSearch(filters.q);
-  const items = useMemo(() => workItems.filter((t) => matchesFilters(t, filters, { hideCancelled: true, hits: search.hits })), [workItems, filters, search.hits]);
+  const dateRange = resolveDateRange(filters.range, new Date(), filters.rangeFrom, filters.rangeTo);
+  const items = useMemo(() => workItems.filter((t) => matchesFilters(t, filters, { hideCancelled: true, hits: search.hits, dateRange })), [workItems, filters, search.hits, dateRange]);
 
   return (
     <main className="container max-w-none space-y-4 py-6">

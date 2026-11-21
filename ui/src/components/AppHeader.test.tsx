@@ -55,6 +55,25 @@ describe("AppHeader totals", () => {
     renderWithApp(<AppHeader />);
     expect(await screen.findByText("Totals unavailable")).toBeInTheDocument();
   });
+
+  it("requests the summary with local calendar boundaries for the selected custom range", async () => {
+    const backend = mockBackend({ overview: overview() });
+    renderWithApp(<AppHeader />, "/?range=custom&range_from=2026-03-08&range_to=2026-03-08");
+    expect(await screen.findByText("3 of 10 points done")).toBeInTheDocument();
+    const request = backend.calls.find((call) => call.startsWith("/ui/api/overview"));
+    const query = new URLSearchParams(request?.split("?")[1]);
+    expect(query.get("range_start")).toBe(new Date(2026, 2, 8).toISOString());
+    expect(query.get("range_end")).toBe(new Date(2026, 2, 9).toISOString());
+    expect(screen.getByText(/Mar 8, 2026/)).toBeInTheDocument();
+  });
+
+  it("shows zeros and a plain empty-range message when the selected period has no work", async () => {
+    mockBackend({ overview: overview({ totals: { done_points: 0, total_points: 0, unpointed: 0 }, by_status: {} }) });
+    renderWithApp(<AppHeader />, "/?range=year");
+    expect(await screen.findByText("0 of 0 points done")).toBeInTheDocument();
+    expect(screen.getByText("No work items in this range.")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Work items by status" })).not.toBeInTheDocument();
+  });
 });
 
 describe("AppHeader project selector", () => {
@@ -80,21 +99,41 @@ describe("AppHeader project selector", () => {
   });
 });
 
+describe("AppHeader time range", () => {
+  it("keeps the range in the URL, updates custom dates and shares it with work views", async () => {
+    mockBackend({ overview: overview() });
+    renderWithApp(<AppHeader />, "/?project=other&status=done");
+    await screen.findByText("3 of 10 points done");
+    await userEvent.selectOptions(screen.getByLabelText("Time range"), "custom");
+    expect(screen.getByTestId("location")).toHaveTextContent("/?project=other&status=done&range=custom");
+    await userEvent.type(screen.getByLabelText("From date"), "2026-03-01");
+    expect(screen.getByTestId("location")).toHaveTextContent("range_from=2026-03-01");
+    expect(screen.getByRole("link", { name: "Backlog" })).toHaveAttribute("href", "/backlog?project=other&status=done&range=custom&range_from=2026-03-01");
+  });
+});
+
 describe("AppHeader status chips", () => {
   it("count the work items per status and link to the tree filtered by that status", async () => {
     mockBackend({ overview: overview() });
     renderWithApp(<AppHeader />);
     const chips = await screen.findByRole("list", { name: "Work items by status" });
     expect(within(chips).getAllByRole("link").map((l) => l.textContent)).toEqual(["To do 3", "In progress 1", "Done 2"]);
-    expect(within(chips).getByRole("link", { name: "To do 3" })).toHaveAttribute("href", "/?status=todo");
-    expect(within(chips).getByRole("link", { name: "Done 2" })).toHaveAttribute("href", "/?status=done");
+    expect(within(chips).getByRole("link", { name: "To do 3" })).toHaveAttribute("href", "/backlog?status=todo");
+    expect(within(chips).getByRole("link", { name: "Done 2" })).toHaveAttribute("href", "/backlog?status=done");
   });
 
   it("keep the selected project in their links", async () => {
     mockBackend({ overview: overview() });
     renderWithApp(<AppHeader />, "/?project=other");
     const chips = await screen.findByRole("list", { name: "Work items by status" });
-    expect(within(chips).getByRole("link", { name: "In progress 1" })).toHaveAttribute("href", "/?project=other&status=in_progress");
+    expect(within(chips).getByRole("link", { name: "In progress 1" })).toHaveAttribute("href", "/backlog?project=other&status=in_progress");
+  });
+
+  it("carry the chosen range in status links", async () => {
+    mockBackend({ overview: overview() });
+    renderWithApp(<AppHeader />, "/?range=custom&range_from=2026-03-01&range_to=2026-03-08");
+    const chips = await screen.findByRole("list", { name: "Work items by status" });
+    expect(within(chips).getByRole("link", { name: "Done 2" })).toHaveAttribute("href", "/backlog?status=done&range=custom&range_from=2026-03-01&range_to=2026-03-08");
   });
 
   it("show a status the UI does not know with its raw text, and leave out statuses without items", async () => {
@@ -113,25 +152,41 @@ describe("AppHeader status chips", () => {
 });
 
 describe("AppHeader navigation", () => {
-  it("has the three views and carries the filters (not the board's own settings) from one to the other", async () => {
+  it("has the views in order, keeps filters between views and marks the current view", async () => {
     mockBackend({ overview: overview() });
     renderWithApp(<AppHeader />, "/kanban?status=done&tag=ui&lane=role&empty=1&project=other");
     const nav = screen.getByRole("navigation", { name: "Views" });
-    expect(within(nav).getAllByRole("link").map((l) => l.textContent)).toEqual(["Backlog", "Kanban", "Gantt", "Sessions", "Dashboard"]);
-    expect(within(nav).getByRole("link", { name: "Backlog" })).toHaveAttribute("href", "/?project=other&status=done&tag=ui");
+    expect(nav).toHaveClass("flex-wrap");
+    expect(within(nav).getAllByRole("link").map((l) => l.textContent)).toEqual(["Dashboard", "Backlog", "Kanban", "Gantt", "Sessions"]);
+    expect(within(nav).getByRole("link", { name: "Backlog" })).toHaveAttribute("href", "/backlog?project=other&status=done&tag=ui");
     expect(within(nav).getByRole("link", { name: "Kanban" })).toHaveAttribute("href", "/kanban?project=other&status=done&tag=ui");
     expect(within(nav).getByRole("link", { name: "Gantt" })).toHaveAttribute("href", "/gantt?project=other&status=done&tag=ui");
     expect(within(nav).getByRole("link", { name: "Sessions" })).toHaveAttribute("href", "/sessions?project=other");
     expect(within(nav).getByRole("link", { name: "Kanban" })).toHaveAttribute("aria-current", "page");
     expect(within(nav).getByRole("link", { name: "Backlog" })).not.toHaveAttribute("aria-current");
+    expect(within(nav).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/?project=other");
     await screen.findByText("3 of 10 points done");
   });
 
-  it("links the title to the backlog and has the theme toggle", async () => {
+  it("links the title to the dashboard and has the theme toggle", async () => {
     mockBackend({ overview: overview() });
     renderWithApp(<AppHeader />, "/task/T-3");
     expect(screen.getByRole("link", { name: "drtasks" })).toHaveAttribute("href", "/");
     expect(screen.getByRole("button", { name: /Switch to (dark|light) theme/ })).toBeInTheDocument();
+    await screen.findByText("3 of 10 points done");
+  });
+
+  it.each([
+    ["/", "Dashboard"],
+    ["/backlog", "Backlog"],
+    ["/kanban", "Kanban"],
+    ["/gantt", "Gantt"],
+    ["/sessions", "Sessions"],
+  ])("marks %s as %s in the header", async (path, active) => {
+    mockBackend({ overview: overview() });
+    renderWithApp(<AppHeader />, path);
+    const nav = screen.getByRole("navigation", { name: "Views" });
+    expect(within(nav).getByRole("link", { name: active })).toHaveAttribute("aria-current", "page");
     await screen.findByText("3 of 10 points done");
   });
 

@@ -33,10 +33,17 @@ describe("useProjectSelection", () => {
     await waitFor(() => expect(localStorage.getItem("drtasks-project")).toBe("drtasks"));
   });
 
-  it("puts the remembered project into the URL of the backlog and the board on first load", async () => {
+  it("puts the remembered project into the URL of the Dashboard and the board on first load", async () => {
     localStorage.setItem("drtasks-project", "drtasks");
     setup("/?status=done");
     await waitFor(() => expect(url()).toBe("/?status=done&project=drtasks"));
+    expect(project()).toBe("drtasks");
+  });
+
+  it("puts the remembered project into the URL of the Backlog route", async () => {
+    localStorage.setItem("drtasks-project", "drtasks");
+    setup("/backlog?status=done");
+    await waitFor(() => expect(url()).toBe("/backlog?status=done&project=drtasks"));
     expect(project()).toBe("drtasks");
   });
 

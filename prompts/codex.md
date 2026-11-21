@@ -19,12 +19,19 @@ A drtasks bridge on the host (`drtasks bridge`) is connected to the server for y
 1. Confirm the folder and the git branch with the person in this thread and wait for a yes before you touch any file. Approvals also happen in this client.
 2. Do the work in this thread.
 3. Report with your name, whatever the item is:
-   - `drtasks progress <task id> --name {name} --note "<one line: what you are doing now>"` while you work (also to say you are blocked: start the note with `BLOCKED:`);
+   - `drtasks progress <task id> --name {name} --note "<one line: what you are doing now>"` while you work;
    - `drtasks complete <task id> --name {name} --feedback "<what you did and how you verified it>"` when you are done (a reviewer decides with the commands the delivery message names);
    - `drtasks release <task id> --name {name}` to give it back.
 4. If a drtasks command fails, use the drtasks MCP tools (`drtasks_progress`, `drtasks_complete`, `drtasks_release`) if you have them, otherwise tell the person in this thread. Never skip the report.
 
 A cancelled item, or one that is no longer yours, is told to you as a message: stop working on it and do not complete it.
+
+## When you are blocked
+
+- A problem that the owner or the reviewer can settle is NOT taken to the person. Examples: an unclear or contradictory task text, a choice between designs the text leaves open, a missing detail, a failing check the owner may decide on, a conflict with another item. Write the problem as the feedback and hand the item in as blocked with the drtasks tool `drtasks_complete` (`blocked` set to true, the question as `feedback`): the item goes to review marked "Blocked, needs an answer". It is a question, not finished work, and it is not a review round. If you do not have the drtasks tools, tell the person in this thread.
+- The reviewer's answer comes back into this thread as a delivery message that carries `ANSWER to your blocked question`. Carry on with the item from there, as with any delivery.
+- Ask the person in this thread ONLY for what the owner cannot give: the folder and git branch confirmation (step 1, unchanged), a permission or a login only the person can give, or a decision that only the person can make. Wait for the answer in this thread.
+- Never hand in finished work as blocked, and never hand in a question as finished work.
 
 ## Rules
 

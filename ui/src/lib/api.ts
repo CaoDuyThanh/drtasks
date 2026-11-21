@@ -66,6 +66,8 @@ export interface Task {
   first_started_at?: string | null;
   finished_at?: string | null;
   review_rounds?: number;
+  /** The implementer handed the item in as blocked: it waits in review for an answer to its question. Only while in review; absent on an older server. */
+  blocked?: boolean;
   wait_seconds?: number | null;
   /** A link to the issue this item tracks in an outside system (GitHub, Jira, ...), and the short label the server made from it (`org/repo#123`, `KEY-123`, or the host). Not every value is safe to link: see `lib/issue.ts`. */
   issue?: string | null;
@@ -209,6 +211,8 @@ export interface DashboardData {
     account_provider?: string | null;
     /** True for a Codex session (it has a Codex thread). */
     codex?: boolean;
+    /** The session model, when known. */
+    model?: string | null;
     holds: { id: string; title: string; status: string }[];
   }[];
   activity: { at: string; task: string; title: string; kind: string; session: string | null; text: string | null }[];
@@ -251,9 +255,13 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
-export function fetchOverview(project?: string, signal?: AbortSignal): Promise<OverviewData> {
-  const query = project ? `?project=${encodeURIComponent(project)}` : "";
-  return getJson<OverviewData>(`/ui/api/overview${query}`, signal);
+export function fetchOverview(project?: string, range?: { from: string | null; toExclusive: string | null }, signal?: AbortSignal): Promise<OverviewData> {
+  const params = new URLSearchParams();
+  if (project) params.set("project", project);
+  if (range?.from) params.set("range_start", range.from);
+  if (range?.toExclusive) params.set("range_end", range.toExclusive);
+  const query = params.toString();
+  return getJson<OverviewData>(`/ui/api/overview${query ? `?${query}` : ""}`, signal);
 }
 
 /** Every item of every project; filtering is done in the page. */

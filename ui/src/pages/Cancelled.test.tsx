@@ -54,7 +54,7 @@ const url = () => screen.getByTestId("location").textContent!;
 describe("the backlog shows cancelled items, dimmed", () => {
   it("with a struck-through title and the status as text", async () => {
     mockBackend({ tasks: items() });
-    renderWithApp(<Backlog />, "/");
+    renderWithApp(<Backlog />, "/backlog");
     const title = await screen.findByText("Dropped task");
     const row = title.closest("tr")!;
     expect(row).toHaveAttribute("data-cancelled", "true");
@@ -66,14 +66,14 @@ describe("the backlog shows cancelled items, dimmed", () => {
 
   it("has no Show cancelled switch (it shows them all the time)", async () => {
     mockBackend({ tasks: items() });
-    renderWithApp(<Backlog />, "/");
+    renderWithApp(<Backlog />, "/backlog");
     await screen.findByText("Dropped task");
     expect(screen.queryByLabelText("Show cancelled")).not.toBeInTheDocument();
   });
 
   it("the Cancelled filter value finds them", async () => {
     mockBackend({ tasks: items() });
-    renderWithApp(<Backlog />, "/?status=cancelled");
+    renderWithApp(<Backlog />, "/backlog?status=cancelled");
     await screen.findByText("Dropped task");
     expect(screen.queryByText("Live task")).not.toBeInTheDocument();
     expect(screen.getByText("Never started")).toBeInTheDocument();

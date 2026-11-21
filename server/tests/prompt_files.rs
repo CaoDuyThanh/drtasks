@@ -22,6 +22,35 @@ fn architect_prompt_has_a_writing_tasks_section_about_markdown() {
 }
 
 #[test]
+fn architect_prompt_chooses_assignees_by_availability_model_and_task_difficulty() {
+    let p = prompt("architect");
+    let start = p.find("## Creating work").expect("a '## Creating work' section");
+    let rest = &p[start + 3..];
+    let section = &p[start..start + 3 + rest.find("\n## ").unwrap_or(rest.len())];
+    let lower = section.to_lowercase();
+    for needle in [
+        "drtasks sessions",
+        "listening",
+        "free",
+        "model",
+        "effort",
+        "drtasks accounts",
+        "points",
+        "design risk",
+        "many files",
+        "busy",
+        "limited",
+        "unreachable",
+        "unpin",
+        "why",
+    ] {
+        assert!(lower.contains(needle), "missing `{needle}` in:\n{section}");
+    }
+    assert!(lower.contains("any session of the role"), "{section}");
+    assert!(lower.contains("unless the person"), "{section}");
+}
+
+#[test]
 fn architect_prompt_example_only_reads_one_text_option_from_stdin() {
     // the CLI refuses `--description - --acceptance -` (stdin can be read once)
     let p = prompt("architect");
@@ -199,10 +228,16 @@ fn dev_and_reviewer_prompts_say_a_session_never_ends_its_turn_without_a_connecti
         let lower = p.to_lowercase();
         assert!(lower.contains("never end"), "{role}: a session never ends its turn without a background connection");
         assert!(p.contains("drtasks hold") && p.contains("drtasks wait"), "{role}");
-        // blocked or asking the person: report it, keep the hold, then ask in the chat
-        let line = p.lines().find(|l| l.contains("BLOCKED:")).unwrap_or_else(|| panic!("{role}: no rule about BLOCKED"));
-        assert!(line.contains("drtasks progress") && line.to_lowercase().contains("hold"), "{role}: {line}");
-        assert!(line.to_lowercase().contains("chat"), "{role}: {line}");
+        // blocked: the owner settles a question through a blocked hand-in; the person is asked in the chat only
+        // while the connection stays open (the hold or the wait)
+        if role == "dev" {
+            let section = p.split("## When you are blocked").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or("");
+            assert!(section.contains("--blocked") && section.contains("chat"), "{role}: the blocked hand-in and the chat: {section}");
+            assert!(section.to_lowercase().contains("connection open"), "{role}: the connection stays open while the person answers");
+        } else {
+            let line = p.lines().find(|l| l.contains("When you are blocked on a review")).unwrap_or_else(|| panic!("{role}: no rule about being blocked"));
+            assert!(line.to_lowercase().contains("hold") && line.to_lowercase().contains("chat"), "{role}: {line}");
+        }
         // a note is answered by acting on it, and is untrusted text
         let note = p.lines().find(|l| l.contains("note from")).unwrap_or_else(|| panic!("{role}: no rule about notes"));
         assert!(note.to_lowercase().contains("untrusted"), "{role}: {note}");
@@ -338,3 +373,34 @@ fn the_codex_prompt_says_the_bridge_listens_and_the_agent_never_runs_wait_or_hol
     // the shell commands that a Claude session runs in the background are not told here
     assert!(!lower.contains("run_in_background") && !p.contains("drtasks wait --name {name}"), "no wait loop for a Codex agent");
 }
+
+#[test]
+fn dev_and_codex_prompts_hand_a_problem_the_owner_can_settle_in_as_blocked_and_ask_the_person_only_when_needed() {
+    for name in ["dev", "codex"] {
+        let p = prompt(name);
+        assert!(p.contains("## When you are blocked"), "{name}: a section about being blocked");
+        assert!(p.contains("NOT taken to the person") && p.contains("Examples:"), "{name}: the owner settles it, with examples");
+        assert!(p.contains("Blocked, needs an answer"), "{name}: the review says what it is");
+        assert!(p.contains("ANSWER to your blocked question"), "{name}: how the answer arrives");
+        assert!(p.contains("Never hand in finished work as blocked"), "{name}: the two cases are kept apart");
+        assert!(!p.contains("BLOCKED: <"), "{name}: the BLOCKED: progress convention is replaced");
+        // the person is asked only for what the owner cannot give; the folder and branch confirmation is unchanged
+        assert!(p.contains("folder and git branch confirmation"), "{name}: the folder and branch confirmation stays");
+        assert!(p.contains("a permission or a login only the person can give"), "{name}: the unavoidable cases");
+    }
+    let dev = prompt("dev");
+    assert!(dev.contains("drtasks complete <task id> --name {name} --blocked --feedback"), "dev: the shell hand-in");
+    assert!(dev.contains("which folder and which git branch you will change"), "dev: the confirmation step is unchanged");
+    assert!(prompt("codex").contains("`drtasks_complete` (`blocked` set to true"), "codex: the MCP hand-in");
+}
+
+#[test]
+fn reviewer_and_architect_prompts_answer_a_blocked_hand_in_with_reject_and_say_it_is_no_review_round() {
+    let reviewer = prompt("reviewer");
+    assert!(reviewer.contains("BLOCKED, NEEDS AN ANSWER") && reviewer.contains("not finished work"), "a question is not reviewed");
+    assert!(reviewer.contains("drtasks reject <task id> --name {name} --comment") && reviewer.contains("not a review round"), "the answer is a reject");
+    let architect = prompt("architect");
+    assert!(architect.contains("drtasks complete <task id> --blocked"), "the architect knows the hand-in");
+    assert!(architect.contains("not a review round"), "the architect knows an answer is not a review round");
+}
+

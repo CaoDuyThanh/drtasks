@@ -358,6 +358,11 @@ enum Cmd {
         /// deviations under their own heading)
         #[arg(long, allow_hyphen_values = true)]
         feedback: String,
+        /// Hand the item in as BLOCKED instead of finished: `--feedback` is then the question (what you did so
+        /// far and what you need). It goes to review like any hand-in, marked as needing an answer; the
+        /// reviewer answers it with `reject --comment` and the item comes back to you. Not a review round.
+        #[arg(long)]
+        blocked: bool,
         /// A local file to attach as evidence (a screenshot, a log); repeat for several. They are
         /// checked before the task is completed and uploaded after (see drtasks attach)
         #[arg(long = "attach")]
@@ -577,7 +582,9 @@ enum Cmd {
     /// Send a note (markdown) to the session that works on an item: its implementer, or its reviewer
     /// while it is being reviewed. It ends that session's `hold` at once with the text; a note sent
     /// while the session has no connection is queued and delivered, once, when it next runs
-    /// `hold`, `wait` or `register`. Use it to answer a developer that reported `BLOCKED:`
+    /// `hold`, `wait` or `register`. A developer with a question hands the item in as blocked (`complete
+    /// --blocked`) and the reviewer answers it with `reject --comment`; a note is for anything else, such as a
+    /// `BLOCKED:` progress note an older session wrote
     Note {
         id: String,
         /// What to tell the session, in markdown
@@ -1513,18 +1520,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
                         // the start of this segment: what the session had spent when the item arrived
                         usage::report_start(&c, &task.id, &name);
                         let continuation = v.get("continuation") == Some(&Value::Bool(true));
-                        // a review shows what the implementer completed with (not for an item still held)
-                        let feedback = if !continuation && answer::is_review_of(&task, &name) {
-                            fetch_events(&c, &task.id)
-                                .iter()
-                                .rev()
-                                .find(|e| e.kind == "completed")
-                                .and_then(|e| e.text.clone())
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        outln!("{}", answer::work_text(&task, &name, continuation, &feedback, &answer::current_branch(), &current_folder()));
+                        // the history carries what a review shows (the implementer's hand-in) and the answer to a
+                        // question that came back (not for an item still held)
+                        let events = if continuation { Vec::new() } else { fetch_events(&c, &task.id) };
+                        outln!("{}", answer::work_text(&task, &name, continuation, &events, &answer::current_branch(), &current_folder()));
                     }
                     None => {
                         outln!("no task yet");
@@ -1587,17 +1586,21 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 ))
             );
         }
-        Cmd::Complete { id, name, feedback, attach } => {
+        Cmd::Complete { id, name, feedback, blocked, attach } => {
             check_id(&id)?;
             // the files are checked first: a missing file must not leave the task half done
             let files = prepare_files(&c, &attach, &id)?;
             let fallback = format!("check the task with: drtasks show {id}");
             c.post(
                 &format!("/api/tasks/{id}/complete"),
-                json!({"name": name, "feedback": feedback, "usage": usage::current_usage()}),
+                json!({"name": name, "feedback": feedback, "blocked": blocked, "usage": usage::current_usage()}),
             )
             .map_err(|e| from_client_for(e, fallback, &name))?;
-            outln!("{id} is now in review");
+            if blocked {
+                outln!("{id} is now in review, marked blocked: it waits for an answer to its question (not a review)");
+            } else {
+                outln!("{id} is now in review");
+            }
             for f in &files {
                 upload_file(&c, &id, f, Some(&name)).map_err(|e| CliError {
                     message: format!("{id} is completed, but attaching {} failed: {}", f.path, e.message),

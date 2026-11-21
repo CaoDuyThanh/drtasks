@@ -316,7 +316,7 @@ describe("the paperclip", () => {
         task("T-3", { title: "No files" }),
       ],
     });
-    renderWithApp(<Backlog />, "/");
+    renderWithApp(<Backlog />, "/backlog");
     const grid = await screen.findByRole("treegrid");
     const rows = within(grid).getAllByRole("row");
     const row = (title: string) => rows.find((r) => r.textContent?.includes(title))!;
@@ -335,7 +335,7 @@ describe("the paperclip", () => {
     mockBackend({
       tasks: [task("T-1", { title: "With files", status: "todo", attachments: [att(1, "a.png"), att(2, "b.png")] }), task("T-2", { title: "Without", status: "todo" })],
     });
-    renderWithApp(<Kanban />, "/");
+    renderWithApp(<Kanban />, "/backlog");
     await screen.findByText("With files");
     const counts = screen.getAllByTestId("attachment-count");
     expect(counts).toHaveLength(1);

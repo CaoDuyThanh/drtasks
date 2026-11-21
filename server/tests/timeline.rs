@@ -399,7 +399,7 @@ fn no_migration_was_needed() {
     // T-22 added no column and no migration: the schema is still the one of T-19 (migration 8) plus
     // the notes table (migration 9, T-32), the search index (migration 10, T-40) and the issue link
     // (migration 11, T-42) the attachments (migration 12, T-51) and the work segments (migration 13, T-56), and the derived fields below are not columns
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
     let cols: Vec<String> = Connection::open(&path)
         .unwrap()
         .prepare("SELECT name FROM pragma_table_info('tasks')")

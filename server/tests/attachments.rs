@@ -367,14 +367,14 @@ fn a_database_made_by_migration_11_gets_the_tables_and_keeps_its_data() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("DROP TABLE work_segments; DROP TABLE attachments; DROP TABLE attachment_blobs;").unwrap();
-        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
+        for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
         conn.pragma_update(None, "user_version", 11).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str(), t.attachments.len()), ("Old item", "in_progress", 0));
     assert_eq!(db.get_task("T-1").unwrap().1.iter().filter(|e| e.kind == "progress").count(), 1);
@@ -382,7 +382,7 @@ fn a_database_made_by_migration_11_gets_the_tables_and_keeps_its_data() {
     assert_eq!(get(&db, "T-1").attachments.len(), 1);
     // and a newer database is still refused, as before
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 21).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 22).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err());
     cleanup(&path);
 }

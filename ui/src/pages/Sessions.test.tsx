@@ -27,15 +27,15 @@ const items = () => [
   task("T-6", { title: "Wire the submit", status: "stalled", holder: "dev-4" }),
 ];
 
-async function page(extra: Parameters<typeof mockBackend>[0] = {}) {
+async function page(extra: Parameters<typeof mockBackend>[0] = {}, url = "/sessions") {
   const backend = mockBackend({
     sessions: sessions(),
     tasks: items(),
     heldSince: { "T-5": "2026-11-17T09:00:00.000Z", "T-6": "2026-11-17T08:00:00.000Z" },
     ...extra,
   });
-  renderWithApp(<Sessions />);
-  await screen.findByRole("list", { name: "Sessions" });
+  renderWithApp(<Sessions />, url);
+  await screen.findByText(/Showing \d+ of \d+ sessions/);
   return backend;
 }
 const row = (name: string) => screen.getByTestId(`session-${name}`);
@@ -83,6 +83,32 @@ describe("Sessions page", () => {
     expect(within(row("dev-4")).getByText("Stalled")).toBeInTheDocument();
     expect(within(row("rev-1")).getByText("reviewer")).toBeInTheDocument();
     expect(within(row("rev-1")).getByText("website")).toBeInTheDocument();
+  });
+
+  it("filters the full list from the query string and shows the result count", async () => {
+    await page({ sessions: [
+      session("dev-1", { project: "drtasks", role: "dev", state: "listening", display_name: "Backend dev", model: "gpt-6.1-terra", account: { label: "work", provider: "openai" } }),
+      session("rev-1", { project: "website", role: "reviewer", state: "busy", model: "claude-sonnet", account: { label: "home", provider: "anthropic" } }),
+    ] }, "/sessions?project=drtasks&session_q=backend&session_provider=codex&session_account=work");
+    expect(screen.getByText("Showing 1 of 2 sessions")).toBeInTheDocument();
+    expect(row("dev-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-rev-1")).not.toBeInTheDocument();
+  });
+
+  it("updates the project query through the header selection and clears back to all sessions", async () => {
+    await page();
+    await userEvent.selectOptions(screen.getByLabelText("Project"), "website");
+    expect(screen.getByTestId("location")).toHaveTextContent("/sessions?project=website");
+    expect(screen.getByText("Showing 1 of 5 sessions")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/sessions");
+    expect(screen.getByText("Showing 5 of 5 sessions")).toBeInTheDocument();
+  });
+
+  it("shows a clear empty result message when filters match nothing", async () => {
+    await page({}, "/sessions?session_q=no-such-session");
+    expect(screen.getByText("Showing 0 of 5 sessions")).toBeInTheDocument();
+    expect(screen.getByText("No sessions match these filters.")).toBeInTheDocument();
   });
 
   it("shows the display name only when there is one that differs from the name", async () => {

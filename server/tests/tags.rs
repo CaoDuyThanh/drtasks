@@ -312,7 +312,7 @@ fn build_v2_file(path: &PathBuf) {
                                                               (2,'2026-11-17T00:00:01.000Z','created');",
     )
     .unwrap();
-    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 2).unwrap();
@@ -341,7 +341,7 @@ fn a_version_2_database_gets_the_tags_table_and_keeps_its_rows() {
         let t = db.update_tags("T-2", &s(&["old", "UI"]), &[]).unwrap();
         assert_eq!(t.tags, s(&["old", "ui"]));
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     let conn = Connection::open(&path).unwrap();
     let table: String = conn
         .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='task_tags'", [], |r| r.get(0))
@@ -359,7 +359,7 @@ fn a_version_2_database_gets_the_tags_table_and_keeps_its_rows() {
         assert_eq!(db.get_task("T-2").unwrap().0.tags, s(&["old", "ui"]));
         assert_eq!(db.list_tags().unwrap(), vec![("old".to_string(), 1), ("ui".to_string(), 1)]);
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     cleanup(&path);
 }
 

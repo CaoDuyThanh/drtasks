@@ -30,7 +30,7 @@ function busy(over: Partial<DashboardData> = {}): DashboardData {
     },
     agents: [
       { name: "dev-1", display_name: "Backend dev", role: "dev", project: "drtasks", state: "stalled", connected: true, limited_until: null, holds: [{ id: "T-1", title: "Platform work", status: "stalled" }] },
-      { name: "dev-2", display_name: "dev-2", role: "dev", project: "drtasks", state: "busy", connected: true, limited_until: null, holds: [{ id: "T-5", title: "Form loses focus", status: "in_progress" }] },
+      { name: "dev-2", display_name: "dev-2", role: "dev", project: "drtasks", state: "busy", connected: true, limited_until: null, model: "gpt-6.1-terra", holds: [{ id: "T-5", title: "Form loses focus", status: "in_progress" }] },
       { name: "dev-3", display_name: "dev-3", role: "dev", project: "drtasks", state: "limited", connected: false, limited_until: "2026-11-17T15:00:00.000Z", holds: [] },
       { name: "rev-1", display_name: "rev-1", role: "reviewer", project: "drtasks", state: "offline", connected: false, limited_until: null, holds: [] },
     ],
@@ -73,7 +73,7 @@ describe("Dashboard page", () => {
   it("links a status to the backlog filtered by it, in the same project", async () => {
     await page(busy(), "/dashboard?project=drtasks");
     await screen.findByRole("list", { name: "Work items by status" });
-    expect(screen.getByRole("link", { name: /In review\s*2/ })).toHaveAttribute("href", "/?project=drtasks&status=in_review");
+    expect(screen.getByRole("link", { name: /In review\s*2/ })).toHaveAttribute("href", "/backlog?project=drtasks&status=in_review");
   });
 
   it("lists what needs attention with its reason and age, as text", async () => {
@@ -107,6 +107,8 @@ describe("Dashboard page", () => {
     expect(within(agents).getByTestId("agent-rev-1")).toHaveTextContent("Offline");
     expect(within(agents).getByTestId("agent-rev-1")).toHaveTextContent("Holds nothing.");
     expect(within(dev2).getByText("drtasks")).toBeInTheDocument();
+    expect(within(dev2).getByTestId("provider-logo")).toHaveAttribute("data-logo", "codex");
+    expect(within(agents).getByTestId("agent-rev-1").querySelector('[data-logo="unknown"]')).toBeInTheDocument();
   });
 
   it("shows the recent events newest first, with the item, the kind, the session and the first line of the text", async () => {
@@ -182,7 +184,7 @@ describe("Dashboard project filter", () => {
     await userEvent.selectOptions(screen.getByLabelText("Project"), "website");
     expect(await screen.findByRole("link", { name: /Done\s*3/ })).toBeInTheDocument();
     expect(screen.getByText("Project website")).toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveTextContent("/dashboard?project=website");
+    expect(screen.getByTestId("location")).toHaveTextContent("/?project=website");
     expect(backend.calls).toContain("/ui/api/dashboard?project=website&days=7");
   });
 });

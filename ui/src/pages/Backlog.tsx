@@ -6,6 +6,7 @@ import { LoadError } from "@/components/LoadError";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchPings, fetchTasks } from "@/lib/api";
 import { hasFilters, matchesFilters } from "@/lib/filters";
+import { resolveDateRange } from "@/lib/dateRange";
 import { useSearch } from "@/lib/search";
 import { buildTree } from "@/lib/tree";
 import { useFilters } from "@/lib/useFilters";
@@ -34,7 +35,8 @@ export function Backlog() {
   // Filtering happens here, on the full list, so changing a filter never waits for the server.
   // The search text is looked for in everything written about the items (the server's search); until its answer is in, in the titles.
   const search = useSearch(filters.q);
-  const roots = useMemo(() => (tasks ? buildTree(tasks, (t) => matchesFilters(t, filters, { hits: search.hits })) : []), [tasks, filters, search.hits]);
+  const dateRange = resolveDateRange(filters.range, new Date(), filters.rangeFrom, filters.rangeTo);
+  const roots = useMemo(() => (tasks ? buildTree(tasks, (t) => matchesFilters(t, filters, { hits: search.hits, dateRange })) : []), [tasks, filters, search.hits, dateRange]);
 
   return (
     <main className="container space-y-4 py-6">

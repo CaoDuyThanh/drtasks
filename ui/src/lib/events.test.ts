@@ -12,6 +12,8 @@ describe("eventLabel", () => {
     expect(eventLabel("started")).toBe("Started");
     expect(eventLabel("completed")).toBe("Completed");
     expect(eventLabel("rejected")).toBe("Rejected");
+    expect(eventLabel("blocked")).toBe("Blocked: question");
+    expect(eventLabel("answered")).toBe("Answered");
     expect(eventLabel("approved")).toBe("Approved");
     expect(eventLabel("released")).toBe("Released");
     expect(eventLabel("tagged")).toBe("Tag added");
@@ -81,5 +83,24 @@ describe("groupTimeline", () => {
 
   it("handles no events", () => {
     expect(groupTimeline([])).toEqual([]);
+  });
+});
+
+describe("groupTimeline: a blocked hand-in is not a review round (T-118)", () => {
+  it("keeps the question and its answer as plain events between the rounds", () => {
+    const items = groupTimeline([
+      event("completed", { text: "first" }),
+      event("rejected", { text: "fix x" }),
+      event("blocked", { text: "which table?" }),
+      event("answered", { text: "use users" }),
+      event("completed", { text: "second" }),
+      event("approved"),
+    ]);
+    expect(kinds(items)).toEqual([
+      "round 1 [completed,rejected] rejected",
+      "blocked",
+      "answered",
+      "round 2 [completed,approved] approved",
+    ]);
   });
 });

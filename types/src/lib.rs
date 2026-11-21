@@ -155,6 +155,10 @@ pub struct Task {
     /// How many times a review sent the item back (the number of `rejected` events).
     #[serde(default)]
     pub review_rounds: u32,
+    /// The implementer handed the item in as blocked: it waits in review for an answer to its question
+    /// (the feedback), not for a review of finished work. Only while it is `in_review` or `reviewing`.
+    #[serde(default)]
+    pub blocked: bool,
     /// Whole seconds from `created_at` to `first_started_at`, or to now while the item is still
     /// unpicked (the queue time). `null` for containers.
     #[serde(default)]

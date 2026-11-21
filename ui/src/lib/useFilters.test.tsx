@@ -24,12 +24,12 @@ const search = () => screen.getByTestId("search").textContent;
 
 describe("useFilters", () => {
   it("reads the filters from the URL", () => {
-    setup("/?status=done&tag=a&tag=b&q=x");
+    setup("/backlog?status=done&tag=a&tag=b&q=x");
     expect(api.filters).toEqual({ ...EMPTY_FILTERS, status: "done", tags: ["a", "b"], q: "x" });
   });
 
   it("writes the filters and keeps the parameters that are not filters (the board's lane and columns)", () => {
-    setup("/?lane=role&empty=1&status=done");
+    setup("/backlog?lane=role&empty=1&status=done");
     act(() => api.setFilters({ ...api.filters, kind: "bug", status: "" }));
     expect(search()).toBe("?lane=role&empty=1&kind=bug");
     act(() => api.setFilters(EMPTY_FILTERS));
@@ -37,7 +37,7 @@ describe("useFilters", () => {
   });
 
   it("changes several other parameters in one navigation, and removes the ones set to null", () => {
-    setup("/?status=done&from=a&to=b&zoom=week");
+    setup("/backlog?status=done&from=a&to=b&zoom=week");
     act(() => api.setParams({ from: "c", to: "d", zoom: null }));
     expect(search()).toBe("?status=done&from=c&to=d");
     act(() => api.setParams({ lane: "role", from: null, to: "" }));
@@ -45,14 +45,14 @@ describe("useFilters", () => {
   });
 
   it("replaces instead of pushing when asked (so a drag does not fill the history)", () => {
-    setup("/?x=1");
+    setup("/backlog?x=1");
     act(() => api.setParams({ a: "1" }, true));
     act(() => api.setParams({ a: "2" }, true));
     expect(search()).toBe("?x=1&a=2");
   });
 
   it("changes one other parameter without touching the filters", () => {
-    setup("/?status=done&tag=ui");
+    setup("/backlog?status=done&tag=ui");
     act(() => api.setParam("lane", "epic"));
     expect(search()).toBe("?status=done&tag=ui&lane=epic");
     act(() => api.setParam("lane", null));

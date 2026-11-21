@@ -179,7 +179,7 @@ describe("the lists follow an edit through the change stream", () => {
   it("the backlog shows the new title and points at once, and keeps its sort and page", async () => {
     const before = [task("T-1", { title: "Old title", points: 2, status: "todo" }), task("T-2", { title: "Other", points: 3, status: "todo" })];
     const backend = mockBackend({ tasks: before });
-    renderWithApp(<Backlog />, "/?sort=points&dir=desc");
+    renderWithApp(<Backlog />, "/backlog?sort=points&dir=desc");
     await screen.findByRole("treegrid");
     expect(screen.getByRole("treegrid")).toHaveTextContent("Old title");
     act(() => {
@@ -198,7 +198,7 @@ describe("the lists follow an edit through the change stream", () => {
   it("the board shows a moved item under its new place and the new title", async () => {
     const before = [task("T-1", { title: "Old title", status: "todo" })];
     const backend = mockBackend({ tasks: before });
-    renderWithApp(<Kanban />, "/");
+    renderWithApp(<Kanban />, "/backlog");
     await screen.findByText("Old title");
     act(() => {
       FakeEventSource.last.open();

@@ -126,3 +126,19 @@ describe("cardView: the status v2 markers", () => {
     for (const status of ["todo", "blocked", "in_progress", "in_review", "reviewing", "done"]) expect(view({ status }).stalled, status).toBe(false);
   });
 });
+
+describe("cardView: a blocked hand-in (T-118)", () => {
+  it("marks an item in review that was handed in as blocked, and only that one", () => {
+    expect(cardView(task("T-1", { status: "in_review", blocked: true })).blockedQuestion).toBe(true);
+    expect(cardView(task("T-1", { status: "reviewing", blocked: true })).blockedQuestion).toBe(true);
+    expect(cardView(task("T-1", { status: "in_review", blocked: false })).blockedQuestion).toBe(false);
+    expect(cardView(task("T-1", { status: "in_review" })).blockedQuestion).toBe(false);
+    expect(cardView(task("T-1", { status: "done", blocked: true })).blockedQuestion).toBe(false);
+  });
+
+  it("leaves the note-based marker of old BLOCKED: notes as it was", () => {
+    const noted = task("T-1", { status: "in_progress", last_progress: { note: "BLOCKED: which table?", at: "2026-11-20T10:00:00.000Z" } });
+    expect(cardView(noted).waitingForAnswer).toBe(true);
+    expect(cardView(noted).blockedQuestion).toBe(false);
+  });
+});

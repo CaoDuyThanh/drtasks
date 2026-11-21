@@ -31,6 +31,19 @@ export function WaitingForAnswerMarker() {
   );
 }
 
+/**
+ * An item the implementer handed in as blocked: its question is waiting for the reviewer's answer. It is in review,
+ * not finished work, so the marker says it needs an answer.
+ */
+export function BlockedQuestionMarker() {
+  return (
+    <span data-testid="blocked-question" className="inline-flex items-center gap-1 text-xs font-medium text-status-blocked">
+      <MessageCircleQuestion aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+      Blocked, needs an answer
+    </span>
+  );
+}
+
 /** A stalled item (or session): the server pinged it after a long silence and got no answer. */
 export function StalledNote({ pingedAt }: { pingedAt?: string }) {
   return (

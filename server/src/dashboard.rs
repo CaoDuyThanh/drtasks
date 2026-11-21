@@ -186,6 +186,7 @@ fn agents(input: &Input, items: &[&Task]) -> Value {
             // the provider logo of the row: the account's provider, else Codex for a Codex thread (T-104)
             "account_provider": s.account_provider,
             "codex": s.codex_thread.is_some(),
+            "model": s.model,
         }));
     }
     Value::Array(out)

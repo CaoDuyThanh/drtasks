@@ -144,11 +144,14 @@ fn tools() -> Vec<Tool> {
             sub: "complete",
             read_only: false,
             desc: "Report the item you work on as finished; it moves to review. The feedback is markdown: what you did as a short list, how you verified it \
-                   as a list of commands with their results, deviations under a `## Deviations` heading.",
+                   as a list of commands with their results, deviations under a `## Deviations` heading. When you cannot go on without an answer (a question for \
+                   the owner, or for the person), pass blocked=true with your question as the feedback instead: it moves to review marked as blocked, and the \
+                   reviewer answers it with drtasks_reject (the item comes back to you with the answer).",
             args: vec![
                 id_arg(),
                 name_arg(),
-                arg("feedback", "--feedback", Kind::Str, true, false, "What you did and how you verified it, in markdown."),
+                arg("feedback", "--feedback", Kind::Str, true, false, "What you did and how you verified it, in markdown; with blocked, the question."),
+                arg("blocked", "--blocked", Kind::Bool, false, false, "Hand the item in as blocked: the feedback is a question that needs an answer, not finished work."),
                 arg("attach", "--attach", Kind::StrList, false, false, "Paths of local files to attach as evidence (screenshots, logs); checked before the item is completed."),
             ],
         },
@@ -350,7 +353,8 @@ fn tools() -> Vec<Tool> {
             read_only: false,
             desc: "Send a note (markdown) to the session that works on an item: its implementer, or its reviewer while the item is being reviewed. It ends that \
                    session's hold at once with the text; a note sent while the session has no connection is queued and delivered once when it next runs \
-                   hold, wait or register. Use it to answer a developer whose progress note starts with BLOCKED. Refused for done or cancelled items and \
+                   hold, wait or register. A developer with a question hands the item in as blocked (drtasks_complete with blocked) and the reviewer answers it with \
+                   drtasks_reject; use a note for anything else. Refused for done or cancelled items and \
                    for an item nobody holds and that is not pinned. The result says delivered or queued. Leave the name out when the person (the architect) sends it.",
             args: vec![
                 id_arg(),
@@ -835,3 +839,23 @@ pub fn serve() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `drtasks_complete` with `blocked` passes `--blocked` to `complete` (the hand-in is a question), and nothing
+    /// when it is false or left out (a finished hand-in).
+    #[test]
+    fn drtasks_complete_passes_the_blocked_flag_only_when_it_is_true() {
+        let tool = tools().into_iter().find(|t| t.name == "drtasks_complete").expect("drtasks_complete");
+        let argv = |args: Value| argv_for(&tool, args.as_object().expect("an object")).expect("the arguments are valid");
+        let asked = argv(json!({"id": "T-1", "name": "dev-1", "feedback": "which table?", "blocked": true}));
+        assert_eq!(asked.iter().filter(|a| a.as_str() == "--blocked").count(), 1, "{asked:?}");
+        let finished = argv(json!({"id": "T-1", "name": "dev-1", "feedback": "done", "blocked": false}));
+        assert!(!finished.iter().any(|a| a == "--blocked"), "{finished:?}");
+        let left_out = argv(json!({"id": "T-1", "name": "dev-1", "feedback": "done"}));
+        assert!(!left_out.iter().any(|a| a == "--blocked"), "{left_out:?}");
+    }
+}
+

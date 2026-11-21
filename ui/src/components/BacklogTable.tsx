@@ -18,7 +18,7 @@ import { KindIcon } from "@/components/KindIcon";
 import { PointsCell } from "@/components/PointsCell";
 import { RelativeTime } from "@/components/RelativeTime";
 import { StatusBadge } from "@/components/StatusBadge";
-import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker } from "@/components/WorkNotes";
+import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
 import { cardView } from "@/lib/card";
 import { TaskLink } from "@/components/TaskLink";
 import { Button } from "@/components/ui/button";
@@ -140,6 +140,7 @@ const columns: ColumnDef<TreeNode>[] = [
           <StatusBadge status={item.status} />
           {view.unconfirmed && <UnconfirmedMarker />}
           {view.waitingForAnswer && <WaitingForAnswerMarker />}
+          {view.blockedQuestion && <BlockedQuestionMarker />}
           {view.stalled && <StalledNote pingedAt={pings[item.id]} />}
           {view.pausedUntil && <PausedMarker until={view.pausedUntil} />}
           {view.waiting && <WaitingReasonMarker waiting={view.waiting} />}

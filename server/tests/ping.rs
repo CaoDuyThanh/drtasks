@@ -269,7 +269,7 @@ fn build_v7_file(path: &PathBuf) {
            (1,{now},'assigned','dev-1'), (2,{now},'started','dev-2'), (3,{now},'review_assigned','rev-1');"
     ))
     .unwrap();
-    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at"] {
+    for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
         let _ = conn.execute(sql, []); // migration 14 will add them again
     }
     conn.pragma_update(None, "user_version", 7).unwrap();
@@ -315,7 +315,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         due.sort();
         assert_eq!(due, ["T-1", "T-2", "T-3", "T-4"]);
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     let conn = Connection::open(&path).unwrap();
     let old: i64 = conn
         .query_row(
@@ -332,7 +332,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         assert_eq!(db.get_task("T-1").unwrap().0.status, "in_progress");
         assert!(db.get_task("T-2").unwrap().0.confirmed);
     }
-    assert_eq!(user_version(&path), 20);
+    assert_eq!(user_version(&path), 21);
     cleanup(&path);
 }
 

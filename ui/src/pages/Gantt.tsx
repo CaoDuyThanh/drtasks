@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchTasks, type Task } from "@/lib/api";
 import { hasFilters, matchesFilters } from "@/lib/filters";
+import { resolveDateRange } from "@/lib/dateRange";
 import { flattenRows } from "@/lib/gantt";
 import {
   allRange,
@@ -82,7 +83,8 @@ export function Gantt() {
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const search = useSearch(filters.q);
-  const roots = useMemo(() => (tasks ? buildTree(tasks, (t) => matchesFilters(t, filters, { hideCancelled: true, hits: search.hits })) : []), [tasks, filters, search.hits]);
+  const dateRange = resolveDateRange(filters.range, new Date(), filters.rangeFrom, filters.rangeTo);
+  const roots = useMemo(() => (tasks ? buildTree(tasks, (t) => matchesFilters(t, filters, { hideCancelled: true, hits: search.hits, dateRange })) : []), [tasks, filters, search.hits, dateRange]);
   const items = useMemo(() => itemsOf(roots), [roots]);
   const rows = useMemo(() => flattenRows(roots, (id) => collapsed[id] !== true), [roots, collapsed]);
   const parents = useMemo(() => parentIds(roots), [roots]);

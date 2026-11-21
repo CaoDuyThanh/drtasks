@@ -38,6 +38,9 @@ describe("the URL query string", () => {
       agent: "dev-1",
       tags: ["a:b", "x.y", "ui"],
       q: 'a&b=c "quoted" #1 ü',
+      range: "all",
+      rangeFrom: "",
+      rangeTo: "",
     };
     expect(roundTrip(f)).toEqual(f);
   });
@@ -45,6 +48,12 @@ describe("the URL query string", () => {
   it("ignores empty values, duplicate tags and unknown parameters", () => {
     const f = parseFilters(new URLSearchParams("status=&tag=&tag=ui&tag=ui&other=1&q="));
     expect(f).toEqual({ ...EMPTY_FILTERS, tags: ["ui"] });
+  });
+
+  it("round trips the date range without colliding with the Gantt from/to range", () => {
+    const f = { ...EMPTY_FILTERS, range: "custom" as const, rangeFrom: "2026-03-01", rangeTo: "2026-03-08" };
+    expect(filtersToParams(f).toString()).toBe("range=custom&range_from=2026-03-01&range_to=2026-03-08");
+    expect(parseFilters(new URLSearchParams(filtersToParams(f))).rangeTo).toBe("2026-03-08");
   });
 });
 
@@ -91,5 +100,23 @@ describe("matchesFilters", () => {
 
   it("all filters have to match together", () => {
     expect(matchesFilters(t, { ...EMPTY_FILTERS, kind: "bug", status: "done" })).toBe(false);
+  });
+
+  it("matches done and cancelled work by finish day, and open work by creation day", () => {
+    const range = { valid: true, preset: "custom" as const, fromDate: "2026-03-08", toDate: "2026-03-08", from: "2026-03-08T00:00:00.000Z", toExclusive: "2026-03-09T00:00:00.000Z", label: "Mar 8, 2026" };
+    const noon = new Date(2026, 2, 8, 12).toISOString();
+    const done = task("T-6", { status: "done", created_at: "2026-01-01T00:00:00.000Z", finished_at: noon });
+    const cancelled = task("T-7", { status: "cancelled", created_at: "2026-01-01T00:00:00.000Z", cancelled_at: noon });
+    const open = task("T-8", { status: "in_progress", created_at: noon });
+    expect(matchesFilters(done, EMPTY_FILTERS, { dateRange: range })).toBe(true);
+    expect(matchesFilters(cancelled, EMPTY_FILTERS, { dateRange: range })).toBe(true);
+    expect(matchesFilters(open, EMPTY_FILTERS, { dateRange: range })).toBe(true);
+  });
+
+  it("leaves work outside a valid range out and shows nothing for an invalid range", () => {
+    const open = task("T-9", { status: "in_progress", created_at: "2026-03-09T12:00:00.000Z" });
+    const range = { valid: true, preset: "custom" as const, fromDate: "2026-03-08", toDate: "2026-03-08", from: "2026-03-08T00:00:00.000Z", toExclusive: "2026-03-09T00:00:00.000Z", label: "Mar 8, 2026" };
+    expect(matchesFilters(open, EMPTY_FILTERS, { dateRange: range })).toBe(false);
+    expect(matchesFilters(open, EMPTY_FILTERS, { dateRange: { ...range, valid: false } })).toBe(false);
   });
 });

@@ -202,12 +202,12 @@ fn a_database_from_schema_version_17_keeps_its_items_and_their_statuses() {
     {
         let conn = Connection::open(&path).unwrap();
         // the release before backlog: the session value columns of migration 19 do not exist yet
-        conn.execute_batch("ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at; ALTER TABLE sessions DROP COLUMN account_id;").unwrap();
+        conn.execute_batch("ALTER TABLE tasks DROP COLUMN blocked; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at; ALTER TABLE sessions DROP COLUMN account_id;").unwrap();
         conn.pragma_update(None, "user_version", 17).unwrap(); // the release before backlog
     }
     let db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 20, "migration 18 ran");
+    assert_eq!(version, 21, "migration 18 ran");
     assert_eq!(status(&db, "T-1"), "todo", "existing rows keep their status");
     assert_eq!(status(&db, "T-2"), "todo");
     assert_eq!(status(&db, "T-3"), "cancelled");

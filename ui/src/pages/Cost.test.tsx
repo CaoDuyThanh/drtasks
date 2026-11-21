@@ -252,7 +252,7 @@ describe("the Tokens column of the backlog", () => {
       task("T-6", { kind: "story", title: "A story", cost: cost({ total: tok(500_000, 10, 100_000, 1_000), partial: false }) }),
     ];
   }
-  async function backlog(path = "/", tasks = items()) {
+  async function backlog(path = "/backlog", tasks = items()) {
     mockBackend({ tasks });
     const view = renderWithApp(<Backlog />, path);
     await screen.findByRole("treegrid");
@@ -301,14 +301,14 @@ describe("the Tokens column of the backlog", () => {
   it("sorts by that total, empty last in both directions", async () => {
     // the column has to be visible for its sort to stay (hiding the sorted column clears the sort)
     localStorage.setItem("drtasks.backlog.columns", JSON.stringify({ visible: ["id", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags", "tokens"] }));
-    const view = await backlog("/?sort=tokens&dir=desc&flat=1");
+    const view = await backlog("/backlog?sort=tokens&dir=desc&flat=1");
     const order = () => within(screen.getByRole("treegrid")).getAllByRole("row").slice(1).map((r) => (r.textContent ?? "").match(/Big|Small|Unknown|Never picked|Partial|A story/)?.[0]);
     // volumes: Big 3.9M-ish, A story 600K, Small 30K, Partial 10K; Unknown and Never picked are empty
     const desc = order();
     expect(desc.slice(0, 4)).toEqual(["Big", "A story", "Small", "Partial"]);
     expect(desc.slice(4).sort()).toEqual(["Never picked", "Unknown"]);
     view.unmount();
-    await backlog("/?sort=tokens&flat=1"); // ascending
+    await backlog("/backlog?sort=tokens&flat=1"); // ascending
     const asc = order();
     expect(asc.slice(0, 4)).toEqual(["Partial", "Small", "A story", "Big"].slice(0, 4));
     expect(asc.slice(4).sort()).toEqual(["Never picked", "Unknown"]);
@@ -347,7 +347,7 @@ describe("points per million tokens in the header", () => {
 
   it("follows the selected project", async () => {
     mockBackend({ overview, tasks: [task("T-1", { project: "other", status: "done", points: 10, cost: cost({ segments: [seg(1)], total: tok(1_000_000, 0, 0, 0) }) }), task("T-2", { project: "drtasks", status: "done", points: 2, cost: cost({ segments: [seg(2)], total: tok(1_000_000, 0, 0, 0) }) })] });
-    renderWithApp(<AppHeader />, "/?project=drtasks");
+    renderWithApp(<AppHeader />, "/backlog?project=drtasks");
     const fig = await screen.findByTestId("points-per-million");
     expect(fig).toHaveTextContent("2.0 points per million tokens");
   });

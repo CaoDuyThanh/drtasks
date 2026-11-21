@@ -50,7 +50,7 @@ describe("the BLOCKED marker (text only, not a status)", () => {
     const other = task("T-6", { title: "Fine item", status: "in_progress", holder: "dev-2", last_progress: progress("Working on it") });
     mockBackend({ tasks: [t, other], details: { "T-5": detail(t, [event("created")]) } });
 
-    const backlog = renderWithApp(<Backlog />, "/");
+    const backlog = renderWithApp(<Backlog />, "/backlog");
     const row = (await screen.findByText("Stuck item")).closest("tr")!;
     expect(within(row).getByTestId("waiting-for-answer")).toHaveTextContent("Blocked, waiting for an answer");
     expect(within(row).getByText("In progress")).toBeInTheDocument(); // still the status

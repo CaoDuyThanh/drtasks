@@ -55,11 +55,11 @@ const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_
                          status, holder, worker, branch, folder, created_at, updated_at, \
                          kind, parent_num, agent, priority, reviewer_role, reviewer_agent, reviewer, \
                          review_branch, review_folder, found_in, confirmed_at, issue, owner_role, created_by, \
-                         reviewer_defaulted";
+                         reviewer_defaulted, (blocked = 1 AND status IN ('in_review', 'reviewing')) AS blocked";
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 20] = [
+const MIGRATIONS: [&str; 21] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -353,6 +353,21 @@ const MIGRATIONS: [&str; 20] = [
          PRIMARY KEY (account_id, window)
      );
      ALTER TABLE sessions ADD COLUMN account_id INTEGER;",
+    // 21: a blocked hand-in (T-118). A developer that cannot go on without an answer hands the item in as
+    //     `blocked`: the history event is `blocked` (not `completed`) and `tasks.blocked` marks it while it
+    //     waits in review. The reviewer's answer (`reject`) is an `answered` event. Neither is a review
+    //     round. The search triggers read both kinds: the question is feedback, the answer a review text.
+    "ALTER TABLE tasks ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+     DROP TRIGGER IF EXISTS task_search_feedback;
+     CREATE TRIGGER task_search_feedback AFTER INSERT ON task_events
+     WHEN new.kind IN ('completed', 'blocked') AND new.text IS NOT NULL BEGIN
+         UPDATE task_search SET feedback = CASE WHEN COALESCE(feedback, '') = '' THEN new.text ELSE feedback || char(10) || new.text END WHERE rowid = new.task_num;
+     END;
+     DROP TRIGGER IF EXISTS task_search_review;
+     CREATE TRIGGER task_search_review AFTER INSERT ON task_events
+     WHEN new.kind IN ('rejected', 'approved', 'answered') AND new.text IS NOT NULL BEGIN
+         UPDATE task_search SET review = CASE WHEN COALESCE(review, '') = '' THEN new.text ELSE review || char(10) || new.text END WHERE rowid = new.task_num;
+     END;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -1416,6 +1431,7 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         review_rounds: 0,
         wait_seconds: None,
         span: None,
+        blocked: r.get::<_, i64>(29)? != 0,
     })
 }
 
@@ -2768,7 +2784,7 @@ impl Db {
             let num = parse_num(&t.id).expect("ids are T-<n>");
             // the review this is: the completion that put the item in review
             let episode: i64 = self.conn.query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_num = ?1 AND kind = 'completed'",
+                "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_num = ?1 AND kind IN ('completed', 'blocked')",
                 params![num],
                 |r| r.get(0),
             )?;
@@ -3080,7 +3096,7 @@ impl Db {
             // cancelling is not the session's own act: whoever asks learns that the item was dropped
             Some((kind, _)) if kind == "cancelled" => HoldEnd::Cancelled,
             Some((kind, who)) if who.as_deref() == Some(session) => match kind.as_str() {
-                "completed" | "approved" | "rejected" => HoldEnd::Completed,
+                "completed" | "blocked" | "approved" | "rejected" | "answered" => HoldEnd::Completed,
                 "released" | "review_released" => HoldEnd::Released,
                 "taken_back" => HoldEnd::TakenBack,
                 _ => HoldEnd::NotHeld,
@@ -4359,6 +4375,17 @@ impl Db {
 
     /// `in_progress` → `in_review`; the holder is cleared and the feedback stored.
     pub fn complete(&mut self, id: &str, session: &str, feedback: &str) -> Result<Task> {
+        self.hand_in(id, session, feedback, false)
+    }
+
+    /// `complete`, or with `blocked` a hand-in that waits for an answer: the feedback is the question. The
+    /// item still goes to review (the reviewer answers with `reject`), but it is marked as blocked, its
+    /// history event is `blocked`, and it is not a review round.
+    pub fn complete_with(&mut self, id: &str, session: &str, feedback: &str, blocked: bool) -> Result<Task> {
+        self.hand_in(id, session, feedback, blocked)
+    }
+
+    fn hand_in(&mut self, id: &str, session: &str, feedback: &str, blocked: bool) -> Result<Task> {
         let now = self.now()?;
         let tx = self
             .conn
@@ -4371,12 +4398,12 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'in_review', holder = NULL, {CLEAR_HOLD}, \
+                "UPDATE tasks SET status = 'in_review', holder = NULL, {CLEAR_HOLD}, blocked = ?2, \
                  updated_at = {NOW} WHERE num = ?1"
             ),
-            params![num],
+            params![num, blocked as i64],
         )?;
-        add_event(&tx, num, "completed", Some(session), Some(feedback))?;
+        add_event(&tx, num, if blocked { "blocked" } else { "completed" }, Some(session), Some(feedback))?;
         close_segments(&tx, num, Some("work"), "completed")?;
         touch(&tx, session)?;
         touch_agent(&tx, session, &now)?;
@@ -4550,7 +4577,7 @@ impl Db {
         let by_override = decide_by(&tx, allowed, &task, session, comment, override_review, "approve it")?;
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
-            &format!("UPDATE tasks SET status = 'done', {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
+            &format!("UPDATE tasks SET status = 'done', blocked = 0, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
             params![num],
         )?;
         let text = override_text(by_override, comment);
@@ -4585,13 +4612,15 @@ impl Db {
         tx.execute(
             &format!(
                 "UPDATE tasks SET status = 'todo', holder = NULL, reviewer = NULL, \
-                 review_branch = NULL, review_folder = NULL, return_to = worker, {CLEAR_HOLD}, \
+                 review_branch = NULL, review_folder = NULL, return_to = worker, blocked = 0, {CLEAR_HOLD}, \
                  updated_at = {NOW} WHERE num = ?1"
             ),
             params![num],
         )?;
+        // an answer to a blocked hand-in is not a review round: it has its own event
         let text = override_text(by_override, Some(comment));
-        add_event(&tx, num, "rejected", session, text.as_deref())?;
+        let kind = if task.blocked { "answered" } else { "rejected" };
+        add_event(&tx, num, kind, session, text.as_deref())?;
         close_segments(&tx, num, Some("review"), "completed")?;
         if let Some(name) = session {
             touch(&tx, name)?;
@@ -5431,6 +5460,60 @@ mod tests {
         let back = db.release(&t.id, "dev-1").unwrap();
         assert_eq!(back.status, "todo");
         assert_eq!(back.holder, None);
+    }
+
+    #[test]
+    fn a_blocked_hand_in_waits_in_review_marked_and_is_no_review_round() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let t = db.create_task(nt("p1", "x", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap().unwrap();
+        db.start(&t.id, "dev-1", "master", "/w").unwrap();
+
+        let q = db.complete_with(&t.id, "dev-1", "which table do I use?", true).unwrap();
+        assert_eq!(q.status, "in_review");
+        assert!(q.blocked, "the hand-in is marked as blocked");
+        assert_eq!(q.holder, None);
+        let (_, events) = db.get_task(&t.id).unwrap();
+        assert!(events.iter().any(|e| e.kind == "blocked" && e.text.as_deref() == Some("which table do I use?")));
+        assert!(!events.iter().any(|e| e.kind == "completed"), "a blocked hand-in is not a completion");
+        let num = parse_num(&t.id).unwrap();
+        assert_eq!(review_round(&db.conn, num).unwrap(), 1, "a blocked hand-in is not a review round");
+    }
+
+    #[test]
+    fn an_answer_returns_the_task_to_its_implementer_and_is_no_review_round() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let t = db.create_task(nt("p1", "x", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap().unwrap();
+        db.start(&t.id, "dev-1", "master", "/w").unwrap();
+        db.complete_with(&t.id, "dev-1", "which table?", true).unwrap();
+
+        let back = db.reject(&t.id, "use users").unwrap();
+        assert_eq!(back.status, "todo");
+        assert!(!back.blocked, "the answer clears the mark");
+        let (_, events) = db.get_task(&t.id).unwrap();
+        assert!(events.iter().any(|e| e.kind == "answered" && e.text.as_deref() == Some("use users")));
+        assert!(!events.iter().any(|e| e.kind == "rejected"), "an answer is not a rejection");
+        let num = parse_num(&t.id).unwrap();
+        assert_eq!(review_round(&db.conn, num).unwrap(), 1);
+
+        // the same implementer gets the task back, and a second blocked hand-in works
+        let again = db.claim_for("dev-1").unwrap().unwrap();
+        assert_eq!(again.id, t.id);
+        db.start(&t.id, "dev-1", "master", "/w").unwrap();
+        let second = db.complete_with(&t.id, "dev-1", "and the index?", true).unwrap();
+        assert!(second.blocked);
+        db.reject(&t.id, "add one").unwrap();
+        assert_eq!(review_round(&db.conn, num).unwrap(), 1);
+
+        // a normal hand-in is not blocked, and approve still works
+        db.claim_for("dev-1").unwrap().unwrap();
+        db.start(&t.id, "dev-1", "master", "/w").unwrap();
+        let done_work = db.complete(&t.id, "dev-1", "all done").unwrap();
+        assert!(!done_work.blocked);
+        assert_eq!(db.approve(&t.id, Some("ok")).unwrap().status, "done");
     }
 
     #[test]

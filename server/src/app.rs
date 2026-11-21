@@ -1034,6 +1034,9 @@ async fn progress_task(
 struct CompleteReq {
     name: String,
     feedback: String,
+    /// The hand-in is a question: the item waits in review for an answer (see `complete_with`).
+    #[serde(default)]
+    blocked: bool,
     /// The session's token counts at this moment, read by the CLI from its own transcript.
     #[serde(default)]
     usage: Option<UsageReport>,
@@ -1045,7 +1048,7 @@ async fn complete_task(
     Json(req): Json<CompleteReq>,
 ) -> ApiResult<Json<Value>> {
     apply_usage(&s, &id, Some(&req.name), req.usage.as_ref());
-    let task = s.db().complete(&id, &req.name, &req.feedback)?;
+    let task = s.db().complete_with(&id, &req.name, &req.feedback, req.blocked)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
 }

@@ -202,6 +202,9 @@ pub fn limit_sentence(t: &Task) -> Option<String> {
 /// The STATUS cell of `list`. `waiting` marks a todo task whose pinned agent is not listening, so
 /// the cell says who it is waiting for.
 pub fn status_cell(t: &Task, waiting: bool) -> String {
+    if t.blocked {
+        return format!("{} (blocked: needs an answer)", t.status);
+    }
     if t.status == "stalled" {
         // a silent holder: say when it was last heard from
         if let Some(seen) = t.holder_seen_at.as_deref().and_then(|ts| ago(ts, now_epoch())) {
@@ -260,6 +263,13 @@ pub fn owner_line(t: &Task) -> String {
 /// what the implementer reported.
 pub fn review_block(t: &Task, feedback: &str) -> String {
     let mut out = task_block(t).replacen("TASK ", "REVIEW ", 1);
+    if t.blocked {
+        // the implementer stopped on a question: it is not finished work and it is not a review round
+        out.push_str(
+            "\nBLOCKED, NEEDS AN ANSWER: the implementer stopped on a question and did not finish the work. \
+             Answer the question (its text is the implementer feedback below); do not review it as finished work.",
+        );
+    }
     out.push_str(&format!(
         "\nimplemented by: {} on branch {} in {}\nimplementer feedback:\n{}",
         t.worker.as_deref().unwrap_or("(unknown)"),
@@ -687,9 +697,10 @@ pub fn task_detail(
         }
     }
     let limit_line = limit_sentence(t).map(|l| format!("\n{l}")).unwrap_or_default();
+    // a hand-in that asks a question says so in the status (the reviewer answers it, not reviews it)
+    let status = if t.blocked { format!("{} (blocked: needs an answer)", t.status) } else { t.status.clone() };
     out.push_str(&format!(
-        "\nstatus: {}{limit_line}\nkind: {}\nparent: {}\ntags: {}\nagent: {}\npriority: {}{reviewing}{deps}\nchildren: {}{rollup}\nholder: {}{seen}{timing}\nworker: {}\nbranch: {}\nfolder: {}\ncreated: {}\nupdated: {}{edited}{queued}\nhistory:",
-        t.status,
+        "\nstatus: {status}{limit_line}\nkind: {}\nparent: {}\ntags: {}\nagent: {}\npriority: {}{reviewing}{deps}\nchildren: {}{rollup}\nholder: {}{seen}{timing}\nworker: {}\nbranch: {}\nfolder: {}\ncreated: {}\nupdated: {}{edited}{queued}\nhistory:",
         t.kind,
         t.parent.as_deref().unwrap_or("-"),
         if t.tags.is_empty() { "-".to_string() } else { t.tags.join(", ") },
@@ -958,6 +969,7 @@ mod tests {
             review_rounds: 0,
             wait_seconds: None,
             span: None,
+            blocked: false,
             project: "drtasks".into(),
             title: "Do the thing".into(),
             description: "line1\nline2 \"q\" ✓".into(),

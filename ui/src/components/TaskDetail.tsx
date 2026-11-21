@@ -10,7 +10,7 @@ import { PointsCell } from "@/components/PointsCell";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TaskLink } from "@/components/TaskLink";
 import { RelativeTime } from "@/components/RelativeTime";
-import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker } from "@/components/WorkNotes";
+import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
 import { cardView } from "@/lib/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { fetchPings, fetchTaskDetail, fetchTasks, type Attachment, type Task, type TaskDetail as Detail, type TaskEvent } from "@/lib/api";
@@ -327,6 +327,7 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
           <PointsLabel item={t} />
           {view.unconfirmed && <UnconfirmedMarker />}
           {view.waitingForAnswer && <WaitingForAnswerMarker />}
+          {view.blockedQuestion && <BlockedQuestionMarker />}
           {view.stalled && <StalledNote pingedAt={pings[t.id]} />}
           {view.pausedUntil && <PausedMarker until={view.pausedUntil} />}
           {view.waiting && <WaitingReasonMarker waiting={view.waiting} />}
@@ -509,7 +510,7 @@ export function TaskDetail({ id, headingLevel = 1 }: { id: string; headingLevel?
       <div role="alert" className="space-y-2 rounded-lg border p-4">
         <p className="font-medium">{`Task ${id} was not found.`}</p>
         <p className="text-sm text-muted-foreground">
-          It may have been written wrong in a link. <Link to="/" className="underline underline-offset-2">Back to the backlog</Link>
+          It may have been written wrong in a link. <Link to="/backlog" className="underline underline-offset-2">Back to the backlog</Link>
         </p>
       </div>
     );

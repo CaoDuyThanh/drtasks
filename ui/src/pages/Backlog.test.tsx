@@ -24,14 +24,14 @@ const row = (id: string) => screen.getByRole("link", { name: id }).closest("tr")
 describe("Backlog states", () => {
   it("shows a loading skeleton while the items load", () => {
     mockBackend({ tasks: "pending" });
-    renderWithApp(<Backlog />);
+    renderWithApp(<Backlog />, "/backlog");
     expect(screen.getByTestId("backlog-skeleton")).toHaveAttribute("aria-busy", "true");
     expect(screen.queryByRole("treegrid")).not.toBeInTheDocument();
   });
 
   it("shows an empty state when there are no items at all", async () => {
     mockBackend({ tasks: [] });
-    renderWithApp(<Backlog />);
+    renderWithApp(<Backlog />, "/backlog");
     expect(await screen.findByText(/No items yet/)).toBeInTheDocument();
     expect(screen.queryByRole("treegrid")).not.toBeInTheDocument();
   });
@@ -48,11 +48,25 @@ describe("Backlog states", () => {
 
   it("says when the filters hide everything and offers to clear them", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?q=nothing-like-this");
+    renderWithApp(<Backlog />, "/backlog?q=nothing-like-this");
     expect(await screen.findByText(/No items match these filters/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
     expect(await screen.findByRole("treegrid")).toBeInTheDocument();
+  });
+
+  it("applies a shared custom date range from the URL and Clear restores all rows", async () => {
+    const tasks = [
+      task("T-1", { title: "Finished in range", status: "done", created_at: "2026-02-01T10:00:00.000Z", finished_at: "2026-03-08T10:00:00.000Z" }),
+      task("T-2", { title: "Created after range", status: "todo", created_at: "2026-03-09T10:00:00.000Z" }),
+    ];
+    mockBackend({ tasks });
+    renderWithApp(<Backlog />, "/backlog?range=custom&range_from=2026-03-08&range_to=2026-03-08");
+    await screen.findByRole("treegrid");
+    expect(rowIds()).toEqual(["T-1"]);
+    await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(url()).toBe("/backlog");
+    await waitFor(() => expect(rowIds()).toEqual(["T-1", "T-2"]));
   });
 });
 
@@ -97,12 +111,12 @@ describe("Backlog table", () => {
 
   it("a plain click on an id opens the detail drawer (?task=) and keeps the filters; the link still points at the full page", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?kind=bug");
+    renderWithApp(<Backlog />, "/backlog?kind=bug");
     await screen.findByRole("treegrid");
     const link = screen.getByRole("link", { name: "T-5" });
     expect(link).toHaveAttribute("href", "/task/T-5");
     await userEvent.click(link);
-    expect(url()).toBe("/?kind=bug&task=T-5");
+    expect(url()).toBe("/backlog?kind=bug&task=T-5");
     expect(rowIds()).toEqual(["T-5"]);
   });
 
@@ -208,7 +222,7 @@ describe("Backlog table", () => {
 describe("Backlog filters and the URL", () => {
   it("applies the filters found in the URL", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?kind=bug");
+    renderWithApp(<Backlog />, "/backlog?kind=bug");
     await screen.findByRole("treegrid");
     expect(rowIds()).toEqual(["T-5"]);
     expect(screen.getByLabelText("Kind")).toHaveValue("bug");
@@ -216,66 +230,66 @@ describe("Backlog filters and the URL", () => {
 
   it("each control writes its filter to the URL, and the table follows", async () => {
     mockBackend({ tasks: [...demoTasks(), task("T-10", { project: "other", title: "Elsewhere", agent: "dev-1", tags: ["backend"] })] });
-    renderWithApp(<Backlog />);
+    renderWithApp(<Backlog />, "/backlog");
     await screen.findByRole("treegrid");
 
     await userEvent.selectOptions(screen.getByLabelText("Project"), "other");
-    expect(url()).toBe("/?project=other");
+    expect(url()).toBe("/backlog?project=other");
     expect(rowIds()).toEqual(["T-10"]);
     await userEvent.selectOptions(screen.getByLabelText("Project"), "");
-    expect(url()).toBe("/");
+    expect(url()).toBe("/backlog");
 
     await userEvent.selectOptions(screen.getByLabelText("Status"), "done");
-    expect(url()).toBe("/?status=done");
+    expect(url()).toBe("/backlog?status=done");
     expect(rowIds()).toEqual(["T-4"]);
     await userEvent.selectOptions(screen.getByLabelText("Status"), "");
 
     await userEvent.selectOptions(screen.getByLabelText("Kind"), "story");
-    expect(url()).toBe("/?kind=story");
+    expect(url()).toBe("/backlog?kind=story");
     expect(rowIds()).toEqual(["T-3", "T-6"]);
     await userEvent.selectOptions(screen.getByLabelText("Kind"), "");
 
     await userEvent.selectOptions(screen.getByLabelText("Role"), "reviewer");
-    expect(url()).toBe("/?role=reviewer");
+    expect(url()).toBe("/backlog?role=reviewer");
     expect(rowIds()).toEqual(["T-9"]);
     await userEvent.selectOptions(screen.getByLabelText("Role"), "");
 
     await userEvent.selectOptions(screen.getByLabelText("Agent"), "dev-1");
-    expect(url()).toBe("/?agent=dev-1");
+    expect(url()).toBe("/backlog?agent=dev-1");
     expect(rowIds()).toEqual(["T-10"]);
     await userEvent.selectOptions(screen.getByLabelText("Agent"), "");
 
     await userEvent.type(screen.getByLabelText("Search"), "sign");
-    expect(url()).toBe("/?q=sign");
+    expect(url()).toBe("/backlog?q=sign");
     expect(rowIds()).toEqual(["T-3", "T-6"]);
   });
 
   it("tags are a multi filter and ALL selected tags must match", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />);
+    renderWithApp(<Backlog />, "/backlog");
     await screen.findByRole("treegrid");
     const tags = within(screen.getByRole("group", { name: "Tags" }));
     await userEvent.click(tags.getByRole("button", { name: "ui" }));
-    expect(url()).toBe("/?tag=ui");
+    expect(url()).toBe("/backlog?tag=ui");
     expect(rowIds()).toEqual(["T-4", "T-5"]);
     await userEvent.click(tags.getByRole("button", { name: "a11y" }));
-    expect(url()).toBe("/?tag=ui&tag=a11y");
+    expect(url()).toBe("/backlog?tag=ui&tag=a11y");
     expect(rowIds()).toEqual(["T-5"]);
     expect(tags.getByRole("button", { name: "a11y" })).toHaveAttribute("aria-pressed", "true");
     await userEvent.click(tags.getByRole("button", { name: "ui" }));
-    expect(url()).toBe("/?tag=a11y");
+    expect(url()).toBe("/backlog?tag=a11y");
   });
 
   it("a filter that hides a parent shows its matching children at the top level", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?kind=bug");
+    renderWithApp(<Backlog />, "/backlog?kind=bug");
     await screen.findByRole("treegrid");
     expect(row("T-5")).toHaveAttribute("aria-level", "1");
   });
 
   it("selecting a project asks the header for that project's totals", async () => {
     const backend = mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?project=drtasks");
+    renderWithApp(<Backlog />, "/backlog?project=drtasks");
     await screen.findByRole("treegrid");
     await waitFor(() => expect(backend.calls).toContain("/ui/api/tasks"));
     expect(backend.calls.filter((c) => c.startsWith("/ui/api/tasks"))).toEqual(["/ui/api/tasks"]); // filtering is on the client
@@ -283,7 +297,7 @@ describe("Backlog filters and the URL", () => {
 
   it("keeps a filter value from the URL that no item has, so the select can show it", async () => {
     mockBackend({ tasks: demoTasks() });
-    renderWithApp(<Backlog />, "/?agent=ghost");
+    renderWithApp(<Backlog />, "/backlog?agent=ghost");
     await screen.findByText(/No items match these filters/);
     expect(screen.getByLabelText("Agent")).toHaveValue("ghost");
   });

@@ -137,6 +137,25 @@ async fn file(State(s): State<AppState>, Path(id): Path<String>, headers: axum::
 #[derive(Deserialize)]
 struct OverviewQuery {
     project: Option<String>,
+    range_start: Option<String>,
+    range_end: Option<String>,
+}
+
+/// Select the date used by the summary: closed work by its finish/cancel date, open work by creation.
+fn overview_date<'a>(status: &str, created: &'a str, finished: Option<&'a str>, cancelled: Option<&'a str>) -> &'a str {
+    match status {
+        "done" => finished.unwrap_or(created),
+        "cancelled" => cancelled.unwrap_or(created),
+        _ => created,
+    }
+}
+
+fn overview_in_range(status: &str, created: &str, finished: Option<&str>, cancelled: Option<&str>, from: Option<&str>, to: Option<&str>) -> bool {
+    if matches!((from, to), (Some(a), Some(b)) if a >= b) {
+        return false;
+    }
+    let date = overview_date(status, created, finished, cancelled);
+    from.map_or(true, |start| date >= start) && to.map_or(true, |end| date < end)
 }
 
 /// `{ projects, totals, by_status }` over the work items (task and bug) of one project, or of all
@@ -165,6 +184,7 @@ async fn overview(
         .iter()
         .filter(|t| t.kind == "task" || t.kind == "bug")
         .filter(|t| project.map_or(true, |p| t.project == p))
+        .filter(|t| overview_in_range(&t.status, &t.created_at, t.finished_at.as_deref(), t.cancelled_at.as_deref(), q.range_start.as_deref(), q.range_end.as_deref()))
     {
         // a cancelled item is counted by status, but is not part of the points (and never done)
         if t.status != "cancelled" {
@@ -424,4 +444,27 @@ async fn static_files(State(s): State<AppState>, method: Method, uri: Uri) -> Re
         }
     }
     file_response(index, Some("html"), "no-cache")
+}
+
+#[cfg(test)]
+mod overview_range_tests {
+    use super::overview_in_range;
+
+    const FROM: &str = "2026-03-08T00:00:00.000Z";
+    const TO: &str = "2026-03-09T00:00:00.000Z";
+
+    #[test]
+    fn uses_finish_for_done_cancel_for_cancelled_and_creation_for_open_items() {
+        assert!(overview_in_range("done", "2026-01-01T00:00:00.000Z", Some("2026-03-08T12:00:00.000Z"), None, Some(FROM), Some(TO)));
+        assert!(overview_in_range("cancelled", "2026-01-01T00:00:00.000Z", None, Some("2026-03-08T12:00:00.000Z"), Some(FROM), Some(TO)));
+        assert!(overview_in_range("in_progress", "2026-03-08T12:00:00.000Z", None, None, Some(FROM), Some(TO)));
+        assert!(!overview_in_range("done", "2026-03-08T12:00:00.000Z", Some("2026-03-07T12:00:00.000Z"), None, Some(FROM), Some(TO)));
+    }
+
+    #[test]
+    fn range_start_is_inclusive_end_is_exclusive_and_inverted_bounds_match_nothing() {
+        assert!(overview_in_range("todo", FROM, None, None, Some(FROM), Some(TO)));
+        assert!(!overview_in_range("todo", TO, None, None, Some(FROM), Some(TO)));
+        assert!(!overview_in_range("todo", FROM, None, None, Some(TO), Some(FROM)));
+    }
 }
