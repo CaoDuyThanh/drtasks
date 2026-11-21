@@ -9,9 +9,10 @@ export interface ColumnOption {
   label: string;
 }
 
-/** Every column the table can show, in table order: the ten that were always there, then the ones that are off by default. */
+/** Every column the table can show, in table order: Project is context-defaulted; the original defaults and optional columns keep their prior order. */
 export const COLUMN_OPTIONS: ColumnOption[] = [
   { id: "id", label: "ID" },
+  { id: "project", label: "Project" },
   { id: "kind", label: "Kind" },
   { id: "title", label: "Title" },
   { id: "status", label: "Status" },
@@ -36,13 +37,29 @@ export const COLUMN_OPTIONS: ColumnOption[] = [
 
 const KNOWN = new Set(COLUMN_OPTIONS.map((c) => c.id));
 
-/** What the table shows until the person chooses: exactly the columns it always showed. */
-export const DEFAULT_COLUMNS: ReadonlySet<string> = new Set(COLUMN_OPTIONS.slice(0, 10).map((c) => c.id));
+/** What the table shows until the person chooses in a single-project view: exactly the columns it showed before Project was added. */
+export const DEFAULT_COLUMNS: ReadonlySet<string> = new Set([
+  "id", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags",
+]);
 
 /** Columns that cannot be hidden: the table always has at least this one. */
 export const LOCKED_COLUMNS: readonly string[] = ["title"];
 
 export const STORAGE_KEY = "drtasks.backlog.columns";
+/** The new Project column's explicit choice is separate so older saved column lists remain unchanged. */
+export const PROJECT_COLUMN_STORAGE_KEY = "drtasks.backlog.projectColumn";
+
+/** The saved columns plus the project-context default, overridden only by an explicit Project choice. */
+export function resolveVisibleColumns(
+  savedColumns: ReadonlySet<string>,
+  allProjects: boolean,
+  projectChoice: boolean | null,
+): Set<string> {
+  const visible = new Set(savedColumns);
+  if (projectChoice ?? allProjects) visible.add("project");
+  else visible.delete("project");
+  return visible;
+}
 
 export function visibleCount(visible: ReadonlySet<string>): number {
   return visible.size;
@@ -98,6 +115,39 @@ export function saveColumns(visible: ReadonlySet<string>): boolean {
 export function forgetColumns(): void {
   try {
     storage()?.removeItem(STORAGE_KEY);
+  } catch {
+    // nothing to forget where the storage cannot be used
+  }
+}
+
+/** The user's explicit Project-column choice, or null when the context default applies. */
+export function loadProjectColumnChoice(): boolean | null {
+  try {
+    const value = storage()?.getItem(PROJECT_COLUMN_STORAGE_KEY);
+    if (value === "true") return true;
+    if (value === "false") return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remember the user's explicit Project-column choice. False when storage refused the write. */
+export function saveProjectColumnChoice(visible: boolean): boolean {
+  try {
+    const s = storage();
+    if (!s) return false;
+    s.setItem(PROJECT_COLUMN_STORAGE_KEY, String(visible));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Forget the explicit Project choice so All projects / one project selects the default again. */
+export function forgetProjectColumnChoice(): void {
+  try {
+    storage()?.removeItem(PROJECT_COLUMN_STORAGE_KEY);
   } catch {
     // nothing to forget where the storage cannot be used
   }

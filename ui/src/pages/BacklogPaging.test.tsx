@@ -45,7 +45,7 @@ async function chooseKind(value: string) {
 const url = () => screen.getByTestId("location").textContent!;
 const params = () => new URLSearchParams(url().split("?")[1] ?? "");
 const rows = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level"));
-const firstTitle = (r: HTMLElement) => r.querySelectorAll("td")[2].textContent;
+const firstTitle = (r: HTMLElement) => r.querySelector('td[data-label="Title:"]')?.textContent;
 const pager = () => screen.getByRole("navigation", { name: "Backlog pages" });
 const button = (name: string) => within(pager()).getByRole("button", { name });
 const rowCount = () => screen.getByTestId("row-count");

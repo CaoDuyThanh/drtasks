@@ -238,7 +238,7 @@ describe("Backlog filters and the URL", () => {
     renderWithApp(<Backlog />, "/backlog");
     await screen.findByRole("treegrid");
 
-    expect(screen.queryByText("Project")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("search", { name: "Filter the backlog" })).queryByRole("combobox", { name: "Project" })).not.toBeInTheDocument();
     await toggleFilter("Status", "Done");
     expect(url()).toBe("/backlog?status=done");
     expect(rowIds()).toEqual(["T-4"]);
@@ -308,7 +308,7 @@ describe("Backlog filters and the URL", () => {
     await waitFor(() => expect(backend.calls).toContain("/ui/api/tasks"));
     expect(backend.calls.filter((c) => c.startsWith("/ui/api/tasks"))).toEqual(["/ui/api/tasks"]); // filtering is on the client
     expect(rowIds()).toEqual(["T-2"]);
-    expect(screen.queryByText("Project")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("search", { name: "Filter the backlog" })).queryByRole("combobox", { name: "Project" })).not.toBeInTheDocument();
   });
 
   it("All projects leaves items from every project visible", async () => {
@@ -316,7 +316,9 @@ describe("Backlog filters and the URL", () => {
     renderWithApp(<Backlog />, "/backlog");
     await screen.findByRole("treegrid");
     expect(rowIds()).toEqual(["T-1", "T-2"]);
-    expect(screen.queryByText("Project")).not.toBeInTheDocument();
+    expect(within(screen.getByRole("treegrid")).getAllByRole("columnheader").map((h) => h.textContent).slice(0, 2)).toEqual(["ID", "Project"]);
+    expect(within(row("T-1")).getByText("drtasks")).toHaveAttribute("title", "drtasks");
+    expect(within(row("T-2")).getByText("website")).toHaveAttribute("title", "website");
   });
 
   it("keeps a filter value from the URL that no item has, so the select can show it", async () => {

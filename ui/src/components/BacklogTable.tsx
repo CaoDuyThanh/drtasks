@@ -72,15 +72,21 @@ const columns: ColumnDef<TreeNode>[] = [
     ),
   },
   {
+    id: "project",
+    header: "Project",
+    meta: { label: "Project", prefix: true, empty: (i) => !i.project, cell: "order-2 max-w-[12rem] text-xs md:text-sm" } satisfies ColumnMeta,
+    cell: ({ row }) => <span title={row.original.item.project} className="block max-w-[12rem] truncate">{row.original.item.project}</span>,
+  },
+  {
     id: "kind",
     header: "Kind",
-    meta: { label: "Kind", cell: "order-2" } satisfies ColumnMeta,
+    meta: { label: "Kind", cell: "order-3" } satisfies ColumnMeta,
     cell: ({ row }) => <KindIcon kind={row.original.item.kind} />,
   },
   {
     id: "title",
     header: "Title",
-    meta: { label: "Title", cell: "order-5 basis-full md:basis-auto" } satisfies ColumnMeta,
+    meta: { label: "Title", cell: "order-6 basis-full md:basis-auto" } satisfies ColumnMeta,
     cell: ({ row, table }) => {
       const { item } = row.original;
       const { matches } = table.options.meta as TableMeta;
@@ -130,7 +136,7 @@ const columns: ColumnDef<TreeNode>[] = [
   {
     id: "status",
     header: "Status",
-    meta: { label: "Status", cell: "order-3" } satisfies ColumnMeta,
+    meta: { label: "Status", cell: "order-4" } satisfies ColumnMeta,
     cell: ({ row, table }) => {
       const { item } = row.original;
       const view = cardView(item);
@@ -151,31 +157,31 @@ const columns: ColumnDef<TreeNode>[] = [
   {
     id: "points",
     header: "Points",
-    meta: { label: "Points", cell: "order-4 md:min-w-[9rem]" } satisfies ColumnMeta,
+    meta: { label: "Points", cell: "order-5 md:min-w-[9rem]" } satisfies ColumnMeta,
     cell: ({ row }) => <PointsCell item={row.original.item} />,
   },
   {
     id: "role",
     header: "Role",
-    meta: { label: "Role", prefix: true, empty: (i) => !i.assignee_role, cell: "order-6 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Role", prefix: true, empty: (i) => !i.assignee_role, cell: "order-7 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => row.original.item.assignee_role || dash,
   },
   {
     id: "agent",
     header: "Agent",
-    meta: { label: "Agent (pinned)", prefix: true, empty: (i) => !i.agent, cell: "order-6 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Agent (pinned)", prefix: true, empty: (i) => !i.agent, cell: "order-7 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => row.original.item.agent ?? dash,
   },
   {
     id: "holder",
     header: "Holder",
-    meta: { label: "Holder", prefix: true, empty: (i) => !i.holder, cell: "order-6 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Holder", prefix: true, empty: (i) => !i.holder, cell: "order-7 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => row.original.item.holder ?? dash,
   },
   {
     id: "priority",
     header: "Priority",
-    meta: { label: "Priority", prefix: true, empty: (i) => isContainer(i), cell: "order-6 text-xs md:text-sm tabular-nums" } satisfies ColumnMeta,
+    meta: { label: "Priority", prefix: true, empty: (i) => isContainer(i), cell: "order-7 text-xs md:text-sm tabular-nums" } satisfies ColumnMeta,
     cell: ({ row }) => {
       const { item } = row.original;
       return item.priority === 0 && item.kind !== "task" && item.kind !== "bug" ? dash : <span className={item.priority === 0 ? "text-muted-foreground" : "font-medium"}>{item.priority}</span>;
@@ -184,7 +190,7 @@ const columns: ColumnDef<TreeNode>[] = [
   {
     id: "tags",
     header: "Tags",
-    meta: { label: "Tags", empty: (i) => i.tags.length === 0, cell: "order-7 basis-full md:basis-auto" } satisfies ColumnMeta,
+    meta: { label: "Tags", empty: (i) => i.tags.length === 0, cell: "order-8 basis-full md:basis-auto" } satisfies ColumnMeta,
     cell: ({ row }) =>
       row.original.item.tags.length === 0 ? (
         dash
@@ -208,14 +214,14 @@ columns.push(
   {
     id: "branch",
     header: "Branch",
-    meta: { label: "Branch", prefix: true, empty: (i) => !i.branch, cell: "order-8 text-xs md:text-sm break-all" } satisfies ColumnMeta,
+    meta: { label: "Branch", prefix: true, empty: (i) => !i.branch, cell: "order-9 text-xs md:text-sm break-all" } satisfies ColumnMeta,
     cell: ({ row }) => row.original.item.branch ?? dash,
   },
   {
     id: "reviewer",
     header: "Reviewer",
     // who reviews it: the session that holds the review, else the one the review is pinned to, else the role
-    meta: { label: "Reviewer", prefix: true, empty: (i) => !(i.reviewer || i.reviewer_agent || i.reviewer_role), cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Reviewer", prefix: true, empty: (i) => !(i.reviewer || i.reviewer_agent || i.reviewer_role), cell: "order-9 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => {
       const { item } = row.original;
       return item.reviewer ?? item.reviewer_agent ?? (item.reviewer_role ? `${item.reviewer_role} (role)` : dash);
@@ -225,7 +231,7 @@ columns.push(
     id: "owner",
     header: "Owner",
     // the owner role; an owner inherited from an ancestor says so in the tooltip
-    meta: { label: "Owner", prefix: true, empty: (i) => !i.owner_role, cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Owner", prefix: true, empty: (i) => !i.owner_role, cell: "order-9 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => {
       const { item } = row.original;
       if (!item.owner_role) return dash;
@@ -235,7 +241,7 @@ columns.push(
   {
     id: "dependencies",
     header: "Dependencies",
-    meta: { label: "Depends on", prefix: true, empty: (i) => i.depends_on.length === 0, cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Depends on", prefix: true, empty: (i) => i.depends_on.length === 0, cell: "order-9 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) =>
       row.original.item.depends_on.length === 0 ? (
         dash
@@ -254,7 +260,7 @@ columns.push(
   {
     id: "review_rounds",
     header: "Review rounds",
-    meta: { label: "Review rounds", prefix: true, empty: (i) => isContainer(i), cell: "order-8 text-xs md:text-sm tabular-nums" } satisfies ColumnMeta,
+    meta: { label: "Review rounds", prefix: true, empty: (i) => isContainer(i), cell: "order-9 text-xs md:text-sm tabular-nums" } satisfies ColumnMeta,
     cell: ({ row }) => {
       const { item } = row.original;
       if (isContainer(item)) return dash;
@@ -265,39 +271,39 @@ columns.push(
   {
     id: "created",
     header: "Created",
-    meta: { label: "Created", prefix: true, empty: (i) => !i.created_at, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
+    meta: { label: "Created", prefix: true, empty: (i) => !i.created_at, cell: "order-10 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
     cell: ({ row }) => when(row.original.item.created_at),
   },
   {
     id: "updated",
     header: "Updated",
-    meta: { label: "Updated", prefix: true, empty: (i) => !i.updated_at, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
+    meta: { label: "Updated", prefix: true, empty: (i) => !i.updated_at, cell: "order-10 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
     cell: ({ row }) => when(row.original.item.updated_at),
   },
   {
     id: "first_started",
     header: "First started",
-    meta: { label: "First started", prefix: true, empty: (i) => !i.first_started_at, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
+    meta: { label: "First started", prefix: true, empty: (i) => !i.first_started_at, cell: "order-10 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
     cell: ({ row }) => when(row.original.item.first_started_at),
   },
   {
     id: "finished",
     header: "Finished",
-    meta: { label: "Finished", prefix: true, empty: (i) => !i.finished_at, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
+    meta: { label: "Finished", prefix: true, empty: (i) => !i.finished_at, cell: "order-10 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
     cell: ({ row }) => when(row.original.item.finished_at),
   },
   {
     id: "issue",
     header: "Issue",
     // a link to the outside tracker: it opens the issue, not the task
-    meta: { label: "Issue", prefix: true, empty: (i) => !i.issue, cell: "order-8 text-xs md:text-sm" } satisfies ColumnMeta,
+    meta: { label: "Issue", prefix: true, empty: (i) => !i.issue, cell: "order-9 text-xs md:text-sm" } satisfies ColumnMeta,
     cell: ({ row }) => (row.original.item.issue ? <IssueLink item={row.original.item} /> : dash),
   },
   {
     id: "tokens",
     header: "Tokens",
     // output + cache writes + fresh input (cache reads would drown the real work); a container: the sum below it
-    meta: { label: "Tokens", prefix: true, empty: (i) => tokenVolume(i.cost?.total) === null, cell: "order-8 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
+    meta: { label: "Tokens", prefix: true, empty: (i) => tokenVolume(i.cost?.total) === null, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
     cell: ({ row }) => <TokensCell item={row.original.item} />,
   },
 );
@@ -365,9 +371,9 @@ export function BacklogTable({ roots, total, pings = {}, matches = null }: { roo
 
   // Paging: the page and the size are in the URL. The rows that count are the visible ones (an
   // open parent's children, not a closed one's), so a page can start or end inside a subtree.
-  const { visible, toggle, reset } = useColumns();
-  const columnVisibility = useMemo(() => Object.fromEntries(COLUMN_OPTIONS.map((c) => [c.id, visible.has(c.id)])), [visible]);
   const { params, setParams } = useFilters();
+  const { visible, toggle, reset } = useColumns(params.get("project") === null || params.get("project") === "");
+  const columnVisibility = useMemo(() => Object.fromEntries(COLUMN_OPTIONS.map((c) => [c.id, visible.has(c.id)])), [visible]);
 
   // Sorting: in the URL. By default it orders the siblings under each parent (the tree stays a
   // tree); the flat list sorts all rows together. A sort by a column that is not shown is no sort.

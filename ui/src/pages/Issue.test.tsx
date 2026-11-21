@@ -134,14 +134,14 @@ describe("the backlog column", () => {
   const row = (title: string) => within(screen.getByRole("treegrid")).getAllByRole("row").find((r) => r.textContent?.includes(title))!;
   async function showIssueColumn() {
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("checkbox", { name: "Issue" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).getByRole("checkbox", { name: "Issue" }));
   }
 
   it("is off by default and offered by the chooser", async () => {
     await backlog();
     expect(headers()).not.toContain("Issue");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    const box = within(screen.getByRole("group", { name: "Columns 10 of 21" })).getByRole("checkbox", { name: "Issue" });
+    const box = within(screen.getByRole("group", { name: "Columns 11 of 22" })).getByRole("checkbox", { name: "Issue" });
     expect(box).not.toBeChecked();
   });
 
@@ -199,7 +199,7 @@ describe("the Issue filter", () => {
     await screen.findByRole("treegrid");
     const select = screen.getByLabelText("Issue") as HTMLSelectElement;
     expect([...select.options].map((o) => o.textContent)).toEqual(["All", "Has an issue", "Has none"]);
-    const titles = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelectorAll("td")[2].textContent);
+    const titles = () => within(screen.getByRole("treegrid")).getAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelector('td[data-label="Title:"]')?.textContent);
     await userEvent.selectOptions(select, "Has an issue");
     expect(url()).toBe("/backlog?issue=has");
     expect(titles()).toEqual(["Has a GitHub issue", "Has a Jira ticket"]);

@@ -63,7 +63,7 @@ const status = () => screen.getByTestId("sort-status");
 describe("the headers", () => {
   it("every column of the table has a button that sorts, and none is sorted by default", async () => {
     await backlog();
-    for (const name of ["ID", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags"]) {
+    for (const name of ["ID", "Project", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags"]) {
       expect(sortButton(name), name).toBeInTheDocument();
       expect(header(name)).toHaveAttribute("aria-sort", "none");
     }
@@ -74,13 +74,28 @@ describe("the headers", () => {
   it("the columns the chooser can add are sortable too", async () => {
     await backlog();
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    const menu = screen.getByRole("group", { name: /^Columns \d+ of 21$/ });
+    const menu = screen.getByRole("group", { name: /^Columns \d+ of 22$/ });
     for (const label of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) await userEvent.click(within(menu).getByRole("checkbox", { name: label }));
     for (const name of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) {
       await click(name);
       expect(header(name)).toHaveAttribute("aria-sort", "ascending");
       expect(params().get("sort")).toBe({ "Review rounds": "review_rounds", "First started": "first_started" }[name] ?? name.toLowerCase());
     }
+  });
+
+  it("sorts by the Project values shown in the table", async () => {
+    await backlog("/backlog", [
+      task("T-1", { title: "Website task", project: "website" }),
+      task("T-2", { title: "Drtasks task", project: "drtasks" }),
+    ]);
+
+    await click("Project");
+    expect(params().get("sort")).toBe("project");
+    expect(header("Project")).toHaveAttribute("aria-sort", "ascending");
+    expect(rowIds()).toEqual(["T-2", "T-1"]);
+    await click("Project");
+    expect(header("Project")).toHaveAttribute("aria-sort", "descending");
+    expect(rowIds()).toEqual(["T-1", "T-2"]);
   });
 });
 
@@ -238,7 +253,8 @@ describe("paging works on the sorted rows and goes back to page 1", () => {
   it("the first page holds the first rows of the sorted order", async () => {
     await backlog("/backlog?sort=points&dir=desc&flat=1", many());
     expect(screen.getByTestId("row-count")).toHaveTextContent("Rows 1 to 50 of 120");
-    const pts = bodyRows().slice(0, 3).map((r) => r.querySelectorAll("td")[4].textContent);
+    const pointsIndex = within(screen.getByRole("treegrid")).getAllByRole("columnheader").findIndex((h) => h.textContent?.startsWith("Points"));
+    const pts = bodyRows().slice(0, 3).map((r) => r.querySelectorAll("td")[pointsIndex].textContent);
     expect(pts[0]!.startsWith("50")).toBe(true);
   });
 
@@ -312,7 +328,7 @@ describe("the column chooser and the clear button", () => {
   it("hiding the sorted column clears the sort", async () => {
     await backlog("/backlog?sort=points");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("checkbox", { name: "Points" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).getByRole("checkbox", { name: "Points" }));
     await waitFor(() => expect(url()).toBe("/backlog"));
     expect(rowIds()[0]).toBe("T-1");
   });
@@ -327,7 +343,7 @@ describe("the column chooser and the clear button", () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ visible: ["id", "title", "points", "branch"] }));
     await backlog("/backlog?sort=points&dir=desc");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 21$/ })).getByRole("button", { name: "Reset to default" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).getByRole("button", { name: "Reset to default" }));
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
     expect(url()).toBe("/backlog?sort=points&dir=desc");
   });

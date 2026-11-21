@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { COLUMN_OPTIONS, DEFAULT_COLUMNS, loadColumns, LOCKED_COLUMNS, parseColumns, saveColumns, STORAGE_KEY, visibleCount } from "@/lib/columns";
+import { COLUMN_OPTIONS, DEFAULT_COLUMNS, forgetProjectColumnChoice, loadColumns, loadProjectColumnChoice, LOCKED_COLUMNS, parseColumns, PROJECT_COLUMN_STORAGE_KEY, resolveVisibleColumns, saveColumns, saveProjectColumnChoice, STORAGE_KEY, visibleCount } from "@/lib/columns";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -9,13 +9,13 @@ afterEach(() => {
 const ids = (set: ReadonlySet<string>) => [...set].sort();
 
 describe("the columns", () => {
-  it("are the ten that exist today, then the ones that are off by default, in table order", () => {
+  it("lists Project after ID, followed by the existing columns in their previous order", () => {
     expect(COLUMN_OPTIONS.map((c) => c.id)).toEqual([
-      "id", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags",
+      "id", "project", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags",
       "branch", "reviewer", "owner", "dependencies", "review_rounds", "created", "updated", "first_started", "finished", "issue", "tokens",
     ]);
     expect(COLUMN_OPTIONS.map((c) => c.label)).toEqual([
-      "ID", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags",
+      "ID", "Project", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags",
       "Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished", "Issue", "Tokens",
     ]);
   });
@@ -91,5 +91,28 @@ describe("the browser's storage", () => {
     });
     expect(ids(loadColumns())).toEqual(ids(DEFAULT_COLUMNS));
     expect(saveColumns(new Set(["title"]))).toBe(false);
+  });
+});
+
+describe("the Project column default", () => {
+  it("shows by default for All projects, not one selected project", () => {
+    expect(resolveVisibleColumns(DEFAULT_COLUMNS, true, null).has("project")).toBe(true);
+    expect(resolveVisibleColumns(DEFAULT_COLUMNS, false, null).has("project")).toBe(false);
+  });
+
+  it("uses a saved Project choice in either project context without changing the saved columns", () => {
+    const saved = new Set(["title", "branch"]);
+    expect([...resolveVisibleColumns(saved, true, false)].sort()).toEqual(["branch", "title"]);
+    expect([...resolveVisibleColumns(saved, false, true)].sort()).toEqual(["branch", "project", "title"]);
+    expect([...saved].sort()).toEqual(["branch", "title"]);
+  });
+
+  it("remembers the explicit choice and Reset forgets it so the contextual default returns", () => {
+    expect(saveProjectColumnChoice(false)).toBe(true);
+    expect(loadProjectColumnChoice()).toBe(false);
+    forgetProjectColumnChoice();
+    expect(localStorage.getItem(PROJECT_COLUMN_STORAGE_KEY)).toBeNull();
+    expect(loadProjectColumnChoice()).toBeNull();
+    expect(resolveVisibleColumns(DEFAULT_COLUMNS, true, loadProjectColumnChoice()).has("project")).toBe(true);
   });
 });

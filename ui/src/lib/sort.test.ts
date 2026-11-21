@@ -33,6 +33,16 @@ describe("the order of each column", () => {
     expect(ids([task("T-7", { title: "same" }), task("T-6", { title: "SAME" })], "title", "asc")).toEqual(["T-6", "T-7"]);
   });
 
+  it("Project is alphabetical and case-insensitive", () => {
+    const t = [
+      task("T-1", { project: "website" }),
+      task("T-2", { project: "drtasks" }),
+      task("T-3", { project: "Funny Sims" }),
+    ];
+    expect(ids(t, "project", "asc")).toEqual(["T-2", "T-3", "T-1"]);
+    expect(ids(t, "project", "desc")).toEqual(["T-1", "T-3", "T-2"]);
+  });
+
   it("Status is by the workflow", () => {
     const order = ["todo", "blocked", "in_progress", "stalled", "in_review", "reviewing", "done", "cancelled"];
     const t = [...order].reverse().map((status, i) => task(`T-${i + 1}`, { status }));

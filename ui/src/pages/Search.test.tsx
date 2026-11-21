@@ -43,7 +43,7 @@ describe("the Backlog", () => {
     await screen.findByRole("treegrid");
     return backend;
   }
-  const shownTitles = () => within(screen.getByRole("treegrid")).queryAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelectorAll("td")[2].textContent);
+  const shownTitles = () => within(screen.getByRole("treegrid")).queryAllByRole("row").filter((r) => r.getAttribute("aria-level")).map((r) => r.querySelector('td[data-label="Title:"]')?.textContent);
 
   it("finds an item by a word in its description or acceptance criteria, which the title search could not", async () => {
     await backlog("/backlog?q=zebra");

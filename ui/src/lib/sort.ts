@@ -46,6 +46,8 @@ function keyOf(column: string, t: Task): number | string | null {
       return orderOf(KIND_ORDER, t.kind);
     case "title":
       return text(t.title);
+    case "project":
+      return text(t.project);
     case "status":
       return orderOf(STATUS_ORDER, t.status);
     case "points":

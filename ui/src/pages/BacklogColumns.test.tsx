@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Backlog } from "./Backlog";
-import { STORAGE_KEY } from "@/lib/columns";
+import { PROJECT_COLUMN_STORAGE_KEY, STORAGE_KEY } from "@/lib/columns";
 import { FakeEventSource } from "@/test/fakeEventSource";
 import { task } from "@/test/fixtures";
 import { mockBackend } from "@/test/mockApi";
@@ -45,7 +45,7 @@ function items() {
   ];
 }
 
-async function backlog(url = "/backlog", tasks = items()) {
+async function backlog(url = "/backlog?project=drtasks", tasks = items()) {
   mockBackend({ tasks });
   const view = renderWithApp(<Backlog />, url);
   await screen.findByRole("treegrid");
@@ -54,14 +54,14 @@ async function backlog(url = "/backlog", tasks = items()) {
 
 const headers = () => within(screen.getByRole("treegrid")).getAllByRole("columnheader").map((h) => h.textContent);
 const button = () => screen.getByRole("button", { name: /^Columns/ });
-const menu = () => screen.getByRole("group", { name: /^Columns \d+ of 21$/ });
+const menu = () => screen.getByRole("group", { name: /^Columns \d+ of 22$/ });
 const box = (label: string) => within(menu()).getByRole("checkbox", { name: label }) as HTMLInputElement;
 const open = async () => userEvent.click(button());
 const row = (title: string) => within(screen.getByRole("treegrid")).getAllByRole("row").find((r) => r.textContent?.includes(title))!;
 const DEFAULTS = ["ID", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags"];
 
 describe("the default", () => {
-  it("shows exactly the ten columns that were shown before, with a closed Columns button above the table", async () => {
+  it("keeps today's ten columns for a single project, with a closed Columns button above the table", async () => {
     await backlog();
     expect(headers()).toEqual(DEFAULTS);
     expect(button()).toHaveAttribute("aria-expanded", "false");
@@ -73,10 +73,78 @@ describe("the default", () => {
     await backlog();
     await open();
     expect(button()).toHaveAttribute("aria-expanded", "true");
-    expect(within(menu()).getAllByRole("checkbox")).toHaveLength(21);
-    expect(within(menu()).getByText("Columns 10 of 21")).toBeInTheDocument();
+    expect(within(menu()).getAllByRole("checkbox")).toHaveLength(22);
+    expect(within(menu()).getByText("Columns 10 of 22")).toBeInTheDocument();
+    expect(box("Project")).not.toBeChecked();
     for (const label of DEFAULTS) expect(box(label)).toBeChecked();
     for (const label of ["Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) expect(box(label)).not.toBeChecked();
+  });
+
+  it("shows Project after ID by default for All projects, including containers and regular items", async () => {
+    const longProject = "A project name long enough to truncate in the cell";
+    await backlog("/backlog", [
+      task("T-1", { kind: "epic", title: "The epic", project: longProject }),
+      task("T-2", { parent: "T-1", title: "A task", project: "website" }),
+    ]);
+
+    expect(headers().slice(0, 3)).toEqual(["ID", "Project", "Kind"]);
+    const containerProject = within(row("The epic")).getByText(longProject);
+    expect(containerProject).toHaveAttribute("title", longProject);
+    expect(containerProject).toHaveClass("truncate");
+    expect(within(row("A task")).getByText("website")).toHaveAttribute("title", "website");
+    await open();
+    expect(box("Project")).toBeChecked();
+    expect(within(menu()).getByText("Columns 11 of 22")).toBeInTheDocument();
+  });
+});
+
+describe("the Project choice", () => {
+  it("preserves a pre-existing saved column list while applying the All projects default", async () => {
+    const saved = JSON.stringify({ visible: ["id", "title", "branch"] });
+    localStorage.setItem(STORAGE_KEY, saved);
+    const first = await backlog("/backlog?project=drtasks");
+    expect(headers()).toEqual(["ID", "Title", "Branch"]);
+    expect(localStorage.getItem(STORAGE_KEY)).toBe(saved);
+
+    first.unmount();
+    await backlog("/backlog");
+    expect(headers()).toEqual(["ID", "Project", "Title", "Branch"]);
+    expect(localStorage.getItem(STORAGE_KEY)).toBe(saved);
+  });
+
+  it("remembers a person's choice across project changes and Reset restores the one-project default", async () => {
+    const first = await backlog("/backlog?project=drtasks");
+    await open();
+    expect(box("Project")).not.toBeChecked();
+    await userEvent.click(box("Project"));
+    expect(headers()).toContain("Project");
+    expect(localStorage.getItem(PROJECT_COLUMN_STORAGE_KEY)).toBe("true");
+
+    first.unmount();
+    await backlog("/backlog?project=website", [task("T-9", { title: "Website item", project: "website" })]);
+    expect(headers()).toContain("Project");
+    await open();
+    await userEvent.click(within(menu()).getByRole("button", { name: "Reset to default" }));
+    expect(headers()).not.toContain("Project");
+    expect(localStorage.getItem(PROJECT_COLUMN_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+  });
+
+  it("remembers an All projects opt-out and Reset restores the contextual default", async () => {
+    const first = await backlog("/backlog");
+    expect(headers()).toContain("Project");
+    await open();
+    await userEvent.click(box("Project"));
+    expect(headers()).not.toContain("Project");
+    expect(localStorage.getItem(PROJECT_COLUMN_STORAGE_KEY)).toBe("false");
+
+    first.unmount();
+    await backlog("/backlog");
+    expect(headers()).not.toContain("Project");
+    await open();
+    await userEvent.click(within(menu()).getByRole("button", { name: "Reset to default" }));
+    expect(headers()).toContain("Project");
+    expect(localStorage.getItem(PROJECT_COLUMN_STORAGE_KEY)).toBeNull();
   });
 });
 
@@ -86,13 +154,13 @@ describe("toggling", () => {
     await open();
     await userEvent.click(box("Branch"));
     expect(headers()).toEqual([...DEFAULTS, "Branch"]);
-    expect(within(menu()).getByText("Columns 11 of 21")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 11 of 22")).toBeInTheDocument();
     expect(within(row("Reviewed item")).getByText("feature/login")).toBeInTheDocument();
     await userEvent.click(box("Kind"));
     expect(headers()).toEqual(["ID", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags", "Branch"]);
     await userEvent.click(box("Branch"));
     expect(headers()).not.toContain("Branch");
-    expect(within(menu()).getByText("Columns 9 of 21")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 9 of 22")).toBeInTheDocument();
   });
 
   it("the new columns show their fields, a dash for missing data, and timestamps as relative time with the exact time on hover", async () => {
@@ -136,7 +204,7 @@ describe("the Title", () => {
     await open();
     for (const label of DEFAULTS.filter((l) => l !== "Title")) await userEvent.click(box(label));
     expect(headers()).toEqual(["Title"]);
-    expect(within(menu()).getByText("Columns 1 of 21")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 1 of 22")).toBeInTheDocument();
     // the tree still works: indentation, expand and collapse
     expect(row("The epic")).toBeDefined();
     await userEvent.click(screen.getByRole("button", { name: "Collapse T-1" }));
@@ -153,7 +221,7 @@ describe("Reset to default", () => {
     expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
     await userEvent.click(within(menu()).getByRole("button", { name: "Reset to default" }));
     expect(headers()).toEqual(DEFAULTS);
-    expect(within(menu()).getByText("Columns 10 of 21")).toBeInTheDocument();
+    expect(within(menu()).getByText("Columns 10 of 22")).toBeInTheDocument();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 });
@@ -182,7 +250,7 @@ describe("the menu", () => {
     await open();
     await userEvent.click(box("Branch"));
     expect(menu()).toBeInTheDocument();
-    await userEvent.click(within(menu()).getByText("Columns 11 of 21"));
+    await userEvent.click(within(menu()).getByText("Columns 11 of 22"));
     expect(menu()).toBeInTheDocument();
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("group", { name: /^Columns/ })).not.toBeInTheDocument();
@@ -295,7 +363,7 @@ describe("with the other features of the table", () => {
     expect(screen.getByTestId("row-count")).toHaveTextContent("Rows 1 to 50 of 61");
     await userEvent.click(screen.getByRole("button", { name: "Next page" }));
     expect(screen.getByTestId("row-count")).toHaveTextContent("Rows 51 to 61 of 61");
-    expect(headers()).toEqual(["Title", "Created"]);
+    expect(headers()).toEqual(["Project", "Title", "Created"]);
   });
 
   it("the row link and the drawer still work with the ID column shown", async () => {
