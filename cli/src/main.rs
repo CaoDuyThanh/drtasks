@@ -9,6 +9,7 @@ mod hold;
 mod codex;
 mod codex_usage;
 mod codex_activity;
+mod codex_rollout;
 mod config;
 mod launch;
 #[cfg(test)]

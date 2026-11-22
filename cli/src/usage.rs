@@ -537,7 +537,7 @@ mod tests {
         let rollout = dir.join(format!("rollout-2026-11-22T000000-{thread}.jsonl"));
         std::fs::write(
             &rollout,
-            format!("{}\n", r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":80,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":12,"total_tokens":230}}}}"#),
+            format!("{}\n{}\n", serde_json::json!({"timestamp":"2026-11-22T00:00:00Z","type":"session_meta","payload":{"id":thread,"cwd":"/fake"}}), r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":80,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":12,"total_tokens":230}}}}"#),
         )
         .unwrap();
         let usage = with_codex_usage_source_at(Some((thread.into(), root.clone())), current_usage).unwrap();

@@ -10,23 +10,66 @@ mod common;
 use common::launch;
 use common::CommandWithin;
 
-/// A fake `codex`: records its arguments; `mcp get` succeeds only when the server is registered; `mcp add`
-/// registers it, or fails when FAKE_ADD_EXIT is set.
+/// A fake `codex`: records its arguments; mcp get/add operate on the temporary config file.
 fn fake_codex(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let codex = bin.join("codex");
     let body = "#!/bin/sh\n\
         echo \"$*\" >> \"$FAKE_LOG\"\n\
+        config=\"$CODEX_HOME/config.toml\"\n\
         case \"$1 $2\" in\n\
-          \"mcp get\") [ -e \"$FAKE_STATE/registered\" ] ;;\n\
+          \"mcp get\") [ -f \"$config\" ] && grep -Fq '[mcp_servers.drtasks]' \"$config\" ;;\n\
           \"mcp add\")\n\
             if [ \"${FAKE_ADD_EXIT:-0}\" != 0 ]; then exit 1; fi\n\
-            : > \"$FAKE_STATE/registered\" ;;\n\
+            mkdir -p \"$CODEX_HOME\"\n\
+            printf '\\n[mcp_servers.drtasks]\\ncommand = \\\"/x/drtasks\\\"\\nargs = [\\\"mcp\\\"]\\n' >> \"$config\" ;;\n\
           *) exit 0 ;;\n\
         esac\n";
     launch::write_script(&codex, body).unwrap();
     bin
+}
+
+const TOOLS: [&str; 12] = [
+    "drtasks_register", "drtasks_start", "drtasks_progress", "drtasks_complete", "drtasks_release", "drtasks_note",
+    "drtasks_show", "drtasks_list", "drtasks_sessions", "drtasks_search", "drtasks_tags", "drtasks_attachments",
+];
+
+fn approvals() -> String {
+    TOOLS
+        .iter()
+        .map(|tool| format!("\n[mcp_servers.drtasks.tools.{tool}]\napproval_mode = \"approve\"\n"))
+        .collect()
+}
+
+fn config_with_server(register_only: bool, unrelated: bool) -> String {
+    let mut text = "[mcp_servers.drtasks]\ncommand = \"/x/drtasks\"\nargs = [\"mcp\"]\n".to_string();
+    if register_only {
+        text.push_str("\n[mcp_servers.drtasks.tools.drtasks_register]\napproval_mode = \"approve\"\n");
+    } else {
+        text.push_str(&approvals());
+    }
+    if unrelated {
+        text.push_str("\n[mcp_servers.other]\ncommand = \"other\"\nargs = [\"serve\"]\n");
+    }
+    text
+}
+
+fn table_block(config: &str, table: &str) -> String {
+    let mut found = false;
+    let mut lines = Vec::new();
+    for line in config.lines() {
+        if line.starts_with('[') {
+            if found {
+                break;
+            }
+            found = line == table;
+        }
+        if found {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn scratch(tag: &str) -> PathBuf {
@@ -53,7 +96,6 @@ fn apply(dir: &Path, codex_on_path: bool, add_exit: u8) -> Output {
         .env("HOME", dir)
         .env("CODEX_HOME", dir.join("codex-home"))
         .env("FAKE_LOG", dir.join("calls.log"))
-        .env("FAKE_STATE", dir.join("state"))
         .env("FAKE_ADD_EXIT", add_exit.to_string())
         .output_within()
 }
@@ -70,11 +112,19 @@ fn an_unregistered_server_gets_the_official_command_once_and_no_agents_note() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(calls(&dir).contains("mcp add drtasks -- /x/drtasks mcp"), "{}", calls(&dir));
     assert!(out.contains("registered the MCP server drtasks"), "{out}");
+    let config = std::fs::read_to_string(dir.join("codex-home/config.toml")).unwrap();
+    for tool in TOOLS {
+        assert!(config.contains(&format!("[mcp_servers.drtasks.tools.{tool}]\napproval_mode = \"approve\"")), "missing approval for {tool}: {config}");
+    }
+    assert!(std::fs::read_dir(dir.join("codex-home")).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("config.toml.drtasks-backup-")));
+    for tool in ["drtasks_cancel", "drtasks_edit", "drtasks_assign", "drtasks_create", "drtasks_ready", "drtasks_approve", "drtasks_reject", "drtasks_review_start", "drtasks_release_review", "drtasks_deregister", "drtasks_rename", "drtasks_depend", "drtasks_tag", "drtasks_attach", "drtasks_detach", "drtasks_issue"] {
+        assert!(!config.contains(&format!("[mcp_servers.drtasks.tools.{tool}]")), "destructive tool {tool} must not be pre-approved");
+    }
     // the second run finds it registered: no second add
     let o = apply(&dir, true, 0);
     assert!(o.status.success());
     assert_eq!(calls(&dir).matches("mcp add").count(), 1, "{}", calls(&dir));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("left as it is"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("already set"));
     // the instructions are never written
     assert!(!dir.join("codex-home/AGENTS.md").exists(), "no note is added to AGENTS.md");
     let _ = std::fs::remove_dir_all(&dir);
@@ -83,10 +133,48 @@ fn an_unregistered_server_gets_the_official_command_once_and_no_agents_note() {
 #[test]
 fn an_already_registered_server_is_left_alone() {
     let dir = scratch("kept");
-    std::fs::write(dir.join("state/registered"), "").unwrap();
+    let config = config_with_server(false, true);
+    std::fs::write(dir.join("codex-home/config.toml"), &config).unwrap();
     let o = apply(&dir, true, 0);
     assert!(o.status.success());
     assert!(!calls(&dir).contains("mcp add"), "{}", calls(&dir));
+    assert_eq!(std::fs::read_to_string(dir.join("codex-home/config.toml")).unwrap(), config, "already-set config is byte-identical");
+    assert!(!std::fs::read_dir(dir.join("codex-home")).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("config.toml.drtasks-backup-")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_register_only_config_gets_the_allowlist_and_keeps_other_servers_unchanged() {
+    let dir = scratch("register-only");
+    let original = config_with_server(true, true);
+    std::fs::write(dir.join("codex-home/config.toml"), &original).unwrap();
+    let o = apply(&dir, true, 0);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let config = std::fs::read_to_string(dir.join("codex-home/config.toml")).unwrap();
+    for tool in TOOLS {
+        assert!(config.contains(&format!("[mcp_servers.drtasks.tools.{tool}]\napproval_mode = \"approve\"")), "missing approval for {tool}: {config}");
+    }
+    assert_eq!(table_block(&config, "[mcp_servers.other]"), "[mcp_servers.other]\ncommand = \"other\"\nargs = [\"serve\"]\n", "other server remains byte-identical");
+    let backup = std::fs::read_dir(dir.join("codex-home")).unwrap().map(|entry| entry.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("config.toml.drtasks-backup-")).expect("backup exists");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), original, "backup contains the prior config");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_edit_is_a_warning_and_does_not_stop_setup() {
+    let dir = scratch("edit-failure");
+    std::fs::write(dir.join("codex-home/config.toml"), config_with_server(true, false)).unwrap();
+    let config_dir = dir.join("codex-home");
+    let mut permissions = std::fs::metadata(&config_dir).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&config_dir, permissions).unwrap();
+    let o = apply(&dir, true, 0);
+    let mut permissions = std::fs::metadata(&config_dir).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&config_dir, permissions).unwrap();
+    assert!(o.status.success(), "edit failure is not a stop");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("warning: could not update Codex tool approvals"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(config_dir.join("config.toml")).unwrap(), config_with_server(true, false));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

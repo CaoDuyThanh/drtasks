@@ -1,89 +1,122 @@
 #!/usr/bin/env bash
-# Tests of scripts/codex-setup.sh (T-108): the decision as a plain function, and apply with a FAKE codex on a
-# temporary PATH and a temporary CODEX_HOME. The real ~/.codex and the real codex are never touched here.
-# Run it under a deadline: scripts/codex-setup-test.sh
+# Codex tool approvals with a fake Codex and a temporary CODEX_HOME. Never touches ~/.codex.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SETUP="$ROOT/scripts/codex-setup.sh"
-# shellcheck source=codex-setup.sh
-. "$SETUP"
-
+TOOLS="drtasks_register drtasks_start drtasks_progress drtasks_complete drtasks_release drtasks_note drtasks_show drtasks_list drtasks_sessions drtasks_search drtasks_tags drtasks_attachments"
 failures=0
 checks=0
-expect_eq() { # expect_eq <description> <expected> <actual>
+
+expect_eq() {
   checks=$((checks + 1))
   if [ "$2" = "$3" ]; then return 0; fi
   failures=$((failures + 1))
   echo "FAILED: $1: expected [$2] got [$3]"
 }
-expect_contains() { # expect_contains <description> <text> <needle>
+expect_contains() {
   checks=$((checks + 1))
   case "$2" in *"$3"*) return 0 ;; esac
   failures=$((failures + 1))
   echo "FAILED: $1: [$2] does not contain [$3]"
 }
-check() { # check <description> <command...>
+expect_not_contains() {
   checks=$((checks + 1))
-  if "$@"; then return 0; fi
-  failures=$((failures + 1))
-  echo "FAILED: $1"
+  case "$2" in *"$3"*) failures=$((failures + 1)); echo "FAILED: $1: unexpectedly contains [$3]" ;; *) return 0 ;; esac
 }
 
-# ---- the decision: a plain function of two facts ----
-expect_contains "no codex: skip, with the reason" "$(decision 0 0)" "skip: the codex command is not installed"
-expect_contains "no codex and a registration: still skip (nothing to check)" "$(decision 0 1)" "skip:"
-expect_eq "codex, not registered: add" "add" "$(decision 1 0)"
-expect_eq "codex, already registered: keep (not added again, not changed)" "keep" "$(decision 1 1)"
-
-# ---- apply with a fake codex: a temporary folder for the fake, its log and its state, and CODEX_HOME ----
 tmp="$(mktemp -d)"
-mkdir -p "$tmp/bin" "$tmp/codex-home" "$tmp/state"
+mkdir -p "$tmp/bin"
 cat > "$tmp/bin/codex" <<'FAKE'
 #!/bin/sh
 echo "$*" >> "$FAKE_LOG"
+config="$CODEX_HOME/config.toml"
 case "$1 $2" in
-  "mcp get") [ -e "$FAKE_STATE/registered" ] ;;
+  "mcp get") [ -f "$config" ] && grep -Fq '[mcp_servers.drtasks]' "$config" ;;
   "mcp add")
     [ "${FAKE_ADD_EXIT:-0}" = 0 ] || exit "$FAKE_ADD_EXIT"
-    : > "$FAKE_STATE/registered" ;;
+    mkdir -p "$CODEX_HOME"
+    printf '\n[mcp_servers.drtasks]\ncommand = "/x/drtasks"\nargs = ["mcp"]\n' >> "$config" ;;
   *) exit 0 ;;
 esac
 FAKE
 chmod +x "$tmp/bin/codex"
-# a run of apply with a clean environment: the fake codex first on PATH, the temporary CODEX_HOME
-run_apply() { # run_apply <with codex 0|1> <drtasks command> [FAKE_ADD_EXIT]
-  local path="/usr/bin:/bin"
-  [ "$1" = 1 ] && path="$tmp/bin:/usr/bin:/bin"
-  env -i PATH="$path" HOME="$tmp" CODEX_HOME="$tmp/codex-home" FAKE_LOG="$tmp/calls.log" FAKE_STATE="$tmp/state" \
-    FAKE_ADD_EXIT="${3:-0}" timeout 30 bash "$SETUP" apply "$2" 2>"$tmp/err"
+
+run_apply() {
+  env -i PATH="$tmp/bin:/usr/bin:/bin" HOME="$tmp/home" CODEX_HOME="$1" FAKE_LOG="$tmp/calls.log" FAKE_ADD_EXIT="${2:-0}" \
+    timeout 30 bash "$SETUP" apply /x/drtasks 2>"$tmp/err"
 }
+approved() {
+  local cfg="$1" tool
+  for tool in $TOOLS; do
+    grep -Fq "[mcp_servers.drtasks.tools.$tool]" "$cfg" || return 1
+    awk -v table="[mcp_servers.drtasks.tools.$tool]" 'index($0, table) { in_table=1; next } /^\[/ { in_table=0 } in_table && $0 ~ /^approval_mode[[:space:]]*=[[:space:]]*"approve"[[:space:]]*$/ { found=1 } END { exit !found }' "$cfg" || return 1
+  done
+}
+
+# Fresh config: add the server, then back up its pre-approval config and add only the allowlist.
+fresh="$tmp/fresh"
+mkdir -p "$fresh"
 : > "$tmp/calls.log"
+out="$(run_apply "$fresh")"; rc=$?
+expect_eq "fresh setup exits successfully" 0 "$rc"
+expect_contains "fresh setup adds the MCP server" "$out $(cat "$tmp/calls.log")" "mcp add drtasks -- /x/drtasks mcp"
+expect_eq "fresh setup approves every agent-flow and read-only tool" 0 "$(approved "$fresh/config.toml" && echo 0 || echo 1)"
+expect_eq "fresh setup leaves destructive tools unapproved" 0 "$(grep -Ec '^\[mcp_servers\.drtasks\.tools\.(drtasks_cancel|drtasks_edit|drtasks_assign|drtasks_create|drtasks_ready|drtasks_approve|drtasks_reject|drtasks_review_start|drtasks_release_review|drtasks_deregister|drtasks_rename|drtasks_depend|drtasks_tag|drtasks_attach|drtasks_detach|drtasks_issue)\]' "$fresh/config.toml" || true)"
+expect_eq "fresh setup backs up server config before editing it" 1 "$(find "$fresh" -maxdepth 1 -name 'config.toml.drtasks-backup-*' | wc -l | tr -d ' ')"
 
-out="$(run_apply 0 /x/drtasks)"; rc=$?
-expect_eq "no codex: exit 0" "0" "$rc"
-expect_contains "no codex: a skip line" "$out" "not installed"
-expect_eq "no codex: codex is never called" "" "$(cat "$tmp/calls.log")"
+# The real host's current shape: server registered, only drtasks_register approved.
+register_only="$tmp/register-only"
+mkdir -p "$register_only"
+cat > "$register_only/config.toml" <<'TOML'
+[mcp_servers.drtasks]
+command = "/x/drtasks"
+args = ["mcp"]
 
-out="$(run_apply 1 /x/drtasks)"; rc=$?
-expect_eq "not registered: exit 0" "0" "$rc"
-expect_contains "not registered: the official command is printed" "$out" "codex mcp add drtasks -- /x/drtasks mcp"
-expect_contains "the official command is run" "$(cat "$tmp/calls.log")" "mcp add drtasks -- /x/drtasks mcp"
+[mcp_servers.drtasks.tools.drtasks_register]
+approval_mode = "approve"
 
+[mcp_servers.other]
+command = "other"
+args = ["serve"]
+TOML
+cp "$register_only/config.toml" "$tmp/register-only.before"
 : > "$tmp/calls.log"
-out="$(run_apply 1 /x/drtasks)"; rc=$?
-expect_eq "already registered: exit 0" "0" "$rc"
-expect_contains "already registered: left as it is" "$out" "left as it is"
-expect_eq "already registered: add is not called again" "0" "$(grep -c 'mcp add' "$tmp/calls.log")"
+out="$(run_apply "$register_only")"; rc=$?
+expect_eq "register-only setup exits successfully" 0 "$rc"
+expect_eq "register-only setup does not re-register the server" 0 "$(grep -c 'mcp add' "$tmp/calls.log" || true)"
+expect_eq "register-only setup fills the allowlist" 0 "$(approved "$register_only/config.toml" && echo 0 || echo 1)"
+other="$(awk 'BEGIN { found=0 } /^\[mcp_servers\.other\]$/ { found=1 } found && /^\[/ && $0 != "[mcp_servers.other]" { exit } found { print }' "$register_only/config.toml")"
+expect_eq "register-only setup leaves the other server block unchanged" $'[mcp_servers.other]\ncommand = "other"\nargs = ["serve"]' "$other"
+expect_eq "register-only setup writes one original-config backup" 1 "$(find "$register_only" -maxdepth 1 -name 'config.toml.drtasks-backup-*' | wc -l | tr -d ' ')"
+backup="$(find "$register_only" -maxdepth 1 -name 'config.toml.drtasks-backup-*' | head -n 1)"
+expect_eq "backup preserves the pre-change config" "$(cat "$tmp/register-only.before")" "$(cat "$backup")"
 
-rm -f "$tmp/state/registered"
+# Fully set config: no new backup and byte-identical output.
+fully_set="$tmp/fully-set"
+mkdir -p "$fully_set"
+cp "$register_only/config.toml" "$fully_set/config.toml"
+fully_set_before="$(sha256sum "$fully_set/config.toml" | cut -d' ' -f1)"
 : > "$tmp/calls.log"
-out="$(run_apply 1 /x/drtasks 1)"; rc=$?
-expect_eq "a failed add is a warning, not a stop" "0" "$rc"
-expect_contains "a failed add says how to register it by hand" "$(cat "$tmp/err")" "register it yourself: codex mcp add drtasks -- /x/drtasks mcp"
+out="$(run_apply "$fully_set")"; rc=$?
+expect_eq "fully configured setup exits successfully" 0 "$rc"
+expect_eq "fully configured setup is byte-identical" "$fully_set_before" "$(sha256sum "$fully_set/config.toml" | cut -d' ' -f1)"
+expect_eq "fully configured setup does not add a backup" 0 "$(find "$fully_set" -maxdepth 1 -name 'config.toml.drtasks-backup-*' | wc -l | tr -d ' ')"
 
-check test ! -e "$tmp/codex-home/AGENTS.md"
-expect_eq "no note is added to AGENTS.md (the person's decision)" "0" "$(find "$tmp/codex-home" -name 'AGENTS.md*' | wc -l | tr -d ' ')"
+# A failed edit must warn and return success, not break install.sh.
+failed="$tmp/failed-edit"
+mkdir -p "$failed"
+cat > "$failed/config.toml" <<'TOML'
+[mcp_servers.drtasks]
+command = "/x/drtasks"
+args = ["mcp"]
+TOML
+chmod 555 "$failed"
+out="$(run_apply "$failed")"; rc=$?
+chmod 755 "$failed"
+expect_eq "failed config edit is not an install stop" 0 "$rc"
+expect_contains "failed config edit prints a warning" "$(cat "$tmp/err")" "warning: could not update Codex tool approvals"
+expect_not_contains "failed config edit leaves the file unapproved" "$(cat "$failed/config.toml")" '[mcp_servers.drtasks.tools.drtasks_register]'
 
 rm -rf "$tmp"
 echo "codex-setup-test: $((checks - failures)) of $checks checks passed"

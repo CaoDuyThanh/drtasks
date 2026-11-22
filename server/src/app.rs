@@ -221,6 +221,7 @@ pub fn router(state: AppState) -> Router {
         .route("/wait", get(wait))
         .route("/hold", get(hold))
         .route("/tasks", post(create_task).get(list_tasks))
+        .route("/tasks/:id/delivery", get(task_delivery_state))
         .route("/tasks/:id", get(show_task).patch(edit_task))
         .route("/tasks/:id/start", post(start_task))
         .route("/tasks/:id/progress", post(progress_task))
@@ -998,6 +999,11 @@ pub(crate) async fn show_task(State(s): State<AppState>, Path(id): Path<String>)
         (task, events, children)
     };
     Ok(Json(json!({ "task": task, "events": events, "children": children })))
+}
+
+/// The host bridge's compact, read-only check before it queues a Codex message.
+async fn task_delivery_state(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(s.db().task_delivery_state(&id)?)))
 }
 
 #[derive(Deserialize)]

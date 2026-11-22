@@ -125,35 +125,6 @@ pub fn codex_home_from(env_home: Option<&str>, home: Option<&str>) -> Option<Pat
         })
 }
 
-fn find_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
-    if !valid_thread_id(thread_id) {
-        return None;
-    }
-    let suffix = format!("-{thread_id}.jsonl");
-    let mut dirs = vec![codex_home.join("sessions")];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                dirs.push(path);
-            } else if kind.is_file() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("rollout-") && name.ends_with(&suffix) {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// An incremental reader for one Codex thread. A bridge restart scans the file once to recover the
 /// latest cumulative snapshot; re-reading the same snapshot is harmless because the server stores absolutes.
 #[derive(Debug)]
@@ -183,7 +154,7 @@ impl Reader {
         let path = match &self.path {
             Some(path) if path.is_file() => path.clone(),
             _ => {
-                let path = find_rollout(&self.codex_home, &self.thread_id)?;
+                let path = crate::codex_rollout::find_rollout(&self.codex_home, &self.thread_id)?;
                 self.path = Some(path.clone());
                 path
             }
@@ -329,7 +300,8 @@ mod tests {
         std::fs::create_dir_all(&day).unwrap();
         let thread = "c75c631b-d925-40e4-b69b-264f807b1752";
         let file = day.join(format!("rollout-2026-11-22T000000-{thread}.jsonl"));
-        std::fs::write(&file, format!("{TOKEN_COUNT}\n")).unwrap();
+        let header = serde_json::json!({"timestamp":"2026-11-22T00:00:00Z","type":"session_meta","payload":{"id":thread,"cwd":"/fake"}});
+        std::fs::write(&file, format!("{header}\n{TOKEN_COUNT}\n")).unwrap();
         let mut reader = Reader::new(thread, root.clone());
         let first = reader.read().unwrap();
         assert_eq!(first, counts(140, 12_477, 0, 6_784));

@@ -7,7 +7,7 @@
 mod search;
 pub use search::{SearchFilters, SearchRequest};
 
-use drtasks_types::{Attachment, Cost, Waiting, EditTask, NewTask, Progress, ProgressNote, Segment, Session, Span, Task, TaskEvent, Tokens, UsageReport, KINDS};
+use drtasks_types::{Attachment, Cost, Waiting, EditTask, NewTask, Progress, ProgressNote, Segment, Session, Span, Task, TaskDeliveryState, TaskEvent, Tokens, UsageReport, KINDS};
 use crate::clock::Clock;
 use crate::settings::{AttachmentLimits, CodexSettings, LimitSettings, ReviewSettings};
 use crate::live::LiveSessions;
@@ -5587,6 +5587,27 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((task, events))
+    }
+
+    /// The bridge's lightweight per-delivery check; unlike `get_task`, this reads no event history,
+    /// token rollups, children or attachments.
+    pub fn task_delivery_state(&self, id: &str) -> Result<TaskDeliveryState> {
+        let num = parse_num(id).ok_or_else(|| DbError::NotFound(id.to_string()))?;
+        self.conn
+            .query_row(
+                "SELECT status, holder_id, reviewer_id, received_at FROM tasks WHERE num = ?1",
+                params![num],
+                |row| {
+                    Ok(TaskDeliveryState {
+                        status: row.get(0)?,
+                        holder_id: row.get(1)?,
+                        reviewer_id: row.get(2)?,
+                        received_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(id.to_string()))
     }
 
     /// `-N seconds`: the window back from now in which a heartbeat keeps a Codex session reachable.

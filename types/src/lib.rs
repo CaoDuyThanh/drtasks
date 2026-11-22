@@ -201,6 +201,28 @@ pub struct Task {
     pub updated_at: String,
 }
 
+/// The small server payload the Codex bridge re-reads before queuing a delivery.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TaskDeliveryState {
+    pub status: String,
+    #[serde(default)]
+    pub holder_id: Option<String>,
+    #[serde(default)]
+    pub reviewer_id: Option<String>,
+    #[serde(default)]
+    pub received_at: Option<String>,
+}
+
+impl TaskDeliveryState {
+    pub fn is_held_by(&self, session_id: &str) -> bool {
+        match self.status.as_str() {
+            "in_progress" => self.holder_id.as_deref() == Some(session_id),
+            "reviewing" => self.reviewer_id.as_deref() == Some(session_id),
+            _ => false,
+        }
+    }
+}
+
 /// Token counts, four kinds kept apart (over 99% of the volume is a session re-reading its context,
 /// so one total would mostly measure how long it ran). `None` is UNKNOWN (shown as n/a), never 0.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]

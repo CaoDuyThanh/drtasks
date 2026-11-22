@@ -69,6 +69,12 @@ pub struct Delivery {
     pub read_error: Option<String>,
 }
 
+type DeliveryState = drtasks_types::TaskDeliveryState;
+
+fn delivery_state_from_payload(value: &serde_json::Value) -> Result<DeliveryState, String> {
+    serde_json::from_value(value.clone()).map_err(|e| format!("the server sent an invalid task delivery state: {e}"))
+}
+
 /// The state file: the agents the bridge looks after.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BridgeState {
@@ -697,9 +703,9 @@ impl Server for Remote<'_> {
         self.client.post(&format!("/api/tasks/{task}/progress"), serde_json::json!({"name": name, "note": note})).map(|_| ()).map_err(|e| e.to_string())
     }
 
-    fn delivery_received(&mut self, task: &str) -> Result<bool, String> {
-        let v = self.client.get(&format!("/api/tasks/{task}"), &[]).map_err(|e| e.to_string())?;
-        Ok(v.get("received_at").and_then(serde_json::Value::as_str).is_some())
+    fn delivery_state(&mut self, task: &str) -> Result<DeliveryState, String> {
+        let v = self.client.get(&format!("/api/tasks/{task}/delivery"), &[]).map_err(|e| e.to_string())?;
+        delivery_state_from_payload(&v)
     }
 
     fn owner_note(&mut self, task: &str, text: &str) -> Result<usize, String> {
@@ -748,8 +754,10 @@ pub trait Server: Waits {
     }
     /// A progress note of the agent on the task: it acknowledges the pick.
     fn progress(&mut self, task: &str, session_id: &str, note: &str) -> Result<(), String>;
-    /// Whether the holder's first call made the delivery receipt visible to the server.
-    fn delivery_received(&mut self, _task: &str) -> Result<bool, String> { Ok(false) }
+    /// The current server state before any task delivery, retry, nudge or owner notice.
+    fn delivery_state(&mut self, _task: &str) -> Result<DeliveryState, String> {
+        Err("delivery state is unavailable".into())
+    }
     /// A note to every session of the owner role of the task; the number of sessions that got it.
     fn owner_note(&mut self, task: &str, text: &str) -> Result<usize, String>;
 }
@@ -786,28 +794,112 @@ fn start_delivery(work: Work, id: String) -> Delivery {
     }
 }
 
+/// Reconciles persisted delivery markers with the server before they can block a new wait.
+/// A failed state read is omitted from `states`, so that record is retained until the server can
+/// confirm whether it is still held.
+fn prune_agent_deliveries(agent: &mut Agent, states: &HashMap<String, DeliveryState>) {
+    let session_id = identity_key(agent).to_string();
+    let still_held = |task: &str| states.get(task).is_none_or(|state| state.is_held_by(&session_id));
+    agent.deliveries.retain(|delivery| {
+        states.get(&delivery.task).is_none_or(|state| state.is_held_by(&session_id) && state.received_at.is_none())
+    });
+    agent.delivered.retain(|task| still_held(task));
+}
+
+/// Refreshes every task referenced by the bridge state, then removes finished/reassigned work and
+/// already-received queue messages. Called on startup and each pass before the free-agent decision.
+fn refresh_delivery_records(state: &mut BridgeState, server: &mut dyn Server, say: &mut dyn FnMut(&str)) {
+    for agent in &mut state.agents {
+        let mut tasks: HashSet<String> = agent.deliveries.iter().map(|d| d.task.clone()).collect();
+        tasks.extend(agent.delivered.iter().cloned());
+        let mut states = HashMap::new();
+        for task in tasks {
+            match server.delivery_state(&task) {
+                Ok(status) => { states.insert(task, status); }
+                Err(error) => say(&format!("{}: cannot validate its stored delivery yet: {error}", agent.name)),
+            }
+        }
+        prune_agent_deliveries(agent, &states);
+    }
+}
+
+/// Prevent two bridge processes from independently queueing the same server arrival. The lock is
+/// tied to the state file; a crashed process leaves a pid marker that the next run can reclaim.
+#[derive(Debug)]
+struct RunLock {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl RunLock {
+    fn acquire(state_path: &Path) -> Result<Self, String> {
+        let path = state_path.with_extension("lock");
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create bridge state directory {}: {e}", parent.display()))?;
+        }
+        let pid = std::process::id();
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    if let Err(error) = writeln!(file, "{pid}").and_then(|_| file.sync_all()) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("cannot write bridge lock {}: {error}", path.display()));
+                    }
+                    return Ok(Self { path, pid });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let owner = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok());
+                    let running = owner.is_some_and(|owner| {
+                        if Path::new("/proc").is_dir() { Path::new("/proc").join(owner.to_string()).exists() } else { true }
+                    });
+                    if running {
+                        return Err(format!("another bridge process (pid {}) already uses {}", owner.unwrap(), state_path.display()));
+                    }
+                    std::fs::remove_file(&path).map_err(|e| format!("cannot remove stale bridge lock {}: {e}", path.display()))?;
+                }
+                Err(error) => return Err(format!("cannot create bridge lock {}: {error}", path.display())),
+            }
+        }
+        Err(format!("cannot acquire bridge lock {}", path.display()))
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).is_ok_and(|text| text.trim() == self.pid.to_string()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn deliver(agent: &mut Agent, now: f64, codex: &mut dyn Codex, server: &mut dyn Server, settings: Settings, say: &mut dyn FnMut(&str)) {
     let thread = agent.thread.clone();
     let name = agent.name.clone();
     let session_id = identity_key(agent).to_string();
     // one message at a time: only the first delivery is worked on
-    let Some(d) = agent.deliveries.first_mut() else { return };
-    let received = if d.ack {
-        match server.delivery_received(&d.task) {
-            Ok(received) => received,
-            Err(e) => {
-                say(&format!("{name}: could not check whether {} was received: {e}", d.task));
-                return;
-            }
+    let Some(pending) = agent.deliveries.first() else { return };
+    let task = pending.task.clone();
+    let id = pending.id.clone();
+    let delivery_state = match server.delivery_state(&task) {
+        Ok(state) => state,
+        Err(e) => {
+            say(&format!("{name}: could not check the current state of {task}: {e}"));
+            return;
         }
-    } else {
-        false
     };
-    if received {
-        say(&format!("{name}: {} receipt recorded; delivery {} is complete", d.task, d.id));
+    if !delivery_state.is_held_by(&session_id) {
+        say(&format!("{name}: dropping delivery {} for {} because it is no longer active with this session", id, task));
+        agent.deliveries.remove(0);
+        agent.delivered.retain(|item| item != &task);
+        return;
+    }
+    if delivery_state.received_at.is_some() {
+        say(&format!("{name}: {} receipt recorded; delivery {} is complete", task, id));
         agent.deliveries.remove(0);
         return;
     }
+    let Some(d) = agent.deliveries.first_mut() else { return };
     let activity = if d.attempts == 0 {
         // The initial queue does not need an activity read: the first successful queue is the
         // transport handoff. Activity only gates retries after that.
@@ -908,6 +1000,7 @@ pub fn run(
     now: &dyn Fn() -> f64,
     say: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
+    let _run_lock = RunLock::acquire(state_path)?;
     let queue_ok = match codex.version() {
         Ok(v) => {
             say(&format!("codex {v}"));
@@ -946,6 +1039,8 @@ pub fn run(
                 Some(HashMap::new())
             }
         };
+        // Reconcile persisted records before they can prevent a session from receiving new work.
+        refresh_delivery_records(&mut state, server, say);
         let mut eligible = HashSet::new();
         let route_matches = |agent: &Agent| server_threads.as_ref().map_or(true, |threads| route(agent, threads) == Route::Deliver);
         for agent in &state.agents {
@@ -1041,7 +1136,7 @@ pub fn run(
                 Arrival::Work(session_id, works) if state.agents.iter().any(|a| identity_key(a) == session_id && eligible.contains(&session_id)) => match state.agents.iter_mut().find(|a| identity_key(a) == session_id && route_matches(a)) {
                     Some(agent) => {
                         for work in works {
-                            if work.ack && agent.delivered.contains(&work.task) {
+                            if work.ack && (agent.delivered.contains(&work.task) || agent.deliveries.iter().any(|d| d.ack && d.task == work.task)) {
                                 say(&format!("{}: {} was already delivered and is still held: not delivered again", agent.name, work.task));
                                 continue;
                             }
@@ -1326,6 +1421,8 @@ mod tests {
         answer_anyway: bool,
         progress: Vec<(String, String, String)>,
         received: HashSet<String>,
+        delivery_states: HashMap<String, DeliveryState>,
+        delivery_holder: Option<String>,
         owner_notes: Vec<(String, String)>,
         segment_starts: Vec<(String, String, crate::codex_usage::TokenCounts, Option<String>)>,
         segment_updates: Vec<(String, String, crate::codex_usage::TokenCounts, Option<String>)>,
@@ -1377,8 +1474,17 @@ mod tests {
             self.progress.push((task.into(), name.into(), note.into()));
             Ok(())
         }
-        fn delivery_received(&mut self, task: &str) -> Result<bool, String> {
-            Ok(self.received.contains(task))
+        fn delivery_state(&mut self, task: &str) -> Result<DeliveryState, String> {
+            let mut state = self.delivery_states.get(task).cloned().unwrap_or_else(|| DeliveryState {
+                status: "in_progress".into(),
+                holder_id: Some(self.delivery_holder.clone().unwrap_or_else(|| "codex-1".into())),
+                reviewer_id: None,
+                received_at: None,
+            });
+            if self.received.contains(task) {
+                state.received_at = Some("2026-11-22T00:00:00Z".into());
+            }
+            Ok(state)
         }
         fn segment_start(&mut self, task: &str, session_id: &str, usage: crate::codex_usage::TokenCounts, model: Option<&str>) -> Result<(), String> {
             self.segment_starts.push((task.into(), session_id.into(), usage, model.map(str::to_string)));
@@ -1404,12 +1510,147 @@ mod tests {
         Facts { received, idle: !busy, running: busy, attempts, waited, timeout: 120.0, notified }
     }
 
+    #[test]
+    fn startup_pruning_drops_finished_or_reassigned_records_but_keeps_a_received_active_marker() {
+        let mut a = agent("codex-1", "t-1");
+        a.deliveries = vec![
+            start_delivery(work("T-1"), "active-received".into()),
+            start_delivery(work("T-2"), "done".into()),
+            start_delivery(work("T-3"), "reassigned".into()),
+        ];
+        a.delivered = vec!["T-1".into(), "T-2".into(), "T-3".into()];
+        let states = HashMap::from([
+            ("T-1".into(), DeliveryState { status: "in_progress".into(), holder_id: Some("codex-1".into()), reviewer_id: None, received_at: Some("now".into()) }),
+            ("T-2".into(), DeliveryState { status: "done".into(), holder_id: None, reviewer_id: None, received_at: None }),
+            ("T-3".into(), DeliveryState { status: "in_progress".into(), holder_id: Some("someone-else".into()), reviewer_id: None, received_at: None }),
+        ]);
+        prune_agent_deliveries(&mut a, &states);
+        assert_eq!(a.deliveries, Vec::<Delivery>::new(), "received and stale queue messages are discarded");
+        assert_eq!(a.delivered, vec!["T-1"], "only the active task marker remains to suppress a duplicate pick");
+    }
+
+    #[test]
+    fn only_one_bridge_process_can_own_a_state_file_at_a_time() {
+        let path = temp("run-lock");
+        let first = RunLock::acquire(&path).unwrap();
+        let second = RunLock::acquire(&path).unwrap_err();
+        assert!(second.contains("another bridge process"), "{second}");
+        drop(first);
+        assert!(RunLock::acquire(&path).is_ok(), "the lock is released after the bridge stops");
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        cleanup(&path);
+    }
+
     // ---------- the rule ----------
 
     #[test]
     fn a_server_receipt_stops_delivery_whatever_else_is_true() {
         assert_eq!(decide(facts(true, false, 1, 0.0, false)), Step::Received);
         assert_eq!(decide(facts(true, true, 2, 999.0, true)), Step::Received);
+    }
+
+    #[test]
+    fn delivery_state_checks_the_active_holder_for_work_and_review() {
+        let work = DeliveryState { status: "in_progress".into(), holder_id: Some("dev-id".into()), reviewer_id: None, received_at: None };
+        assert!(work.is_held_by("dev-id"));
+        assert!(!work.is_held_by("other"));
+        let review = DeliveryState { status: "reviewing".into(), holder_id: None, reviewer_id: Some("review-id".into()), received_at: None };
+        assert!(review.is_held_by("review-id"));
+        for status in ["in_review", "done", "released", "cancelled", "todo"] {
+            assert!(!DeliveryState { status: status.into(), holder_id: Some("dev-id".into()), reviewer_id: Some("dev-id".into()), received_at: None }.is_held_by("dev-id"), "{status}");
+        }
+    }
+
+    async fn server_call(app: &axum::Router, method: &str, uri: &str, body: Option<serde_json::Value>) -> (axum::http::StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let mut request = Request::builder().method(method).uri(uri).header("authorization", "Bearer bridge-test-token");
+        let body = match body {
+            Some(value) => {
+                request = request.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = tokio::time::timeout(Duration::from_secs(20), app.clone().oneshot(request.body(body).unwrap()))
+            .await
+            .expect("server response within shared test deadline")
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn real_server_task_payload_stops_later_retry_and_drops_a_completed_ping_nudge() {
+        use axum::http::StatusCode;
+        use drtasks_server::app::{router, AppState};
+        use drtasks_server::db::Db;
+
+        let db = Db::open(":memory:").unwrap();
+        let app = router(AppState::new(db, "bridge-test-token".into(), PathBuf::from("/no-prompts"), Duration::from_millis(10)));
+        let (status, registered) = server_call(&app, "POST", "/api/register", Some(serde_json::json!({"name":"codex-1","project":"p1","role":"dev","codex_thread":"thread-1"}))).await;
+        assert_eq!(status, StatusCode::OK, "{registered}");
+        let session_id = registered["id"].as_str().unwrap().to_owned();
+        let (status, created) = server_call(&app, "POST", "/api/tasks", Some(serde_json::json!({
+            "project":"p1","title":"delivery regression","description":"d","acceptance":"a","assignee_role":"dev","owner_role":"architect","ready":true
+        }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = created["id"].as_str().unwrap().to_owned();
+        let (status, picked) = server_call(&app, "GET", "/api/wait?name=codex-1&secs=1", None).await;
+        assert_eq!(status, StatusCode::OK, "{picked}");
+        assert_eq!(picked["task"]["status"], "in_progress");
+        assert_eq!(picked["task"]["holder_id"], session_id);
+
+        let (status, received) = server_call(&app, "POST", &format!("/api/tasks/{task}/progress"), Some(serde_json::json!({"name":"codex-1","note":"received"}))).await;
+        assert_eq!(status, StatusCode::OK, "{received}");
+        let (status, full_task) = server_call(&app, "GET", &format!("/api/tasks/{task}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{full_task}");
+        assert!(full_task.get("received_at").is_none(), "the full endpoint wraps fields under task: {full_task}");
+        assert!(full_task["task"]["received_at"].is_string());
+        let (status, payload_after_ack) = server_call(&app, "GET", &format!("/api/tasks/{task}/delivery"), None).await;
+        assert_eq!(status, StatusCode::OK, "{payload_after_ack}");
+        let ack_state = delivery_state_from_payload(&payload_after_ack).unwrap();
+        assert!(ack_state.received_at.is_some(), "the compact server payload carries the receipt: {payload_after_ack}");
+        assert!(ack_state.is_held_by(&session_id));
+
+        let mut a = agent("codex-1", "thread-1");
+        a.id = session_id.clone();
+        a.delivered.push(task.clone());
+        a.deliveries.push(Delivery { id: "delivery-ack".into(), task: task.clone(), text: "work".into(), attempts: 1, queued_at: Some(0.0), resume: false, notified: false, refreshed_at: Some(0.0), ack: true, read_error: None });
+        let mut codex = FakeCodex::new().readable(&["thread-1"]);
+        let mut server = FakeServer { delivery_states: HashMap::from([(task.clone(), ack_state)]), ..Default::default() };
+        let mut say = Vec::new();
+        deliver(&mut a, 600.0, &mut codex, &mut server, SETTINGS, &mut |line| say.push(line.to_owned()));
+        assert!(a.deliveries.is_empty(), "receipt drops the bridge delivery: {a:?}");
+        assert!(codex.queued.is_empty() && server.owner_notes.is_empty() && server.progress.is_empty(), "received items get no retry, notice or waiting refresh");
+
+        let mut received_nudge_agent = agent("codex-1", "thread-1");
+        received_nudge_agent.id = session_id.clone();
+        received_nudge_agent.deliveries.push(Delivery { id: "received-ping".into(), task: task.clone(), text: "reply with drtasks_progress".into(), attempts: 0, queued_at: None, resume: false, notified: false, refreshed_at: None, ack: false, read_error: None });
+        deliver(&mut received_nudge_agent, 610.0, &mut codex, &mut server, SETTINGS, &mut |line| say.push(line.to_owned()));
+        assert!(received_nudge_agent.deliveries.is_empty() && codex.queued.is_empty(), "a ping nudge is also suppressed after the receipt");
+
+        let (status, completed) = server_call(&app, "POST", &format!("/api/tasks/{task}/complete"), Some(serde_json::json!({"name":"codex-1","feedback":"done"}))).await;
+        assert_eq!(status, StatusCode::OK, "{completed}");
+        let (status, approved) = server_call(&app, "POST", &format!("/api/tasks/{task}/approve"), Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        let (status, payload_after_done) = server_call(&app, "GET", &format!("/api/tasks/{task}/delivery"), None).await;
+        assert_eq!(status, StatusCode::OK, "{payload_after_done}");
+        let done_state = delivery_state_from_payload(&payload_after_done).unwrap();
+        assert_eq!(done_state.status, "done");
+        let nudge = Delivery { id: "ping-nudge".into(), task: task.clone(), text: "ping".into(), attempts: 0, queued_at: None, resume: false, notified: false, refreshed_at: None, ack: false, read_error: None };
+        let mut ping_agent = agent("codex-1", "thread-1");
+        ping_agent.id = session_id;
+        ping_agent.delivered.push(task.clone());
+        ping_agent.deliveries.push(nudge.clone());
+        server.delivery_states.insert(task, done_state);
+        deliver(&mut ping_agent, 900.0, &mut codex, &mut server, SETTINGS, &mut |line| say.push(line.to_owned()));
+        assert!(ping_agent.deliveries.is_empty() && ping_agent.delivered.is_empty(), "a completed task drops pending delivery and delivered marker");
+        assert_eq!(codex.queued.len(), 0, "a ping nudge for completed work is never queued");
+        assert!(server.owner_notes.is_empty());
     }
 
     #[test]
@@ -1592,6 +1833,7 @@ mod tests {
         codex.models.insert("thread-1".into(), "codex-test-model".into());
         let mut server = FakeServer {
             threads: Some(HashMap::from([("session-id-1".into(), "thread-1".into())])),
+            delivery_holder: Some("session-id-1".into()),
             work: VecDeque::from([work("T-1")]),
             ..Default::default()
         };
@@ -1806,6 +2048,40 @@ mod tests {
         let said = run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert_eq!(codex.queued.len(), 1, "the repeat is not queued");
         assert_eq!(said.iter().filter(|l| l.contains("already delivered and is still held")).count(), 1, "{said:?}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn duplicate_task_arrivals_in_one_batch_make_exactly_one_delivery() {
+        let path = temp("duplicate-arrivals");
+        state_with(&path, &[agent("codex-1", "t-1")]);
+        let mut codex = FakeCodex::new().readable(&["t-1"]);
+        let mut server = FakeServer { batch: Some(vec![work("T-1"), work("T-1")]), ..Default::default() };
+        let clock = Cell::new(0.0);
+        let said = run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
+        assert_eq!(codex.queued.len(), 1, "duplicate arrivals must not create a second bridge delivery: {said:?}");
+        assert_eq!(BridgeState::load(&path).unwrap().agents[0].delivered, vec!["T-1"]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_stale_persisted_delivery_is_pruned_before_it_can_block_the_next_wait() {
+        let path = temp("startup-prune");
+        let mut a = agent("codex-1", "t-1");
+        a.deliveries.push(start_delivery(work("T-9"), "stale-delivery".into()));
+        a.delivered.push("T-9".into());
+        state_with(&path, &[a]);
+        let mut codex = FakeCodex::new().readable(&["t-1"]);
+        let mut server = FakeServer {
+            delivery_states: HashMap::from([("T-9".into(), DeliveryState { status: "done".into(), holder_id: None, reviewer_id: None, received_at: None })]),
+            ..Default::default()
+        };
+        let clock = Cell::new(0.0);
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
+        let saved = BridgeState::load(&path).unwrap();
+        assert!(saved.agents[0].deliveries.is_empty() && saved.agents[0].delivered.is_empty());
+        assert_eq!(server.offers, 1, "the stale delivery no longer blocks the free wait");
+        assert!(codex.queued.is_empty(), "finished work is never queued");
         cleanup(&path);
     }
 
