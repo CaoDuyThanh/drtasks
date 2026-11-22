@@ -155,12 +155,12 @@ fn attention(items: &[&Task], now: &str) -> Value {
 fn agents(input: &Input, items: &[&Task]) -> Value {
     let mut out: Vec<Value> = Vec::new();
     for s in input.sessions.iter().filter(|s| input.project.map_or(true, |p| s.project == p)) {
-        let connected = |s: &Session| crate::waiting::shows_open(s.codex_thread.is_some(), s.codex_reachable, input.connected.contains(&s.name));
+        let connected = |s: &Session| crate::waiting::shows_open(s.codex_thread.is_some(), s.codex_reachable, input.connected.contains(&s.id));
         let holds: Vec<&&Task> = items
             .iter()
             .filter(|t| {
-                (t.holder.as_deref() == Some(s.name.as_str()) && matches!(t.status.as_str(), "in_progress" | "stalled"))
-                    || (t.reviewer.as_deref() == Some(s.name.as_str()) && t.status == "reviewing")
+                (t.holder_id.as_deref() == Some(s.id.as_str()) && matches!(t.status.as_str(), "in_progress" | "stalled"))
+                    || (t.reviewer_id.as_deref() == Some(s.id.as_str()) && t.status == "reviewing")
             })
             .collect();
         let state = if s.limited_until.is_some() {
@@ -175,6 +175,7 @@ fn agents(input: &Input, items: &[&Task]) -> Value {
             "offline"
         };
         out.push(json!({
+            "id": s.id,
             "name": s.name,
             "display_name": if s.display_name.is_empty() { s.name.as_str() } else { s.display_name.as_str() },
             "role": s.role,
@@ -207,6 +208,7 @@ fn activity(events: &[RecentEvent], title_of: &dyn Fn(&str) -> String) -> Value 
                     "title": title_of(&e.task),
                     "kind": e.kind,
                     "session": e.session,
+                    "session_id": e.session_id,
                     "text": if text.is_empty() { Value::Null } else { json!(text) },
                 })
             })

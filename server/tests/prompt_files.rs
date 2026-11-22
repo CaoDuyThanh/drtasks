@@ -366,7 +366,7 @@ fn the_codex_prompt_says_the_bridge_listens_and_the_agent_never_runs_wait_or_hol
     assert!(lower.contains("bridge") && lower.contains("listens") && lower.contains("holds"), "the bridge listens and holds");
     assert!(p.contains("Do NOT run `drtasks wait` or `drtasks hold`"), "the agent must not run wait or hold");
     assert!(lower.contains("sandbox"), "why: they cannot reach the server from the sandbox");
-    assert!(p.contains("[drtasks delivery <id>]"), "the marker of a delivery message");
+    assert!(lower.contains("note `received`") && lower.contains("delivery id may repeat"), "the first action acknowledges receipt and repeat messages are safe");
     for cmd in ["drtasks progress", "drtasks complete", "drtasks release"] {
         assert!(p.contains(&format!("`{cmd} ")) && p.contains("--name {name}"), "codex.md must name `{cmd}` with --name {{name}}");
     }

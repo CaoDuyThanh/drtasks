@@ -16,6 +16,7 @@ pub fn shows_open(has_codex_thread: bool, codex_reachable: bool, has_open_connec
 /// A registered session, as the rules see it. `limited_until` is set only while the limit lasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sess {
+    pub id: String,
     pub name: String,
     pub project: String,
     pub role: String,
@@ -69,16 +70,15 @@ pub fn waiting_reason(q: &Queued, s: &Snapshot) -> Option<Waiting> {
 }
 
 fn pinned_reason(q: &Queued, s: &Snapshot, agent: &str) -> Option<Waiting> {
-    // a review never goes to its own implementer, pinned or not
-    if q.review && q.worker == Some(agent) {
-        return Some(reason("only_implementer", q.role, Some(agent), None));
-    }
-    match s.sessions.iter().find(|x| x.name == agent) {
-        Some(x) if x.limited_until.is_some() => Some(reason("pinned_limited", q.role, Some(agent), x.limited_until.clone())),
-        Some(x) if s.listening.contains(&x.name) => None,
-        Some(x) if q.review && s.connected.contains(&x.name) => Some(reason("pinned_busy", q.role, Some(agent), None)),
-        _ if q.review => Some(reason("pinned_not_connected", q.role, Some(agent), None)),
-        _ => Some(reason("pinned_not_listening", q.role, Some(agent), None)),
+    match s.sessions.iter().find(|x| x.id == agent) {
+        Some(x) if q.review && q.worker == Some(agent) => Some(reason("only_implementer", q.role, Some(&x.name), None)),
+        Some(x) if x.limited_until.is_some() => Some(reason("pinned_limited", q.role, Some(&x.name), x.limited_until.clone())),
+        Some(x) if s.listening.contains(&x.id) => None,
+        Some(x) if q.review && s.connected.contains(&x.id) => Some(reason("pinned_busy", q.role, Some(&x.name), None)),
+        Some(x) if q.review => Some(reason("pinned_not_connected", q.role, Some(&x.name), None)),
+        Some(x) => Some(reason("pinned_not_listening", q.role, Some(&x.name), None)),
+        None if q.review => Some(reason("pinned_not_connected", q.role, Some(agent), None)),
+        None => Some(reason("pinned_not_listening", q.role, Some(agent), None)),
     }
 }
 
@@ -86,9 +86,9 @@ fn unpinned_reason(q: &Queued, s: &Snapshot) -> Option<Waiting> {
     let eligible: Vec<&Sess> = s
         .sessions
         .iter()
-        .filter(|x| x.project == q.project && x.role == q.role && !(q.review && q.worker == Some(x.name.as_str())))
+        .filter(|x| x.project == q.project && x.role == q.role && !(q.review && q.worker == Some(x.id.as_str())))
         .collect();
-    let listening: Vec<&&Sess> = eligible.iter().filter(|x| s.listening.contains(&x.name)).collect();
+    let listening: Vec<&&Sess> = eligible.iter().filter(|x| s.listening.contains(&x.id)).collect();
     if listening.iter().any(|x| x.limited_until.is_none()) {
         return None;
     }
@@ -110,7 +110,7 @@ fn unpinned_reason(q: &Queued, s: &Snapshot) -> Option<Waiting> {
             None => reason("no_reviewer_connected", q.role, None, None),
         });
     }
-    if eligible.iter().any(|x| s.connected.contains(&x.name)) {
+    if eligible.iter().any(|x| s.connected.contains(&x.id)) {
         // connected, holding other work: no alarm
         return Some(reason("all_reviewers_busy", q.role, None, None));
     }
@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     fn sess(name: &str, project: &str, role: &str) -> Sess {
-        Sess { name: name.into(), project: project.into(), role: role.into(), limited_until: None }
+        Sess { id: name.into(), name: name.into(), project: project.into(), role: role.into(), limited_until: None }
     }
 
     fn limited(mut s: Sess, until: &str) -> Sess {

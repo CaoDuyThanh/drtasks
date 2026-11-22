@@ -74,6 +74,23 @@ fn a_stored_thread_is_not_reachability_until_a_heartbeat_arrives() {
 }
 
 #[test]
+fn a_reachable_codex_session_cannot_be_replaced_by_a_different_thread() {
+    let mut db = setup();
+    let original = session(&db, "codex-1");
+    db.codex_heartbeat("codex-1", None).unwrap();
+
+    let replacement = RegisterOptions { codex_thread: Some("different-thread".into()), ..Default::default() };
+    let error = db.register_with(Some("codex-1"), "p1", "reviewer", &replacement).unwrap_err();
+
+    assert!(matches!(error, DbError::Conflict(ref message) if message.contains("in use") && message.contains("--takeover")), "{error}");
+    let sessions = db.list_sessions().unwrap();
+    let current = sessions.iter().find(|s| s.id == original.id).unwrap();
+    assert!(!current.retired, "a reachable session must stay active");
+    assert_eq!(current.codex_thread.as_deref(), Some(THREAD));
+    assert_eq!(sessions.iter().filter(|s| !s.retired).count(), 2);
+}
+
+#[test]
 fn the_reachability_ends_when_the_heartbeat_stops_and_a_new_one_restores_it_without_registering() {
     let mut db = setup();
     let timeout = db.codex_settings().heartbeat_timeout_secs;
@@ -164,11 +181,15 @@ async fn the_heartbeat_route_makes_the_session_reachable_in_the_sessions_payload
     let (s, v) = call(&app, Method::GET, "/api/sessions", None).await;
     assert_eq!(s, StatusCode::OK);
     let codex = v.as_array().unwrap().iter().find(|x| x["name"] == "codex-1").unwrap();
+    let codex_id = codex["id"].as_str().expect("session API includes its stable id").to_string();
+    assert_eq!(codex["name"], "codex-1");
     assert_eq!((codex["codex_thread"].clone(), codex["codex_reachable"].clone()), (json!(THREAD), json!(false)));
 
     let (s, v) = call(&app, Method::POST, "/api/codex/heartbeat", Some(json!({"name": "codex-1"}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!((v["name"].clone(), v["reachable"].clone()), (json!("codex-1"), json!(true)));
+    assert_eq!(v["id"], codex_id);
+    assert_eq!(v["id"], codex["id"]);
     assert_eq!(v["heartbeat_timeout_secs"], 30.0);
 
     let (_, v) = call(&app, Method::GET, "/api/sessions", None).await;

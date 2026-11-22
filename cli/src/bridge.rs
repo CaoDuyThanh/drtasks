@@ -4,14 +4,13 @@
 //! thread id alone is never reachability. The state file keeps the agents (name, project, thread) and
 //! the delivery in progress for each, so a restarted bridge needs no registration again.
 //!
-//! Delivery (T-67): the bridge keeps a wait open for each Codex agent (the work arrives as for a Claude
-//! session), turns the task into a message that starts with a marker line `[drtasks delivery <id>]`,
-//! and queues it with `codex queue`. The marker is how it proves delivery: it is looked for in the
-//! thread first (before any queueing, so a restart never queues twice), and the server is told once,
-//! when the marker shows up. `decide` is the whole rule and is a plain function.
+//! Delivery (T-155): the first action in a queued task is an agent `received` progress call. The bridge
+//! uses the server timestamp, timeouts and a bounded rollout-tail activity signal; it never reads thread
+//! history or scans delivery markers. `decide` is the plain-function rule.
 
 use crate::answer;
 use crate::codex::{Codex, CodexLink, Reading};
+use crate::codex_activity::Activity;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,27 +18,33 @@ use std::time::Duration;
 /// A Codex session the bridge looks after.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Agent {
+    /// Stable drtasks session id; `name` remains the human-readable label.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub project: String,
     pub thread: String,
-    /// The deliveries in progress for this agent, in order: one message at a time, never a second one
-    /// while the first is not started (a wait answer with notes and a task gives several).
+    /// The deliveries in progress for this agent, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// The tasks already delivered to this agent and not yet released by it (it holds them). A task that
     /// the server hands out again while the agent holds it is dropped, never delivered twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<String>,
+    /// Absolute Codex-thread snapshots for this agent's currently held task segments. Persisted so a
+    /// bridge restart resumes from the last accepted snapshot rather than counting growth twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_segments: Vec<crate::codex_usage::SegmentReport>,
 }
 
-/// A task handed to a Codex agent through its thread, until the thread shows its marker.
+/// A task handed to a Codex agent through its thread, until the server records receipt or a timeout notice.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Delivery {
-    /// The delivery id: the marker line of the message is `[drtasks delivery <id>]`.
+    /// The delivery id used by the repeat instruction and human-visible marker.
     pub id: String,
     /// The task (`T-n`) it carries.
     pub task: String,
-    /// The whole message, marker included: the same text is queued again on a retry.
+    /// The whole message; the same text and delivery id are queued on retry.
     pub text: String,
     /// How many times it was queued (0: not yet).
     #[serde(default)]
@@ -56,9 +61,12 @@ pub struct Delivery {
     /// When the server last got a progress note for it (it must not run out of its acknowledgement time).
     #[serde(default)]
     pub refreshed_at: Option<f64>,
-    /// Whether starting it is acknowledged on the server (a task is; a note is acknowledged by its marker alone).
+    /// Whether this is a task pick that needs an agent receipt (notes are accepted when queueing succeeds).
     #[serde(default)]
     pub ack: bool,
+    /// Last thread-read error, to log a failure only when its state changes.
+    #[serde(default)]
+    pub read_error: Option<String>,
 }
 
 /// The state file: the agents the bridge looks after.
@@ -92,8 +100,11 @@ impl BridgeState {
     /// Removes the Codex session `name` (T-112): the bridge stops checking its thread, and its deliveries go with it.
     /// Whether it was there.
     pub fn forget(&mut self, name: &str) -> bool {
+        let Some(session_id) = self.agents.iter().find(|a| a.name == name || identity_key(a) == name).map(|a| identity_key(a).to_string()) else {
+            return false;
+        };
         let before = self.agents.len();
-        self.agents.retain(|a| a.name != name);
+        self.agents.retain(|a| identity_key(a) != session_id);
         before != self.agents.len()
     }
 
@@ -105,8 +116,13 @@ impl BridgeState {
         let agents = fresh
             .agents
             .iter()
-            .map(|f| match self.agents.iter().find(|a| a.name == f.name) {
-                Some(mine) if mine.thread == f.thread => Agent { deliveries: mine.deliveries.clone(), delivered: mine.delivered.clone(), ..f.clone() },
+            .map(|f| match self.agents.iter().find(|a| identity_key(a) == identity_key(f)) {
+                Some(mine) if mine.thread == f.thread => Agent {
+                    deliveries: mine.deliveries.clone(),
+                    delivered: mine.delivered.clone(),
+                    codex_segments: mine.codex_segments.clone(),
+                    ..f.clone()
+                },
                 _ => f.clone(),
             })
             .collect();
@@ -116,7 +132,7 @@ impl BridgeState {
     /// Adds the agent, or replaces the entry of the same name. A delivery in progress is kept when the
     /// thread stays the same (registering again must not lose a message that may be in the thread).
     pub fn remember(&mut self, agent: Agent) {
-        match self.agents.iter_mut().find(|a| a.name == agent.name) {
+        match self.agents.iter_mut().find(|a| identity_key(a) == identity_key(&agent)) {
             Some(a) => {
                 let (kept, kept_delivered) = if a.thread == agent.thread { (a.deliveries.clone(), a.delivered.clone()) } else { (Vec::new(), Vec::new()) };
                 *a = agent;
@@ -126,6 +142,10 @@ impl BridgeState {
             None => self.agents.push(agent),
         }
     }
+}
+
+fn identity_key(agent: &Agent) -> &str {
+    if agent.id.is_empty() { &agent.name } else { &agent.id }
 }
 
 /// `DRTASKS_BRIDGE_STATE`, else `~/.config/drtasks/bridge.json`.
@@ -159,11 +179,31 @@ pub enum Route {
 }
 
 pub fn route(agent: &Agent, server_threads: &HashMap<String, String>) -> Route {
-    match server_threads.get(&agent.name) {
+    match server_threads.get(identity_key(agent)) {
         Some(thread) if thread == &agent.thread => Route::Deliver,
         Some(_) => Route::Mismatch,
         None => Route::Unknown,
     }
+}
+
+/// Upgrade a name-keyed state file after proving each legacy entry still has the server's same
+/// thread. The backup is written before the migrated state replaces the original.
+pub fn migrate_legacy_state(path: &Path, state: &mut BridgeState, identities: &HashMap<String, (String, String)>) -> Result<bool, String> {
+    let mut changed = false;
+    for agent in &mut state.agents {
+        if agent.id.is_empty() {
+            if let Some((id, _thread)) = identities.get(&agent.name).filter(|(_, thread)| thread == &agent.thread) {
+                agent.id = id.clone();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let backup = path.with_extension("json.bak");
+        if !backup.exists() { std::fs::copy(path, &backup).map_err(|e| format!("cannot back up {} to {}: {e}", path.display(), backup.display()))?; }
+        state.save(path)?;
+    }
+    Ok(changed)
 }
 
 /// Removes the Codex session `name` from the state file (T-112), so the bridge stops checking its thread at its next
@@ -181,10 +221,10 @@ pub fn forget(path: &Path, name: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
-/// Whether the bridge may deliver work into the thread of `name` (T-112): it is in the state file with a thread. A
+/// Whether the bridge may deliver work into the thread of `session_id` (T-112): it is in the state file with a thread. A
 /// session that deregistered is not in it, and one that registered again is.
-pub fn delivering(state: &BridgeState, name: &str) -> bool {
-    state.agents.iter().any(|a| a.name == name && !a.thread.is_empty())
+pub fn delivering(state: &BridgeState, session_id: &str) -> bool {
+    state.agents.iter().any(|a| identity_key(a) == session_id && !a.thread.is_empty())
 }
 
 /// Records a Codex session in the state file: `register --codex-thread` does this.
@@ -213,16 +253,16 @@ pub fn tick(state: &BridgeState, link: &mut dyn CodexLink, heartbeat: &mut dyn F
     let mut report = TickReport::default();
     for agent in &state.agents {
         match link.reading(&agent.thread) {
-            Some(reading) => match heartbeat(&agent.name) {
+            Some(reading) => match heartbeat(identity_key(agent)) {
                 Ok(()) => {
-                    report.reported.push(agent.name.clone());
+                    report.reported.push(identity_key(agent).to_string());
                     if reading != Reading::default() {
-                        report.readings.push((agent.name.clone(), reading));
+                        report.readings.push((identity_key(agent).to_string(), reading));
                     }
                 }
-                Err(e) => report.failed.push((agent.name.clone(), e)),
+                Err(e) => report.failed.push((identity_key(agent).to_string(), e)),
             },
-            None => report.unreachable.push(agent.name.clone()),
+            None => report.unreachable.push(identity_key(agent).to_string()),
         }
     }
     report
@@ -233,15 +273,17 @@ pub fn tick(state: &BridgeState, link: &mut dyn CodexLink, heartbeat: &mut dyn F
 /// What the bridge knows when it decides the next step for a delivery.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
-    /// The marker line of the delivery is in the thread (in a user message).
-    pub marker_seen: bool,
-    /// A turn is running in the thread right now.
-    pub busy: bool,
+    /// The server recorded the holder's first call on this item.
+    pub received: bool,
+    /// A bounded rollout-tail read established that no turn is running.
+    pub idle: bool,
+    /// A turn is running; unknown activity is neither idle nor running.
+    pub running: bool,
     /// How many times the message was queued so far.
     pub attempts: u32,
     /// Seconds since the last queueing (0 when none).
     pub waited: f64,
-    /// How long an idle thread may take to show the marker, after a queueing.
+    /// How long an idle thread may take to report receipt, after a successful queue command.
     pub timeout: f64,
     /// The owner role was already told.
     pub notified: bool,
@@ -249,24 +291,21 @@ pub struct Facts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// The marker shows: the server is told once, and the delivery is over.
-    Ack,
+    /// Receipt is recorded: the queued message is done, with no retry or owner notice.
+    Received,
     /// Queue the message (again, with the same id). `resume` is the retry for a thread nobody holds.
     Queue { resume: bool },
-    /// Nothing to do yet: the message is queued (Codex runs it when the thread is free) or the wait for
-    /// the marker goes on.
+    /// Nothing to do yet: the message is queued or the wait for agent receipt goes on.
     Wait,
     /// The thread did not start it in time, twice: the owner role is told.
     Notify,
 }
 
-/// The rule for one delivery. The marker is looked for first (`marker_seen`), so a delivery that did
-/// start is never queued again. A busy thread holds the queued message itself: it is queued once and
-/// then only waited for, never retried. An idle thread gets one retry with the same id after the
-/// timeout; a second timeout tells the owner role.
+/// The rule for one delivery. A server receipt is final. Running or unknown activity waits; a known
+/// idle thread gets one retry with the same id after timeout, then the owner role is told.
 pub fn decide(f: Facts) -> Step {
-    if f.marker_seen {
-        return Step::Ack;
+    if f.received {
+        return Step::Received;
     }
     if f.notified {
         return Step::Wait;
@@ -274,7 +313,7 @@ pub fn decide(f: Facts) -> Step {
     if f.attempts == 0 {
         return Step::Queue { resume: false };
     }
-    if f.busy || f.waited < f.timeout {
+    if f.running || !f.idle || f.waited < f.timeout {
         return Step::Wait;
     }
     if f.attempts == 1 {
@@ -287,23 +326,27 @@ pub fn decide(f: Facts) -> Step {
 /// time (`DRTASKS_ACK_SECS`, 600 s by default) does not run out while a long turn runs.
 pub const REFRESH_SECS: f64 = 300.0;
 
-/// The marker line of a delivery.
+/// A human-visible delivery identifier; it is never scanned from thread history.
 pub fn marker(id: &str) -> String {
     format!("[drtasks delivery {id}]")
 }
 
-/// The message queued into the thread: the marker line, then the body (what a session gets from `wait`,
-/// see `answer::work_text`).
+/// The message queued into the thread: the first-action receipt instruction, repeat id and body.
 /// What the agent is told about a repeat: the bridge queues the same message again (`Queue { resume: true }`)
-/// when an idle thread did not show it, so the agent must ignore a copy of a delivery it already did (T-102).
+/// when an idle thread did not acknowledge it, so the agent must ignore a copy of a delivery it already did (T-102).
 pub const REPEAT_NOTE: &str = "The bridge may send this same message again (same delivery id). If this delivery id was already done in this thread, ignore the repeat: do not run the task again.";
 
-pub fn message(id: &str, body: &str) -> String {
-    format!("{}\n{REPEAT_NOTE}\n{body}", marker(id))
+pub fn message(id: &str, task: &str, name: &str, body: &str, requires_receipt: bool) -> String {
+    let prefix = if requires_receipt {
+        format!("First action: call MCP tool `drtasks_progress` with `id: {task}`, `name: {name}`, and `note: received`. Do this before any other action.\n{REPEAT_NOTE}\n")
+    } else {
+        format!("{body}\n{REPEAT_NOTE}\n")
+    };
+    if requires_receipt { format!("{prefix}{}\n{body}", marker(id)) }
+    else { format!("{prefix}{}", marker(id)) }
 }
 
-/// `DRTASKS_DELIVERY_TIMEOUT_SECS`, default 120: how long an idle thread may take to show the marker of a
-/// message that was queued (a number above 0).
+/// `DRTASKS_DELIVERY_TIMEOUT_SECS`, default 120: how long an idle, unreceived delivery waits before retry.
 pub fn delivery_timeout() -> f64 {
     std::env::var("DRTASKS_DELIVERY_TIMEOUT_SECS")
         .ok()
@@ -318,7 +361,7 @@ pub fn now_secs() -> f64 {
 }
 
 
-/// The settings of the delivery: how long an idle thread may take to show the marker.
+/// The settings of the delivery: how long an idle thread may take to report receipt.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     pub timeout: f64,
@@ -526,25 +569,49 @@ impl Waits for Remote<'_> {
     }
 }
 
+fn sessions_by_name(value: &serde_json::Value) -> HashMap<String, (String, String)> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|session| {
+            let (Some(id), Some(name), Some(thread)) = (
+                session["id"].as_str(),
+                session["name"].as_str(),
+                session["codex_thread"].as_str(),
+            ) else { return None };
+            (!thread.trim().is_empty()).then(|| (name.to_string(), (id.to_string(), thread.to_string())))
+        })
+        .collect()
+}
+
+fn codex_threads_by_session_id(value: &serde_json::Value) -> HashMap<String, String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|session| {
+            let (Some(id), Some(thread)) = (session["id"].as_str(), session["codex_thread"].as_str()) else { return None };
+            (!thread.trim().is_empty()).then(|| (id.to_string(), thread.to_string()))
+        })
+        .collect()
+}
+
 impl Server for Remote<'_> {
+    fn session_ids(&mut self) -> Result<Option<HashMap<String, (String, String)>>, String> {
+        let v = self.client.get("/api/sessions", &[]).map_err(|e| e.to_string())?;
+        Ok(Some(sessions_by_name(&v)))
+    }
+
     fn codex_threads(&mut self) -> Result<Option<HashMap<String, String>>, String> {
         let v = self.client.get("/api/sessions", &[]).map_err(|e| e.to_string())?;
-        let mut threads = HashMap::new();
-        for session in v.as_array().into_iter().flatten() {
-            if let (Some(name), Some(thread)) = (session["name"].as_str(), session["codex_thread"].as_str()) {
-                if !thread.trim().is_empty() {
-                    threads.insert(name.to_string(), thread.to_string());
-                }
-            }
-        }
-        Ok(Some(threads))
+        Ok(Some(codex_threads_by_session_id(&v)))
     }
 
     fn sync_holds(&mut self, wanted: &[(String, String, String)]) {
-        let Some(socket) = crate::codex::default_socket_path() else { return };
         let watches: Vec<crate::hold::Watch> =
             wanted.iter().map(|(name, task, thread)| crate::hold::Watch { name: name.clone(), task: task.clone(), thread: thread.clone() }).collect();
-        self.holds.sync(&watches, &mut |w, tx, stop, finished| crate::hold::spawn_hold(w, tx, stop, finished, socket.clone()));
+        self.holds.sync(&watches, &mut |w, tx, stop, finished| crate::hold::spawn_hold(w, tx, stop, finished));
     }
 
     fn heartbeat(&mut self, name: &str) -> Result<(), String> {
@@ -557,7 +624,7 @@ impl Server for Remote<'_> {
             .into_iter()
             .flatten()
             .filter(|s| s["held"].as_array().is_some_and(|h| !h.is_empty()))
-            .filter_map(|s| s["name"].as_str().map(String::from))
+            .filter_map(|s| s["id"].as_str().map(String::from))
             .collect())
     }
 
@@ -573,25 +640,25 @@ impl Server for Remote<'_> {
             .map_err(|e| e.to_string())
     }
 
-    fn sessions_without_account(&mut self, names: &[String]) -> Result<Vec<String>, String> {
+    fn sessions_without_account(&mut self, session_ids: &[String]) -> Result<Vec<String>, String> {
         let v = self.client.get("/api/sessions", &[]).map_err(|e| e.to_string())?;
         Ok(v.as_array()
             .into_iter()
             .flatten()
             .filter(|s| s["account"].is_null())
-            .filter_map(|s| s["name"].as_str().map(str::to_string))
-            .filter(|name| names.contains(name))
+            .filter_map(|s| s["id"].as_str().map(str::to_string))
+            .filter(|id| session_ids.contains(id))
             .collect())
     }
 
-    fn link_session(&mut self, name: &str, label: &str, provider: &str) -> Result<(), String> {
+    fn link_session(&mut self, session_id: &str, label: &str, provider: &str) -> Result<(), String> {
         self.client
-            .post(&format!("/api/sessions/{name}/account"), serde_json::json!({"account": label, "provider": provider}))
+            .post(&format!("/api/sessions/{session_id}/account"), serde_json::json!({"account": label, "provider": provider}))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
-    fn report_values(&mut self, name: &str, reading: &Reading) -> Result<(), String> {
+    fn report_values(&mut self, session_id: &str, reading: &Reading) -> Result<(), String> {
         // only the values the thread reports: an unknown one is not sent, so the stored one stays
         let mut body = serde_json::Map::new();
         if let Some(m) = &reading.model {
@@ -603,11 +670,36 @@ impl Server for Remote<'_> {
         if body.is_empty() {
             return Ok(());
         }
-        self.client.post(&format!("/api/sessions/{name}/values"), serde_json::Value::Object(body)).map(|_| ()).map_err(|e| e.to_string())
+        self.client.post(&format!("/api/sessions/{session_id}/values"), serde_json::Value::Object(body)).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn segment_start(&mut self, task: &str, session_id: &str, usage: crate::codex_usage::TokenCounts, model: Option<&str>) -> Result<(), String> {
+        self.client
+            .post(
+                &format!("/api/tasks/{task}/segments/start"),
+                serde_json::json!({"name": session_id, "usage": usage.usage_json(model)}),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn segment_update(&mut self, task: &str, session_id: &str, usage: crate::codex_usage::TokenCounts, model: Option<&str>) -> Result<(), String> {
+        self.client
+            .post(
+                &format!("/api/tasks/{task}/segments/update"),
+                serde_json::json!({"name": session_id, "usage": usage.usage_json(model)}),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn progress(&mut self, task: &str, name: &str, note: &str) -> Result<(), String> {
         self.client.post(&format!("/api/tasks/{task}/progress"), serde_json::json!({"name": name, "note": note})).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn delivery_received(&mut self, task: &str) -> Result<bool, String> {
+        let v = self.client.get(&format!("/api/tasks/{task}"), &[]).map_err(|e| e.to_string())?;
+        Ok(v.get("received_at").and_then(serde_json::Value::as_str).is_some())
     }
 
     fn owner_note(&mut self, task: &str, text: &str) -> Result<usize, String> {
@@ -619,22 +711,23 @@ impl Server for Remote<'_> {
 /// What the bridge asks of the server besides the work: the heartbeat of a reachable agent, a progress note
 /// on a task (the acknowledgement), and a note to the owner role of a task.
 pub trait Server: Waits {
-    /// The server's Codex thread for each registered session. None is for non-production
+    fn session_ids(&mut self) -> Result<Option<HashMap<String, (String, String)>>, String> { Ok(None) }
+    /// The server's Codex thread for each registered session, keyed by internal session ID. None is for non-production
     /// implementations that do not model Codex routing; production must return the server record.
     fn codex_threads(&mut self) -> Result<Option<HashMap<String, String>>, String> {
         Ok(None)
     }
-    fn heartbeat(&mut self, name: &str) -> Result<(), String>;
+    fn heartbeat(&mut self, session_id: &str) -> Result<(), String>;
     /// The account's rate-limit reading, posted for the account (T-95). The default does nothing.
     fn post_limits(&mut self, _post: &crate::quota::Post) -> Result<(), String> {
         Ok(())
     }
-    /// Of the sessions named, the ones that have no account yet (T-95). The default says none.
-    fn sessions_without_account(&mut self, _names: &[String]) -> Result<Vec<String>, String> {
+    /// Of the sessions identified, the ones that have no account yet (T-95). The default says none.
+    fn sessions_without_account(&mut self, _session_ids: &[String]) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
     /// Links a session to its Codex account (T-95). The default does nothing.
-    fn link_session(&mut self, _name: &str, _label: &str, _provider: &str) -> Result<(), String> {
+    fn link_session(&mut self, _session_id: &str, _label: &str, _provider: &str) -> Result<(), String> {
         Ok(())
     }
     /// The agents that hold a work item right now (their wait would hand them the item again).
@@ -644,11 +737,19 @@ pub trait Server: Waits {
     /// The holds that should run now: (agent, item, thread) for each agent that holds an item. The default does
     /// nothing; the production server starts and stops the holds (T-97).
     fn sync_holds(&mut self, _wanted: &[(String, String, String)]) {}
-    fn report_values(&mut self, _name: &str, _reading: &Reading) -> Result<(), String> {
+    fn report_values(&mut self, _session_id: &str, _reading: &Reading) -> Result<(), String> {
+        Ok(())
+    }
+    fn segment_start(&mut self, _task: &str, _session_id: &str, _usage: crate::codex_usage::TokenCounts, _model: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    fn segment_update(&mut self, _task: &str, _session_id: &str, _usage: crate::codex_usage::TokenCounts, _model: Option<&str>) -> Result<(), String> {
         Ok(())
     }
     /// A progress note of the agent on the task: it acknowledges the pick.
-    fn progress(&mut self, task: &str, name: &str, note: &str) -> Result<(), String>;
+    fn progress(&mut self, task: &str, session_id: &str, note: &str) -> Result<(), String>;
+    /// Whether the holder's first call made the delivery receipt visible to the server.
+    fn delivery_received(&mut self, _task: &str) -> Result<bool, String> { Ok(false) }
     /// A note to every session of the owner role of the task; the number of sessions that got it.
     fn owner_note(&mut self, task: &str, text: &str) -> Result<usize, String>;
 }
@@ -658,9 +759,9 @@ pub trait Server: Waits {
 pub struct Work {
     /// The task (`T-n`) the part is about: the one acknowledged, and the one an owner is told about.
     pub task: String,
-    /// Whether starting it is acknowledged on the server (a task is; a note is not).
+    /// Whether this is an assignment that needs an agent receipt (notes only need queue acceptance).
     pub ack: bool,
-    /// The text queued into the thread (without the marker): what `drtasks wait` prints for the part.
+    /// The text queued into the thread: what `drtasks wait` prints for the part.
     pub text: String,
 }
 
@@ -681,48 +782,62 @@ fn start_delivery(work: Work, id: String) -> Delivery {
         notified: false,
         refreshed_at: None,
         ack: work.ack,
+        read_error: None,
     }
 }
 
 fn deliver(agent: &mut Agent, now: f64, codex: &mut dyn Codex, server: &mut dyn Server, settings: Settings, say: &mut dyn FnMut(&str)) {
     let thread = agent.thread.clone();
     let name = agent.name.clone();
+    let session_id = identity_key(agent).to_string();
     // one message at a time: only the first delivery is worked on
     let Some(d) = agent.deliveries.first_mut() else { return };
-    // the marker is looked for first, always: the thread may have it already
-    let view = match codex.view(&thread) {
+    let received = if d.ack {
+        match server.delivery_received(&d.task) {
+            Ok(received) => received,
+            Err(e) => {
+                say(&format!("{name}: could not check whether {} was received: {e}", d.task));
+                return;
+            }
+        }
+    } else {
+        false
+    };
+    if received {
+        say(&format!("{name}: {} receipt recorded; delivery {} is complete", d.task, d.id));
+        agent.deliveries.remove(0);
+        return;
+    }
+    let activity = if d.attempts == 0 {
+        // The initial queue does not need an activity read: the first successful queue is the
+        // transport handoff. Activity only gates retries after that.
+        Activity::Unknown
+    } else { match codex.activity(&thread) {
         Ok(v) => v,
         Err(e) => {
-            say(&format!("{name}: the thread cannot be read now, delivery {} waits: {e}", d.id));
+            if d.read_error.as_deref() != Some(&e) {
+                say(&format!("{name}: the thread activity cannot be read now, delivery {} waits: {e}", d.id));
+                d.read_error = Some(e);
+            }
             return;
         }
-    };
-    let mark = marker(&d.id);
+    }};
+    d.read_error = None;
     let facts = Facts {
-        marker_seen: view.user_messages.iter().any(|m| m.contains(&mark)),
-        busy: view.busy,
+        received: false,
+        idle: activity == Activity::Idle,
+        running: activity == Activity::Running,
         attempts: d.attempts,
         waited: d.queued_at.map_or(0.0, |q| (now - q).max(0.0)),
         timeout: settings.timeout,
         notified: d.notified,
     };
     match decide(facts) {
-        Step::Ack => {
-            if !d.ack {
-                say(&format!("{name}: delivery {} started in the thread (a note on {})", d.id, d.task));
-                agent.deliveries.remove(0);
-                return;
-            }
-            match server.progress(&d.task, &name, &format!("the Codex thread {name} started delivery {}", d.id)) {
-                Ok(()) => {
-                    say(&format!("{name}: delivery {} started in the thread; {} acknowledged", d.id, d.task));
-                    agent.deliveries.remove(0);
-                }
-                // not acknowledged: the marker stays seen, so the next pass tries the acknowledgement again
-                Err(e) => say(&format!("{name}: delivery {} started, but the server did not take the acknowledgement: {e}", d.id)),
-            }
+        Step::Received => {
+            say(&format!("{name}: {} receipt recorded; delivery {} is complete", d.task, d.id));
+            agent.deliveries.remove(0);
         }
-        Step::Queue { resume } => match codex.queue(&thread, &message(&d.id, &d.text), resume) {
+        Step::Queue { resume } => match codex.queue(&thread, &message(&d.id, &d.task, &name, &d.text, d.ack), resume) {
             Ok(()) => {
                 d.attempts += 1;
                 d.queued_at = Some(now);
@@ -730,6 +845,11 @@ fn deliver(agent: &mut Agent, now: f64, codex: &mut dyn Codex, server: &mut dyn 
                 d.refreshed_at = Some(now);
                 let how = if resume { " (retry, with --resume: a thread nobody holds)" } else { "" };
                 say(&format!("{name}: queued {} in the thread as delivery {}{how}", d.task, d.id));
+                if !d.ack {
+                    // Notes are transport deliveries, not task picks. Queue acceptance is their
+                    // acknowledgement; task receipt comes from the holder's server call.
+                    agent.deliveries.remove(0);
+                }
             }
             Err(e) => say(&format!("{name}: could not queue delivery {}: {e}", d.id)),
         },
@@ -737,7 +857,7 @@ fn deliver(agent: &mut Agent, now: f64, codex: &mut dyn Codex, server: &mut dyn 
             // a long turn: the server is told now and then that the item is still waiting, so that its
             // acknowledgement time does not run out (only a task is acknowledged on the server)
             if d.ack && d.refreshed_at.is_none_or(|r| now - r >= REFRESH_SECS) {
-                match server.progress(&d.task, &name, &format!("queued in the Codex thread {name}, waiting for it to start (delivery {})", d.id)) {
+                match server.progress(&d.task, &session_id, &format!("queued in the Codex thread {name}, waiting for it to start (delivery {})", d.id)) {
                     Ok(()) => d.refreshed_at = Some(now),
                     Err(e) => say(&format!("{name}: could not refresh {}: {e}", d.task)),
                 }
@@ -811,6 +931,11 @@ pub fn run(
     let mut quota = crate::quota::QuotaState::default();
     loop {
         let mut state = BridgeState::load(state_path)?;
+        if let Ok(Some(identities)) = server.session_ids() {
+            if migrate_legacy_state(state_path, &mut state, &identities)? {
+                say("migrated the name-keyed Codex bridge state to session ids; a .json.bak backup was kept");
+            }
+        }
         let server_threads = match server.codex_threads() {
             Ok(threads) => threads,
             Err(e) => {
@@ -832,7 +957,7 @@ pub fn run(
                         if route_warnings.insert(agent.name.clone()) {
                             say(&format!(
                                 "{}: bridge thread {} does not match the server's thread {}; refusing delivery",
-                                agent.name, agent.thread, threads[&agent.name]
+                                agent.name, agent.thread, threads[identity_key(agent)]
                             ));
                         }
                         false
@@ -846,11 +971,11 @@ pub fn run(
                 },
             };
             if routed {
-                eligible.insert(agent.name.clone());
+                eligible.insert(identity_key(agent).to_string());
             }
         }
         let routed_state = BridgeState {
-            agents: state.agents.iter().filter(|a| eligible.contains(&a.name)).cloned().collect(),
+            agents: state.agents.iter().filter(|a| eligible.contains(identity_key(a))).cloned().collect(),
         };
         let report = if queue_ok {
             tick(&routed_state, codex, &mut |name: &str| server.heartbeat(name))
@@ -864,21 +989,24 @@ pub fn run(
         }
         // the Codex account's rate limits (T-95): one call, after the threads were read
         if queue_ok {
-            let names: Vec<String> = routed_state.agents.iter().map(|a| a.name.clone()).collect();
-            crate::quota::step(&mut quota, codex, server, &names, crate::config::bridge_quota().as_secs_f64(), now(), say);
+            let session_ids: Vec<String> = routed_state.agents.iter().map(|a| identity_key(a).to_string()).collect();
+            crate::quota::step(&mut quota, codex, server, &session_ids, crate::config::bridge_quota().as_secs_f64(), now(), say);
         }
-        for name in &report.reported {
-            if last.insert(name.clone(), true) != Some(true) {
-                say(&format!("{name}: reachable, reported to the server"));
+        for session_id in &report.reported {
+            if last.insert(session_id.clone(), true) != Some(true) {
+                let label = state.agents.iter().find(|a| identity_key(a) == session_id).map_or(session_id, |a| &a.name);
+                say(&format!("{label}: reachable, reported to the server"));
             }
         }
-        for name in &report.unreachable {
-            if last.insert(name.clone(), false) != Some(false) {
-                say(&format!("{name}: not reachable; the server shows it unreachable after its heartbeat timeout"));
+        for session_id in &report.unreachable {
+            if last.insert(session_id.clone(), false) != Some(false) {
+                let label = state.agents.iter().find(|a| identity_key(a) == session_id).map_or(session_id, |a| &a.name);
+                say(&format!("{label}: not reachable; the server shows it unreachable after its heartbeat timeout"));
             }
         }
-        for (name, e) in &report.failed {
-            say(&format!("{name}: could not report to the server: {e}"));
+        for (session_id, e) in &report.failed {
+            let label = state.agents.iter().find(|a| identity_key(a) == session_id).map_or(session_id, |a| &a.name);
+            say(&format!("{label}: could not report to the server: {e}"));
         }
         // what each agent holds now: while it holds something, no wait is open for it, and a task it was given
         // is not given again; once it holds nothing, it may take work again
@@ -886,20 +1014,21 @@ pub fn run(
             Ok(h) => h,
             Err(e) => {
                 say(&format!("could not ask the server what the agents hold ({e}): no agent is offered work meanwhile"));
-                routed_state.agents.iter().map(|a| a.name.clone()).collect()
+                routed_state.agents.iter().map(|a| identity_key(a).to_string()).collect()
             }
         };
-        for agent in state.agents.iter_mut().filter(|a| eligible.contains(&a.name) && !holding.contains(&a.name)) {
+        for agent in state.agents.iter_mut().filter(|a| eligible.contains(identity_key(a)) && !holding.contains(identity_key(a))) {
             agent.delivered.clear();
+            agent.codex_segments.clear();
         }
         // the holds the bridge keeps for the agents that hold an item (T-97): one per agent and item it holds
         if queue_ok {
             let wanted: Vec<(String, String, String)> = state
                 .agents
                 .iter()
-                .filter(|a| eligible.contains(&a.name))
-                .filter(|a| holding.contains(&a.name))
-                .filter_map(|a| a.delivered.last().map(|t| (a.name.clone(), t.clone(), a.thread.clone())))
+                .filter(|a| eligible.contains(identity_key(a)))
+                .filter(|a| holding.contains(identity_key(a)))
+                .filter_map(|a| a.delivered.last().map(|t| (identity_key(a).to_string(), t.clone(), a.thread.clone())))
                 .collect();
             server.sync_holds(&wanted);
         }
@@ -909,28 +1038,89 @@ pub fn run(
         state = state.merged_onto(&fresh);
         for arrival in server.arrived() {
             match arrival {
-                Arrival::Work(name, works) if eligible.contains(&name) => match state.agents.iter_mut().find(|a| a.name == name && route_matches(a)) {
+                Arrival::Work(session_id, works) if state.agents.iter().any(|a| identity_key(a) == session_id && eligible.contains(&session_id)) => match state.agents.iter_mut().find(|a| identity_key(a) == session_id && route_matches(a)) {
                     Some(agent) => {
                         for work in works {
                             if work.ack && agent.delivered.contains(&work.task) {
-                                say(&format!("{name}: {} was already delivered and is still held: not delivered again", work.task));
+                                say(&format!("{}: {} was already delivered and is still held: not delivered again", agent.name, work.task));
                                 continue;
                             }
                             counter += 1;
                             if work.ack {
                                 agent.delivered.push(work.task.clone());
+                                let session_id = identity_key(agent).to_string();
+                                let snapshot = codex.token_usage(&agent.thread);
+                                let model = report
+                                    .readings
+                                    .iter()
+                                    .find(|(id, _)| id == &session_id)
+                                    .and_then(|(_, r)| r.model.clone());
+                                let mut segment = crate::codex_usage::SegmentReport {
+                                    task: work.task.clone(),
+                                    start: snapshot,
+                                    last: snapshot,
+                                    last_reported_at: None,
+                                    start_sent: false,
+                                };
+                                if let Some(start) = snapshot {
+                                    match server.segment_start(&work.task, &session_id, start, model.as_deref()) {
+                                        Ok(()) => {
+                                            segment.start_sent = true;
+                                            segment.last_reported_at = Some(now().max(0.0) as u64);
+                                        }
+                                        Err(e) => say(&format!("{}: could not record the Codex token start for {}: {e}", agent.name, work.task)),
+                                    }
+                                }
+                                agent.codex_segments.retain(|s| s.task != work.task);
+                                agent.codex_segments.push(segment);
                             }
                             let delivery = start_delivery(work, new_delivery_id(counter));
-                            say(&format!("{name}: {} for the Codex thread (delivery {})", delivery.task, delivery.id));
+                            say(&format!("{}: {} for the Codex thread (delivery {})", agent.name, delivery.task, delivery.id));
                             agent.deliveries.push(delivery);
                         }
                     }
                     // the agent was removed while its wait was open: the work is not delivered
-                    None => say(&format!("{name}: work arrived for an agent that is no longer registered or its thread changed; it is dropped")),
+                    None => say(&format!("{session_id}: work arrived for an agent that is no longer registered or its thread changed; it is dropped")),
                 },
-                Arrival::Work(name, _) => say(&format!("{name}: work arrived for an unverified session; it is dropped")),
-                Arrival::Error(name, e) if eligible.contains(&name) => say(&format!("{name}: could not wait for work: {e}")),
+                Arrival::Work(session_id, _) => say(&format!("{session_id}: work arrived for an unverified session; it is dropped")),
+                Arrival::Error(session_id, e) if state.agents.iter().any(|a| identity_key(a) == session_id && eligible.contains(&session_id)) => say(&format!("{session_id}: could not wait for work: {e}")),
                 Arrival::Error(_, _) => {}
+            }
+        }
+        // Counts are absolute thread snapshots. The server subtracts the saved pick-time start; a
+        // repeated update after a bridge restart is therefore harmless and never counts growth twice.
+        let report_every = crate::config::count_interval().as_secs().max(1);
+        let reported_models: HashMap<String, Option<String>> = report
+            .readings
+            .iter()
+            .map(|(id, reading)| (id.clone(), reading.model.clone()))
+            .collect();
+        for agent in state.agents.iter_mut().filter(|a| holding.contains(identity_key(a)) && eligible.contains(identity_key(a))) {
+            let session_id = identity_key(agent).to_string();
+            let model = reported_models.get(&session_id).and_then(|m| m.as_deref());
+            for segment in &mut agent.codex_segments {
+                let Some(start) = segment.start else { continue }; // unreadable at pick: remain n/a
+                if !segment.start_sent {
+                    match server.segment_start(&segment.task, &session_id, start, model) {
+                        Ok(()) => {
+                            segment.start_sent = true;
+                            segment.last_reported_at = Some(now().max(0.0) as u64);
+                        }
+                        Err(e) => say(&format!("{}: could not record the Codex token start for {}: {e}", agent.name, segment.task)),
+                    }
+                    continue;
+                }
+                let Some(current) = codex.token_usage(&agent.thread) else { continue };
+                let now_secs = now().max(0.0) as u64;
+                if segment.should_update(current, now_secs, report_every) {
+                    match server.segment_update(&segment.task, &session_id, current, model) {
+                        Ok(()) => {
+                            segment.last = Some(current);
+                            segment.last_reported_at = Some(now_secs);
+                        }
+                        Err(e) => say(&format!("{}: could not update Codex tokens for {}: {e}", agent.name, segment.task)),
+                    }
+                }
             }
         }
         // a wait is open for each reachable agent that may take work (none without queue)
@@ -938,10 +1128,10 @@ pub fn run(
             state
                 .agents
                 .iter()
-                .filter(|a| eligible.contains(&a.name))
+                .filter(|a| eligible.contains(identity_key(a)))
                 .filter(|a| route_matches(a))
-                .filter(|a| report.reported.contains(&a.name))
-                .map(|a| (a.name.clone(), a.deliveries.is_empty() && !holding.contains(&a.name)))
+                .filter(|a| report.reported.contains(&identity_key(a).to_string()))
+                .map(|a| (identity_key(a).to_string(), a.deliveries.is_empty() && !holding.contains(identity_key(a))))
                 .collect()
         } else {
             Vec::new()
@@ -962,7 +1152,7 @@ pub fn run(
             };
             let mut deliverable = HashSet::new();
             for agent in &state.agents {
-                if !eligible.contains(&agent.name) || !report.reported.contains(&agent.name) || !delivering(&fresh, &agent.name) {
+                if !eligible.contains(identity_key(&agent)) || !report.reported.contains(&identity_key(&agent).to_string()) || !delivering(&fresh, identity_key(&agent)) {
                     continue;
                 }
                 let matches_server = match &delivery_threads {
@@ -973,7 +1163,7 @@ pub fn run(
                             if route_warnings.insert(agent.name.clone()) {
                                 say(&format!(
                                     "{}: bridge thread {} does not match the server's thread {}; refusing delivery",
-                                    agent.name, agent.thread, threads[&agent.name]
+                                    agent.name, agent.thread, threads[identity_key(&agent)]
                                 ));
                             }
                             false
@@ -1008,7 +1198,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codex::ThreadView;
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -1017,8 +1206,38 @@ mod tests {
         std::env::temp_dir().join(format!("drtasks-bridge-{tag}-{}-{nanos}", std::process::id())).join("bridge.json")
     }
 
+    #[tokio::test]
+    async fn bridge_parses_codex_ids_from_the_real_server_sessions_payload() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Method, Request};
+        use drtasks_server::app::{router, AppState};
+        use drtasks_server::db::{Db, RegisterOptions};
+        use tower::ServiceExt;
+
+        let mut db = Db::open(":memory:").unwrap();
+        let session = db.register_with(
+            Some("codex-live"),
+            "p1",
+            "dev",
+            &RegisterOptions { codex_thread: Some("real-thread".into()), ..Default::default() },
+        ).unwrap();
+        let app = router(AppState::new(db, "bridge-test-token".into(), PathBuf::from("/nonexistent"), Duration::from_secs(1)));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/sessions")
+            .header("authorization", "Bearer bridge-test-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let server_payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(sessions_by_name(&server_payload).get("codex-live"), Some(&(session.id.clone(), "real-thread".into())));
+        assert_eq!(codex_threads_by_session_id(&server_payload).get(&session.id).map(String::as_str), Some("real-thread"));
+    }
+
     fn agent(name: &str, thread: &str) -> Agent {
-        Agent { name: name.into(), project: "p1".into(), thread: thread.into(), deliveries: Vec::new(), delivered: Vec::new() }
+        Agent { id: String::new(), name: name.into(), project: "p1".into(), thread: thread.into(), deliveries: Vec::new(), delivered: Vec::new(), codex_segments: Vec::new() }
     }
 
     fn cleanup(path: &Path) {
@@ -1038,8 +1257,10 @@ mod tests {
         run_queued: bool,
         version: Option<String>,
         has_queue: bool,
-        /// Reading the thread fails (it is reachable, but its history cannot be read now).
-        view_fails: bool,
+        /// The bounded rollout activity signal cannot be read for now.
+        activity_fails: bool,
+        token_snapshots: HashMap<String, crate::codex_usage::TokenCounts>,
+        models: HashMap<String, String>,
     }
 
     impl FakeCodex {
@@ -1055,6 +1276,9 @@ mod tests {
     impl CodexLink for FakeCodex {
         fn reachable(&mut self, thread: &str) -> bool {
             self.readable.contains(thread)
+        }
+        fn reading(&mut self, thread: &str) -> Option<Reading> {
+            self.readable.contains(thread).then(|| Reading { model: self.models.get(thread).cloned(), effort: None })
         }
     }
 
@@ -1072,11 +1296,14 @@ mod tests {
             }
             Ok(())
         }
-        fn view(&mut self, thread: &str) -> Result<ThreadView, String> {
-            if self.view_fails || !self.readable.contains(thread) {
+        fn activity(&mut self, thread: &str) -> Result<Activity, String> {
+            if self.activity_fails || !self.readable.contains(thread) {
                 return Err("the thread is not loaded".into());
             }
-            Ok(ThreadView { busy: self.busy.contains(thread), user_messages: self.messages.get(thread).cloned().unwrap_or_default(), last_turn_end: None })
+            Ok(if self.busy.contains(thread) { Activity::Running } else { Activity::Idle })
+        }
+        fn token_usage(&mut self, thread: &str) -> Option<crate::codex_usage::TokenCounts> {
+            self.token_snapshots.get(thread).copied()
         }
     }
 
@@ -1098,7 +1325,10 @@ mod tests {
         /// An in-flight wait answers even though the agent is no longer free (the repeat case).
         answer_anyway: bool,
         progress: Vec<(String, String, String)>,
+        received: HashSet<String>,
         owner_notes: Vec<(String, String)>,
+        segment_starts: Vec<(String, String, crate::codex_usage::TokenCounts, Option<String>)>,
+        segment_updates: Vec<(String, String, crate::codex_usage::TokenCounts, Option<String>)>,
     }
 
     impl Waits for FakeServer {
@@ -1147,6 +1377,17 @@ mod tests {
             self.progress.push((task.into(), name.into(), note.into()));
             Ok(())
         }
+        fn delivery_received(&mut self, task: &str) -> Result<bool, String> {
+            Ok(self.received.contains(task))
+        }
+        fn segment_start(&mut self, task: &str, session_id: &str, usage: crate::codex_usage::TokenCounts, model: Option<&str>) -> Result<(), String> {
+            self.segment_starts.push((task.into(), session_id.into(), usage, model.map(str::to_string)));
+            Ok(())
+        }
+        fn segment_update(&mut self, task: &str, session_id: &str, usage: crate::codex_usage::TokenCounts, model: Option<&str>) -> Result<(), String> {
+            self.segment_updates.push((task.into(), session_id.into(), usage, model.map(str::to_string)));
+            Ok(())
+        }
         fn owner_note(&mut self, task: &str, text: &str) -> Result<usize, String> {
             self.owner_notes.push((task.into(), text.into()));
             Ok(1)
@@ -1159,30 +1400,44 @@ mod tests {
 
     const SETTINGS: Settings = Settings { timeout: 120.0 };
 
-    fn facts(marker_seen: bool, busy: bool, attempts: u32, waited: f64, notified: bool) -> Facts {
-        Facts { marker_seen, busy, attempts, waited, timeout: 120.0, notified }
+    fn facts(received: bool, busy: bool, attempts: u32, waited: f64, notified: bool) -> Facts {
+        Facts { received, idle: !busy, running: busy, attempts, waited, timeout: 120.0, notified }
     }
 
     // ---------- the rule ----------
 
     #[test]
-    fn a_delivery_whose_marker_shows_is_acknowledged_whatever_else_is_true() {
-        assert_eq!(decide(facts(true, false, 1, 0.0, false)), Step::Ack);
-        assert_eq!(decide(facts(true, true, 2, 999.0, true)), Step::Ack);
+    fn a_server_receipt_stops_delivery_whatever_else_is_true() {
+        assert_eq!(decide(facts(true, false, 1, 0.0, false)), Step::Received);
+        assert_eq!(decide(facts(true, true, 2, 999.0, true)), Step::Received);
     }
 
     #[test]
     fn a_saved_codex_thread_is_usable_only_when_it_matches_the_server_record() {
         let agent = Agent {
+            id: String::new(),
             name: "dev-7".into(),
             project: "funny_sims".into(),
             thread: "thread-seven".into(),
             deliveries: Vec::new(),
             delivered: Vec::new(),
+            codex_segments: Vec::new(),
         };
         assert_eq!(route(&agent, &HashMap::from([("dev-7".into(), "thread-seven".into())])), Route::Deliver);
         assert_eq!(route(&agent, &HashMap::from([("dev-7".into(), "thread-eight".into())])), Route::Mismatch);
         assert_eq!(route(&agent, &HashMap::new()), Route::Unknown);
+    }
+
+    #[test]
+    fn old_name_keyed_bridge_state_gets_a_backup_before_id_migration() {
+        let path = temp("bridge-id-migration");
+        let mut state = BridgeState { agents: vec![agent("dev-1", "thread-1")] };
+        state.save(&path).unwrap();
+        let mappings = HashMap::from([("dev-1".to_string(), ("session-1".to_string(), "thread-1".to_string()))]);
+        assert!(migrate_legacy_state(&path, &mut state, &mappings).unwrap());
+        assert!(path.with_extension("json.bak").exists());
+        assert_eq!(BridgeState::load(&path).unwrap().agents[0].id, "session-1");
+        cleanup(&path);
     }
 
     #[test]
@@ -1206,7 +1461,7 @@ mod tests {
         .unwrap();
         remember(
             &selected,
-            Agent { name: "demo".into(), project: "drtasks".into(), thread: "codex-thread".into(), deliveries: Vec::new(), delivered: Vec::new() },
+            Agent { id: String::new(), name: "demo".into(), project: "drtasks".into(), thread: "codex-thread".into(), deliveries: Vec::new(), delivered: Vec::new(), codex_segments: Vec::new() },
         )
         .unwrap();
         assert!(selected.exists(), "an explicitly isolated bridge can store its own session");
@@ -1227,16 +1482,16 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_thread_gets_the_marker_within_the_timeout_or_one_retry_with_resume() {
+    fn an_idle_thread_gets_the_message_within_the_timeout_or_one_retry_with_resume() {
         assert_eq!(decide(facts(false, false, 1, 119.0, false)), Step::Wait, "still inside the timeout");
         assert_eq!(decide(facts(false, false, 1, 120.0, false)), Step::Queue { resume: true }, "the one retry, with the same id");
     }
 
     #[test]
-    fn a_marker_seen_twice_is_done_and_nothing_is_queued_again() {
+    fn a_server_receipt_is_done_and_nothing_is_queued_again() {
         // the repeat got into the thread: the delivery is acknowledged, never queued a third time
-        assert_eq!(decide(facts(true, false, 2, 500.0, false)), Step::Ack);
-        assert_eq!(decide(facts(true, true, 2, 0.0, false)), Step::Ack);
+        assert_eq!(decide(facts(true, false, 2, 500.0, false)), Step::Received);
+        assert_eq!(decide(facts(true, true, 2, 0.0, false)), Step::Received);
     }
 
     #[test]
@@ -1248,12 +1503,15 @@ mod tests {
     // ---------- the message ----------
 
     #[test]
-    fn the_message_starts_with_the_marker_line_and_carries_the_task_block_and_the_next_steps() {
-        let text = message("abc123", &work("T-7").text);
-        assert!(text.starts_with("[drtasks delivery abc123]\n"), "{text}");
+    fn the_message_starts_with_its_delivery_id_and_carries_the_task_block_and_the_next_steps() {
+        let text = message("abc123", "T-7", "codex-1", &work("T-7").text, true);
+        assert!(text.starts_with("First action: call MCP tool `drtasks_progress` with `id: T-7`"), "{text}");
+        assert!(text.contains("[drtasks delivery abc123]"), "{text}");
         assert!(text.contains(REPEAT_NOTE), "the repeat is named: {text}");
         assert!(text.contains("\nTASK T-7 (dev, p1): the job"), "{text}");
         assert_eq!(marker("abc123"), "[drtasks delivery abc123]");
+        let nudge = message("ping", "T-7", "codex-1", &crate::hold::ping_nudge("T-7", "codex-1"), false);
+        assert!(nudge.starts_with("First action: reply with `drtasks_progress`"), "{nudge}");
     }
 
     #[test]
@@ -1270,6 +1528,7 @@ mod tests {
             notified: false,
             refreshed_at: None,
             ack: true,
+            read_error: None,
         }];
         state.remember(agent("codex-1", "t-1"));
         assert_eq!(state.agents[0].deliveries.len(), 1, "the same thread: the message may be in it");
@@ -1298,28 +1557,65 @@ mod tests {
     }
 
     #[test]
-    fn a_work_item_is_queued_once_and_acknowledged_once_when_its_marker_shows() {
+    fn a_work_item_is_queued_then_stops_only_after_server_receipt() {
         let path = temp("ack");
         state_with(&path, &[agent("codex-1", "t-1")]);
         let mut codex = FakeCodex::new().readable(&["t-1"]);
         codex.run_queued = true; // an idle thread that runs the queued message at once
         let mut server = FakeServer { work: VecDeque::from([work("T-1")]), ..Default::default() };
         let clock = Cell::new(0.0);
-        run_passes(&path, &mut codex, &mut server, &clock, 4, 1.0);
+        run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
         assert_eq!(codex.queued.len(), 1, "queued once: {:?}", codex.queued);
         let (thread, text, resume) = &codex.queued[0];
         assert_eq!(thread, "t-1");
         assert!(!resume, "the first queueing has no --resume");
-        assert!(text.lines().next().unwrap().starts_with("[drtasks delivery "), "{text}");
+        assert!(text.lines().next().unwrap().starts_with("First action: call MCP tool `drtasks_progress`"), "{text}");
         assert!(text.contains("TASK T-1 (dev, p1): the job"), "{text}");
-        assert_eq!(server.progress.len(), 1, "the server is told once: {:?}", server.progress);
-        assert_eq!(server.progress[0].0, "T-1");
+        assert!(BridgeState::load(&path).unwrap().agents[0].deliveries.len() == 1, "delivery remains until receipt");
+        server.received.insert("T-1".into());
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert!(BridgeState::load(&path).unwrap().agents[0].deliveries.is_empty(), "the delivery is over");
         cleanup(&path);
     }
 
     #[test]
-    fn a_busy_thread_gets_one_message_and_no_retry_until_its_marker_shows() {
+    fn a_codex_pick_sets_the_thread_baseline_and_periodic_growth_survives_a_bridge_restart() {
+        let path = temp("codex-cost");
+        let mut a = agent("codex-label", "thread-1");
+        a.id = "session-id-1".into();
+        state_with(&path, &[a]);
+        let start = crate::codex_usage::TokenCounts { output: 100, input: 200, cache_write: 0, cache_read: 300 };
+        let current = crate::codex_usage::TokenCounts { output: 120, input: 240, cache_write: 0, cache_read: 360 };
+        let mut codex = FakeCodex::new().readable(&["thread-1"]);
+        codex.run_queued = true;
+        codex.token_snapshots.insert("thread-1".into(), start);
+        codex.models.insert("thread-1".into(), "codex-test-model".into());
+        let mut server = FakeServer {
+            threads: Some(HashMap::from([("session-id-1".into(), "thread-1".into())])),
+            work: VecDeque::from([work("T-1")]),
+            ..Default::default()
+        };
+        let clock = Cell::new(0.0);
+        // The first pass opens the wait; the next pass receives its answer.
+        run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
+        assert_eq!(server.segment_starts, vec![("T-1".into(), "session-id-1".into(), start, Some("codex-test-model".into()))]);
+
+        server.holding.insert("session-id-1".into());
+        codex.token_snapshots.insert("thread-1".into(), current);
+        clock.set(61.0);
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
+        assert_eq!(server.segment_updates, vec![("T-1".into(), "session-id-1".into(), current, Some("codex-test-model".into()))]);
+        assert_eq!(current.growth_since(start), Some(crate::codex_usage::TokenCounts { output: 20, input: 40, cache_write: 0, cache_read: 60 }));
+
+        // A new bridge process reloads the last absolute snapshot from the isolated state file.
+        clock.set(122.0);
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
+        assert_eq!(server.segment_updates.len(), 1, "the same thread growth is not sent/count-added again");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_busy_thread_gets_one_message_and_no_retry_until_receipt() {
         let path = temp("busy");
         state_with(&path, &[agent("codex-1", "t-1")]);
         let mut codex = FakeCodex::new().readable(&["t-1"]);
@@ -1329,13 +1625,12 @@ mod tests {
         // the turn runs for a long time: twenty minutes of passes
         run_passes(&path, &mut codex, &mut server, &clock, 30, 40.0);
         assert_eq!(codex.queued.len(), 1, "no second message on a busy thread");
-        // the turn ends and the queued message runs: the marker shows
+        // the turn ends and the agent reports its receipt through the server
         codex.busy.clear();
-        codex.messages.insert("t-1".into(), vec![codex.queued[0].1.clone()]);
+        server.received.insert("T-1".into());
         run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert_eq!(codex.queued.len(), 1);
-        // three keep-alive notes in twenty minutes (one every 300 s), then the acknowledgement
-        assert_eq!(server.progress.len(), 3 + 1, "{:?}", server.progress);
+        assert_eq!(server.progress.len(), 3, "only transport keepalives are sent by the bridge");
         cleanup(&path);
     }
 
@@ -1356,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_restart_the_marker_is_looked_for_before_anything_is_queued_again() {
+    fn after_a_restart_server_receipt_prevents_any_retry() {
         let path = temp("restart");
         let mut stored = agent("codex-1", "t-1");
         stored.deliveries = vec![Delivery {
@@ -1369,16 +1664,16 @@ mod tests {
             notified: false,
             refreshed_at: Some(0.0),
             ack: true,
+            read_error: None,
         }];
         state_with(&path, &[stored]);
-        // the message did start before the bridge stopped
+        // the holder's server call survived the bridge restart
         let mut codex = FakeCodex::new().readable(&["t-1"]);
-        codex.messages.insert("t-1".into(), vec!["[drtasks delivery d9]\nTASK T-1".into()]);
-        let mut server = FakeServer::default();
+        let mut server = FakeServer { received: HashSet::from(["T-1".into()]), ..Default::default() };
         let clock = Cell::new(10.0);
         run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert!(codex.queued.is_empty(), "never queued a second time");
-        assert_eq!(server.progress.len(), 1, "acknowledged once");
+        assert_eq!(server.progress.len(), 0, "receipt is the agent's own progress call");
         cleanup(&path);
     }
 
@@ -1414,24 +1709,25 @@ mod tests {
     fn a_thread_that_cannot_be_read_keeps_its_delivery_for_later() {
         let path = temp("unreadable");
         state_with(&path, &[agent("codex-1", "t-1")]);
-        // reachable, but its history cannot be read: the work is taken, and waits with the bridge
+        // reachable, but its bounded activity signal cannot be read: the work is taken, and waits with the bridge
         let mut codex = FakeCodex::new().readable(&["t-1"]);
-        codex.view_fails = true;
+        codex.activity_fails = true;
         let mut server = FakeServer { work: VecDeque::from([work("T-1")]), ..Default::default() };
         let clock = Cell::new(0.0);
-        let said = run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
-        assert!(codex.queued.is_empty(), "nothing queued while the thread cannot be read: {said:?}");
+        let said = run_passes(&path, &mut codex, &mut server, &clock, 6, 1.0);
+        assert_eq!(codex.queued.len(), 1, "the first message is queued without reading history: {said:?}");
         assert!(!BridgeState::load(&path).unwrap().agents[0].deliveries.is_empty(), "the delivery is kept");
         assert!(said.iter().any(|l| l.contains("cannot be read now")), "{said:?}");
-        // the thread can be read again: the same delivery is queued, once
-        codex.view_fails = false;
+        assert_eq!(said.iter().filter(|l| l.contains("cannot be read now")).count(), 1, "same read failure is logged once per state: {said:?}");
+        // the thread can be read again: the delivery can now use the idle timeout rule
+        codex.activity_fails = false;
         run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert_eq!(codex.queued.len(), 1);
         cleanup(&path);
     }
 
     #[test]
-    fn a_note_is_acknowledged_by_its_marker_alone_and_the_task_after_it_is_acknowledged_on_the_server() {
+    fn a_note_is_transport_accepted_and_task_receipt_comes_from_the_server() {
         let path = temp("note-first");
         state_with(&path, &[agent("codex-1", "t-1")]);
         let mut codex = FakeCodex::new().readable(&["t-1"]);
@@ -1439,19 +1735,22 @@ mod tests {
         let note = Work { task: "T-1".into(), ack: false, text: "note from architect-2 on T-1: use the table".into() };
         let mut server = FakeServer { batch: Some(vec![note, work("T-1")]), ..Default::default() };
         let clock = Cell::new(0.0);
-        run_passes(&path, &mut codex, &mut server, &clock, 5, 1.0);
-        assert_eq!(codex.queued.len(), 2, "the note first, then the task, one message at a time");
+        run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
+        assert_eq!(codex.queued.len(), 1, "the note is accepted by queueing");
         assert!(codex.queued[0].1.contains("note from architect-2 on T-1"), "{}", codex.queued[0].1);
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
+        assert_eq!(codex.queued.len(), 2, "then the task queues");
         assert!(codex.queued[1].1.contains("TASK T-1 (dev, p1): the job"), "{}", codex.queued[1].1);
-        assert_ne!(codex.queued[0].1.lines().next(), codex.queued[1].1.lines().next(), "each has its own marker");
-        assert_eq!(server.progress.len(), 1, "only the task is acknowledged on the server: {:?}", server.progress);
-        assert_eq!(server.progress[0].0, "T-1");
+        assert_ne!(codex.queued[0].1.lines().nth(2), codex.queued[1].1.lines().nth(2), "each has its own delivery id");
+        assert!(server.progress.is_empty(), "the bridge does not synthesize agent acknowledgement");
+        server.received.insert("T-1".into());
+        run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
         assert!(BridgeState::load(&path).unwrap().agents[0].deliveries.is_empty());
         cleanup(&path);
     }
 
     #[test]
-    fn a_note_on_an_idle_thread_that_never_starts_is_reported_to_the_owner_of_its_task() {
+    fn a_note_is_done_when_the_queue_accepts_it() {
         let path = temp("note-owner");
         state_with(&path, &[agent("codex-1", "t-1")]);
         let mut codex = FakeCodex::new().readable(&["t-1"]); // queued, never run
@@ -1459,8 +1758,8 @@ mod tests {
         let mut server = FakeServer { batch: Some(vec![note]), ..Default::default() };
         let clock = Cell::new(0.0);
         run_passes(&path, &mut codex, &mut server, &clock, 6, 60.0);
-        assert_eq!(server.owner_notes.len(), 1, "{:?}", server.owner_notes);
-        assert!(server.owner_notes[0].1.contains("a note on T-1 was sent to the Codex agent codex-1"), "{}", server.owner_notes[0].1);
+        assert_eq!(codex.queued.len(), 1, "accepted note is not retried by scanning thread history");
+        assert!(server.owner_notes.is_empty());
         assert!(server.progress.is_empty(), "a note is never acknowledged on the server");
         cleanup(&path);
     }
@@ -1476,16 +1775,17 @@ mod tests {
         // the first pass offers the wait; the task comes on the next and is queued
         run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
         assert_eq!(codex.queued.len(), 1);
-        // the server now says the agent holds T-1 (picked, not released); its marker shows and it is acknowledged
+        // The holder receipt ends delivery; the bridge does not synthesize an agent call.
         server.holding.insert("codex-1".into());
+        server.received.insert("T-1".into());
         run_passes(&path, &mut codex, &mut server, &clock, 1, 1.0);
-        assert_eq!(server.progress.len(), 1, "acknowledged once");
+        assert_eq!(server.progress.len(), 0);
         // no wait is offered for N ticks while it holds the item
         let offers = server.offers;
         run_passes(&path, &mut codex, &mut server, &clock, 30, 10.0);
         assert_eq!(server.offers, offers, "no wait while the agent holds an item");
         assert_eq!(codex.queued.len(), 1, "no second message");
-        assert_eq!(server.progress.len(), 1);
+        assert_eq!(server.progress.len(), 0, "the agent's receipt is the ack; no transport refresh after receipt");
         cleanup(&path);
     }
 
@@ -1518,40 +1818,23 @@ mod tests {
         let mut server = FakeServer { work: VecDeque::from([work("T-1")]), ..Default::default() };
         let clock = Cell::new(0.0);
         run_passes(&path, &mut codex, &mut server, &clock, 3, 1.0);
+        server.received.insert("T-1".into());
         server.holding.insert("codex-1".into());
         run_passes(&path, &mut codex, &mut server, &clock, 3, 1.0);
         let offers = server.offers;
         // the agent releases T-1 (it holds nothing): the waits are offered again, and the next task comes
         server.holding.clear();
+        server.received.clear();
         server.work.push_back(work("T-2"));
         server.work.push_back(work("T-1"));
-        run_passes(&path, &mut codex, &mut server, &clock, 6, 1.0);
+        run_passes(&path, &mut codex, &mut server, &clock, 2, 1.0);
+        server.received.insert("T-2".into());
+        run_passes(&path, &mut codex, &mut server, &clock, 4, 1.0);
         assert!(server.offers > offers, "a wait is offered again");
         let queued: Vec<String> = codex.queued.iter().map(|q| q.1.clone()).collect();
         assert!(queued.iter().any(|t| t.contains("TASK T-2 ")), "{queued:?}");
         assert_eq!(queued.iter().filter(|t| t.contains("TASK T-1 ")).count(), 2, "T-1 again after its release: {queued:?}");
         cleanup(&path);
-    }
-
-    #[test]
-    fn parsing_a_thread_finds_its_user_messages_and_whether_a_turn_runs() {
-        let result = serde_json::json!({
-            "thread": {
-                "id": "t-1",
-                "status": {"type": "active", "activeFlags": []},
-                "turns": [{
-                    "id": "turn-1",
-                    "status": "completed",
-                    "items": [
-                        {"type": "userMessage", "id": "i1", "content": [{"type": "text", "text": "[drtasks delivery d1]\nTASK T-1"}]},
-                        {"type": "agentMessage", "id": "i2", "text": "not a user message"}
-                    ]
-                }]
-            }
-        });
-        let view = crate::codex::parse_thread_view(&result);
-        assert!(view.busy);
-        assert_eq!(view.user_messages, vec!["[drtasks delivery d1]\nTASK T-1".to_string()]);
     }
 
     #[test]
@@ -1573,6 +1856,24 @@ mod tests {
         assert_eq!(report.reported, vec!["codex-1", "codex-2"]);
         assert_eq!(beats, vec!["codex-1", "codex-2"]);
         cleanup(&path);
+    }
+
+    #[test]
+    fn a_bridge_heartbeat_and_report_are_addressed_by_session_id() {
+        let mut agent = agent("codex-label", "t-1");
+        agent.id = "stable-session-id".into();
+        let state = BridgeState { agents: vec![agent] };
+        let mut link = FakeCodex::new().readable(&["t-1"]);
+        let mut heartbeats = Vec::new();
+        let mut heartbeat = |session_id: &str| {
+            heartbeats.push(session_id.to_string());
+            Ok(())
+        };
+
+        let report = tick(&state, &mut link, &mut heartbeat);
+
+        assert_eq!(heartbeats, vec!["stable-session-id"]);
+        assert_eq!(report.reported, vec!["stable-session-id"]);
     }
 
     #[test]
@@ -1802,7 +2103,7 @@ mod leave_tests {
     use super::*;
 
     fn agent(name: &str, thread: &str) -> Agent {
-        Agent { name: name.into(), project: "p1".into(), thread: thread.into(), deliveries: Vec::new(), delivered: Vec::new() }
+        Agent { id: String::new(), name: name.into(), project: "p1".into(), thread: thread.into(), deliveries: Vec::new(), delivered: Vec::new(), codex_segments: Vec::new() }
     }
 
     fn temp_state(tag: &str) -> PathBuf {

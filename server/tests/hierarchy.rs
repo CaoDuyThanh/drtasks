@@ -136,7 +136,7 @@ fn check_upgrade(initial_user_version: i64, tag: &str) {
         assert_eq!(db.list_sessions().unwrap().len(), 1);
         db.list_tasks(None, None).unwrap()
     };
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
 
     // second open: nothing changes
     {
@@ -144,7 +144,7 @@ fn check_upgrade(initial_user_version: i64, tag: &str) {
         assert_eq!(db.list_tasks(None, None).unwrap(), before);
         assert_eq!(db.get_task("T-1").unwrap().1.len(), 3);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
 
     // the upgraded database accepts new items next to the old rows
     {
@@ -177,12 +177,12 @@ fn fresh_database_is_at_the_latest_version_and_reopening_is_idempotent() {
         let mut db = Db::open(&p).unwrap();
         db.create_task(item("task", "p1", "x", None)).unwrap();
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     {
         let db = Db::open(&p).unwrap();
         assert_eq!(db.list_tasks(None, None).unwrap().len(), 1);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }
 

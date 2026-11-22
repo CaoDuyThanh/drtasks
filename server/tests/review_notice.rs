@@ -71,7 +71,7 @@ fn one_group_digest_covers_missing_and_busy_reviewers_replaces_unread_and_stops_
 
     // A live hold means the reviewer is connected but busy. A new review's first-wait threshold
     // triggers an early group digest before the scheduled repeat, replacing arch-2's unread note.
-    let _busy = db.live().hold_guard("rev-1");
+    let _busy = db.live().hold_guard(&db.session_by_name("rev-1").unwrap().id);
     db.clock().advance(1.0);
     let third = review(&mut db, "new review");
     complete_by_dev1(&mut db, &third.id, "done");

@@ -3,11 +3,72 @@
 //! be read now? Presence is only that: the bridge does not resume threads or start turns here
 //! (delivery is a later task).
 
-use serde_json::{json, Value};
-use std::io::{Read, Write};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Fork metadata recorded in the first Codex rollout line for a thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForkMetadata {
+    pub forked_from_id: Option<String>,
+    pub subagent: bool,
+}
+
+/// Read the metadata from the rollout header for exactly this thread. Codex stores sessions under
+/// `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread-id>.jsonl`.
+pub fn fork_metadata_from_thread(thread_id: &str, codex_home: &Path) -> Option<ForkMetadata> {
+    if thread_id.trim().is_empty() || thread_id.contains(['/', '\\']) || thread_id.contains("..") {
+        return None;
+    }
+    let suffix = format!("-{thread_id}.jsonl");
+    let mut dirs = vec![codex_home.join("sessions")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                    let Ok(file) = std::fs::File::open(path) else {
+                        continue;
+                    };
+                    let mut first_line = String::new();
+                    if BufReader::new(file).read_line(&mut first_line).is_err() {
+                        continue;
+                    }
+                    let Ok(header) = serde_json::from_str::<Value>(&first_line) else {
+                        continue;
+                    };
+                    let payload = &header["payload"];
+                    let text = |key: &str| {
+                        payload
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                    };
+                    let parent_thread = text("parent_thread_id");
+                    return Some(ForkMetadata {
+                        forked_from_id: text("forked_from_id"),
+                        subagent: payload["source"] == "subagent" && parent_thread.is_some(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
 
 /// What the app-server says about a readable thread. A value it does not report stays `None`
 /// (unknown): nothing is guessed.
@@ -21,8 +82,18 @@ pub struct Reading {
 /// `None` when the answer has no thread. Empty strings count as unknown.
 pub fn reading_from(result: &Value) -> Option<Reading> {
     let thread = result.get("thread")?;
-    let text = |key: &str| thread.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    Some(Reading { model: text("model"), effort: text("reasoningEffort") })
+    let text = |key: &str| {
+        thread
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(Reading {
+        model: text("model"),
+        effort: text("reasoningEffort"),
+    })
 }
 
 /// The environment variable that Codex sets for the commands an agent runs in its shell tool (the thread id).
@@ -34,14 +105,28 @@ pub const THREAD_ENV: &str = "CODEX_THREAD_ID";
 /// `params._meta["x-codex-turn-metadata"].thread_id`. A client that is not Codex sends neither: `None`.
 pub fn thread_in_call(params: &Value) -> Option<String> {
     let meta = params.get("_meta")?;
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    text(meta.get("threadId")).or_else(|| text(meta.get("x-codex-turn-metadata").and_then(|m| m.get("thread_id"))))
+    let text = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    text(meta.get("threadId")).or_else(|| {
+        text(
+            meta.get("x-codex-turn-metadata")
+                .and_then(|m| m.get("thread_id")),
+        )
+    })
 }
 
 /// The Codex thread a registering session works in: the one it was given (`--codex-thread`), else the one
 /// Codex put in the tool call, else `CODEX_THREAD_ID` of the shell. A blank value counts as not given, so a
 /// Claude session (none of the three) has no thread.
-pub fn thread_for_register(explicit: Option<&str>, from_call: Option<&str>, from_env: Option<&str>) -> Option<String> {
+pub fn thread_for_register(
+    explicit: Option<&str>,
+    from_call: Option<&str>,
+    from_env: Option<&str>,
+) -> Option<String> {
     [explicit, from_call, from_env]
         .into_iter()
         .flatten()
@@ -75,10 +160,15 @@ pub trait CodexLink {
 
 /// `DRTASKS_CODEX_SOCKET`, else the default control socket of the Codex app-server daemon.
 pub fn default_socket_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var("DRTASKS_CODEX_SOCKET").ok().filter(|p| !p.trim().is_empty()) {
+    if let Some(p) = std::env::var("DRTASKS_CODEX_SOCKET")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+    {
         return Some(PathBuf::from(p));
     }
-    let home = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty())?;
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())?;
     Some(PathBuf::from(home).join(".codex/app-server-control/app-server-control.sock"))
 }
 
@@ -161,7 +251,11 @@ fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         for i in 0..4 {
             if i <= chunk.len() {
@@ -203,32 +297,46 @@ struct Conn {
 
 impl Conn {
     fn open(path: &Path) -> Result<Conn, String> {
-        let mut stream = UnixStream::connect(path).map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
+        let mut stream = UnixStream::connect(path)
+            .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         let key = base64(&random_bytes::<16>());
         let req = format!(
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
         let head_end = loop {
             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break i + 4;
             }
             let mut chunk = [0u8; 1024];
-            let n = stream.read(&mut chunk).map_err(|e| format!("handshake: {e}"))?;
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("handshake: {e}"))?;
             if n == 0 {
                 return Err("handshake: the socket closed".to_string());
             }
             buf.extend_from_slice(&chunk[..n]);
         };
-        let status = String::from_utf8_lossy(&buf[..head_end]).lines().next().unwrap_or("").to_string();
+        let status = String::from_utf8_lossy(&buf[..head_end])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
         if !status.contains(" 101 ") {
             return Err(format!("handshake refused: {status}"));
         }
         let rest = buf.split_off(head_end);
-        let mut conn = Conn { stream, buf: rest, next_id: 1, limit_updates: Vec::new() };
+        let mut conn = Conn {
+            stream,
+            buf: rest,
+            next_id: 1,
+            limit_updates: Vec::new(),
+        };
         conn.request("initialize", json!({"clientInfo": {"name": "drtasks-bridge", "title": "drtasks bridge", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {"experimentalApi": true}}))?;
         conn.send(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))?;
         Ok(conn)
@@ -246,7 +354,10 @@ impl Conn {
             if let Some((op, payload, used)) = decode_frame(&self.buf)? {
                 self.buf.drain(..used);
                 match op {
-                    OP_TEXT => return serde_json::from_slice(&payload).map_err(|e| format!("bad message: {e}")),
+                    OP_TEXT => {
+                        return serde_json::from_slice(&payload)
+                            .map_err(|e| format!("bad message: {e}"));
+                    }
                     OP_PING => {
                         let mask = random_bytes::<4>();
                         let pong = encode_client_frame(OP_PONG, &payload, mask);
@@ -258,7 +369,10 @@ impl Conn {
                 continue;
             }
             let mut chunk = [0u8; 8192];
-            let n = self.stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+            let n = self
+                .stream
+                .read(&mut chunk)
+                .map_err(|e| format!("read: {e}"))?;
             if n == 0 {
                 return Err("the app-server closed the connection".to_string());
             }
@@ -292,9 +406,13 @@ impl Conn {
     /// Reads what has arrived now, without waiting for more than a moment: the notifications are kept,
     /// the answers to nothing are dropped. An error ends the connection.
     fn read_some(&mut self) -> Result<(), String> {
-        self.stream.set_read_timeout(Some(Duration::from_millis(20))).ok();
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .ok();
         let result = self.read_available();
-        self.stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .ok();
         result
     }
 
@@ -308,7 +426,14 @@ impl Conn {
                 self.buf.extend_from_slice(&chunk[..n]);
                 false
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => false,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                false
+            }
             Err(e) => return Err(format!("read: {e}")),
         };
         while let Some((op, payload, used)) = decode_frame(&self.buf)? {
@@ -358,7 +483,10 @@ impl CodexLink for AppServerLink {
         let conn = self.conn.as_mut()?;
         match conn.request("account/rateLimits/read", json!({})) {
             // the answer carries the account (`accountId`) and its windows (`rateLimits`)
-            Ok(msg) => msg.get("result").filter(|r| r.get("rateLimits").is_some()).cloned(),
+            Ok(msg) => msg
+                .get("result")
+                .filter(|r| r.get("rateLimits").is_some())
+                .cloned(),
             Err(_) => {
                 self.conn = None;
                 None
@@ -367,7 +495,9 @@ impl CodexLink for AppServerLink {
     }
 
     fn limit_updates(&mut self) -> Vec<Value> {
-        let Some(conn) = self.conn.as_mut() else { return Vec::new() };
+        let Some(conn) = self.conn.as_mut() else {
+            return Vec::new();
+        };
         let failed = conn.read_some().is_err();
         // the notifications that arrived are kept even when the connection has ended after them (T-107)
         let updates = std::mem::take(&mut conn.limit_updates);
@@ -382,7 +512,10 @@ impl CodexLink for AppServerLink {
             self.conn = Conn::open(&self.path).ok();
         }
         let conn = self.conn.as_mut()?;
-        match conn.request("thread/read", json!({"threadId": thread, "includeTurns": false})) {
+        match conn.request(
+            "thread/read",
+            json!({"threadId": thread, "includeTurns": false}),
+        ) {
             // an answer with a result: the thread can be read, and its model and effort are in it
             Ok(msg) => msg.get("result").and_then(reading_from),
             // the connection broke: drop it, the next check connects again
@@ -394,19 +527,7 @@ impl CodexLink for AppServerLink {
     }
 }
 
-// ---------- delivery (T-67): what a thread shows, and `codex queue` ----------
-
-/// What a bridge needs to know about a Codex thread to deliver to it: whether a turn is running, and
-/// the text of every user message in its history (read-only; the marker of a delivery is looked for
-/// there).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ThreadView {
-    pub busy: bool,
-    pub user_messages: Vec<String>,
-    /// when the latest finished turn ended (epoch seconds), `None` when no turn has finished
-    pub last_turn_end: Option<f64>,
-}
-
+// ---------- delivery (T-67): queue with timeout-based retry, without reading thread history ----------
 /// Everything the bridge asks of Codex: reachability and reading (through the app-server, read-only),
 /// and the version and `codex queue` (through the `codex` command). A fake implements it in tests.
 pub trait Codex: CodexLink {
@@ -417,13 +538,20 @@ pub trait Codex: CodexLink {
     /// `codex queue --thread <id> --message <text>`, with `--resume` when asked (a best effort: its
     /// warning does not fail the command). Exit status 0 is only "accepted", never "delivered".
     fn queue(&mut self, thread: &str, text: &str, resume: bool) -> Result<(), String>;
-    /// The thread as the app-server shows it now: busy or not, and its user messages.
-    fn view(&mut self, thread: &str) -> Result<ThreadView, String>;
+    /// A bounded activity signal from the end of the thread rollout; thread content is never loaded.
+    fn activity(&mut self, thread: &str) -> Result<crate::codex_activity::Activity, String>;
+    /// The latest cumulative token snapshot from this thread's rollout, when it is readable.
+    fn token_usage(&mut self, _thread: &str) -> Option<crate::codex_usage::TokenCounts> {
+        None
+    }
 }
 
 /// `DRTASKS_CODEX_BIN`, else `codex` on PATH.
 pub fn codex_bin() -> String {
-    std::env::var("DRTASKS_CODEX_BIN").ok().filter(|b| !b.trim().is_empty()).unwrap_or_else(|| "codex".to_string())
+    std::env::var("DRTASKS_CODEX_BIN")
+        .ok()
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or_else(|| "codex".to_string())
 }
 
 /// The `codex` command. Arguments go to the program as a list, never through a shell.
@@ -441,13 +569,19 @@ impl CodexCli {
     pub fn version(&self) -> Result<String, String> {
         let out = self.run(&["--version"])?;
         if !out.status.success() {
-            return Err(format!("{} --version failed: {}", self.bin, String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "{} --version failed: {}",
+                self.bin,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
     pub fn has_queue(&self) -> bool {
-        self.run(&["queue", "--help"]).map(|o| o.status.success()).unwrap_or(false)
+        self.run(&["queue", "--help"])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     pub fn queue(&self, thread: &str, text: &str, resume: bool) -> Result<(), String> {
@@ -459,92 +593,22 @@ impl CodexCli {
         if out.status.success() {
             Ok(())
         } else {
-            Err(format!("codex queue refused: {}", String::from_utf8_lossy(&out.stderr).trim()))
+            Err(format!(
+                "codex queue refused: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         }
-    }
-}
-
-/// The user messages of a `thread/read` answer, and whether a turn is running. A message is any
-/// object of type `userMessage`; its text is every `text` string under it. Everything else is ignored.
-pub fn parse_thread_view(result: &Value) -> ThreadView {
-    let thread = result.get("thread").unwrap_or(result);
-    let busy = thread.pointer("/status/type").and_then(Value::as_str) == Some("active");
-    let mut user_messages = Vec::new();
-    collect_user_messages(thread, &mut user_messages);
-    // the latest `completedAt` of the turns (UTC seconds): a turn that finished recently shows the thread is alive
-    let last_turn_end = thread
-        .get("turns")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.get("completedAt").and_then(Value::as_f64))
-        .fold(None, |best: Option<f64>, end| Some(best.map_or(end, |b| b.max(end))));
-    ThreadView { busy, user_messages, last_turn_end }
-}
-
-fn collect_user_messages(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("userMessage") {
-                let mut texts = Vec::new();
-                collect_texts(v, &mut texts);
-                out.push(texts.join("\n"));
-            } else {
-                for child in map.values() {
-                    collect_user_messages(child, out);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                collect_user_messages(child, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_texts(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::Object(map) => {
-            for (key, child) in map {
-                match (key.as_str(), child) {
-                    ("text", Value::String(s)) => out.push(s.clone()),
-                    _ => collect_texts(child, out),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|c| collect_texts(c, out)),
-        _ => {}
     }
 }
 
 impl AppServerLink {
-    /// The thread as the app-server shows it now (read-only): busy or not, its user messages, and when its
-    /// latest turn ended. Used by the hold of an item (T-97) to answer a ping on evidence of life.
-    pub fn read_view(&mut self, thread: &str) -> Result<ThreadView, String> {
-        if self.conn.is_none() {
-            self.conn = Some(Conn::open(&self.path)?);
-        }
-        let conn = self.conn.as_mut().expect("opened above");
-        let answer = conn.request("thread/read", json!({"threadId": thread, "includeTurns": true}));
-        match answer {
-            Ok(msg) => match msg.get("result") {
-                Some(result) => Ok(parse_thread_view(result)),
-                None => Err(msg.pointer("/error/message").and_then(Value::as_str).unwrap_or("the thread cannot be read").to_string()),
-            },
-            Err(e) => {
-                self.conn = None; // a dropped link is opened again next time
-                Err(e)
-            }
-        }
-    }
 }
 
 /// The real Codex: the app-server for reading and reachability, the `codex` command for queueing.
 pub struct RealCodex {
     pub link: AppServerLink,
     pub cli: CodexCli,
+    pub usage_readers: std::collections::HashMap<String, crate::codex_usage::Reader>,
 }
 
 impl CodexLink for RealCodex {
@@ -575,14 +639,74 @@ impl Codex for RealCodex {
     fn queue(&mut self, thread: &str, text: &str, resume: bool) -> Result<(), String> {
         self.cli.queue(thread, text, resume)
     }
-    fn view(&mut self, thread: &str) -> Result<ThreadView, String> {
-        self.link.read_view(thread)
+    fn activity(&mut self, thread: &str) -> Result<crate::codex_activity::Activity, String> {
+        let home = crate::codex_usage::codex_home_from(
+            std::env::var("CODEX_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        ).ok_or_else(|| "CODEX_HOME and HOME are unset".to_string())?;
+        crate::codex_activity::read_activity(thread, &home)
+    }
+
+    fn token_usage(&mut self, thread: &str) -> Option<crate::codex_usage::TokenCounts> {
+        if !self.usage_readers.contains_key(thread) {
+            let home = crate::codex_usage::codex_home_from(
+                std::env::var("CODEX_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+            )?;
+            self.usage_readers.insert(thread.to_string(), crate::codex_usage::Reader::new(thread, home));
+        }
+        self.usage_readers.get_mut(thread)?.read()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_metadata_reads_the_real_rollout_header_and_distinguishes_subagents() {
+        let root = std::env::temp_dir().join(format!(
+            "drtasks-codex-header-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let day = root.join("sessions/2026/11/22");
+        std::fs::create_dir_all(&day).unwrap();
+        let user_thread = "child-user-thread";
+        let user_header = r#"{"timestamp":"2026-11-22T00:00:00Z","type":"session_meta","payload":{"id":"child-user-thread","forked_from_id":"parent-thread","source":"exec","thread_source":"user","parent_thread_id":null}}"#;
+        std::fs::write(
+            day.join(format!("rollout-2026-11-22T000000-{user_thread}.jsonl")),
+            format!("{user_header}\n{{\"type\":\"event\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            fork_metadata_from_thread(user_thread, &root),
+            Some(ForkMetadata {
+                forked_from_id: Some("parent-thread".into()),
+                subagent: false
+            })
+        );
+
+        let subagent = "child-subagent-thread";
+        let subagent_header = r#"{"timestamp":"2026-11-22T00:00:00Z","type":"session_meta","payload":{"id":"child-subagent-thread","forked_from_id":"parent-thread","source":"subagent","thread_source":"subagent","parent_thread_id":"parent-thread"}}"#;
+        std::fs::write(
+            day.join(format!("rollout-2026-11-22T000001-{subagent}.jsonl")),
+            format!("{subagent_header}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            fork_metadata_from_thread(subagent, &root),
+            Some(ForkMetadata {
+                forked_from_id: Some("parent-thread".into()),
+                subagent: true
+            })
+        );
+        assert_eq!(fork_metadata_from_thread("unknown-thread", &root), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -650,12 +774,20 @@ mod tests {
                     while let Some((_op, payload, used)) = decode_frame(&buf).unwrap() {
                         buf.drain(..used);
                         let req: Value = serde_json::from_slice(&payload).unwrap();
-                        let Some(id) = req.get("id").cloned() else { continue };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
                         let reply = match req["method"].as_str().unwrap() {
                             "initialize" => json!({"id": id, "result": {"userAgent": "fake"}}),
-                            "thread/read" if req["params"]["threadId"] == "good" => json!({"id": id, "result": {"thread": {"id": "good", "model": "m-good", "reasoningEffort": "high"}}}),
-                            "account/rateLimits/read" => json!({"id": id, "result": {"accountId": "acc-1", "rateLimits": {"primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1795000000}, "secondary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": null}}}}),
-                            _ => json!({"id": id, "error": {"code": -32600, "message": "thread not loaded"}}),
+                            "thread/read" if req["params"]["threadId"] == "good" => {
+                                json!({"id": id, "result": {"thread": {"id": "good", "model": "m-good", "reasoningEffort": "high"}}})
+                            }
+                            "account/rateLimits/read" => {
+                                json!({"id": id, "result": {"accountId": "acc-1", "rateLimits": {"primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1795000000}, "secondary": {"usedPercent": 12, "windowDurationMins": 10080, "resetsAt": null}}}})
+                            }
+                            _ => {
+                                json!({"id": id, "error": {"code": -32600, "message": "thread not loaded"}})
+                            }
                         };
                         // an unmasked text frame, as a server sends it
                         let body = reply.to_string().into_bytes();
@@ -677,8 +809,14 @@ mod tests {
     }
 
     fn socket_in_tmp(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("drtasks-codex-{tag}-{}-{nanos}.sock", std::process::id()))
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "drtasks-codex-{tag}-{}-{nanos}.sock",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -691,8 +829,14 @@ mod tests {
         let mut link = AppServerLink::new(path.clone());
         assert!(link.reachable("good"), "readable");
         assert!(!link.reachable("bad"), "an error answer means not readable");
-        assert!(!link.reachable("good"), "the server closed the connection: not reachable");
-        assert!(link.reachable("good"), "the next check connects again and is reachable");
+        assert!(
+            !link.reachable("good"),
+            "the server closed the connection: not reachable"
+        );
+        assert!(
+            link.reachable("good"),
+            "the next check connects again and is reachable"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
@@ -706,28 +850,63 @@ mod tests {
         let only_turn = json!({"_meta": {"x-codex-turn-metadata": {"thread_id": tid}}});
         assert_eq!(thread_in_call(&only_turn).as_deref(), Some(tid));
         // a client that is not Codex sends no thread: none, and blank is none
-        assert_eq!(thread_in_call(&json!({"name": "drtasks_register", "arguments": {}})), None);
-        assert_eq!(thread_in_call(&json!({"_meta": {"progressToken": 1}})), None);
+        assert_eq!(
+            thread_in_call(&json!({"name": "drtasks_register", "arguments": {}})),
+            None
+        );
+        assert_eq!(
+            thread_in_call(&json!({"_meta": {"progressToken": 1}})),
+            None
+        );
         assert_eq!(thread_in_call(&json!({"_meta": {"threadId": "  "}})), None);
         assert_eq!(thread_in_call(&json!({"_meta": {"threadId": 7}})), None);
     }
 
     #[test]
     fn a_registering_session_takes_its_thread_from_the_flag_then_the_call_then_the_environment() {
-        assert_eq!(thread_for_register(Some("flag"), Some("call"), Some("env")).as_deref(), Some("flag"), "an explicit thread wins");
-        assert_eq!(thread_for_register(None, Some("call"), Some("env")).as_deref(), Some("call"));
-        assert_eq!(thread_for_register(None, None, Some(" env ")).as_deref(), Some("env"), "trimmed");
-        assert_eq!(thread_for_register(Some("  "), None, Some("env")).as_deref(), Some("env"), "a blank flag is not given");
-        assert_eq!(thread_for_register(None, None, None), None, "a Claude session has no thread");
+        assert_eq!(
+            thread_for_register(Some("flag"), Some("call"), Some("env")).as_deref(),
+            Some("flag"),
+            "an explicit thread wins"
+        );
+        assert_eq!(
+            thread_for_register(None, Some("call"), Some("env")).as_deref(),
+            Some("call")
+        );
+        assert_eq!(
+            thread_for_register(None, None, Some(" env ")).as_deref(),
+            Some("env"),
+            "trimmed"
+        );
+        assert_eq!(
+            thread_for_register(Some("  "), None, Some("env")).as_deref(),
+            Some("env"),
+            "a blank flag is not given"
+        );
+        assert_eq!(
+            thread_for_register(None, None, None),
+            None,
+            "a Claude session has no thread"
+        );
         assert_eq!(thread_for_register(None, Some(""), Some("")), None);
     }
 
     #[test]
     fn the_reading_is_the_model_and_the_effort_of_the_thread_and_unknown_stays_unknown() {
-        let r = reading_from(&json!({"thread": {"id": "t", "model": " m1 ", "reasoningEffort": "high"}})).unwrap();
-        assert_eq!(r, Reading { model: Some("m1".into()), effort: Some("high".into()) });
+        let r = reading_from(
+            &json!({"thread": {"id": "fake-thread", "model": " m1 ", "reasoningEffort": "high", "status": {"type": "notLoaded"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Reading {
+                model: Some("m1".into()),
+                effort: Some("high".into())
+            }
+        );
         // null or empty values are unknown, and a thread without the fields is still readable
-        let r = reading_from(&json!({"thread": {"id": "t", "model": null, "reasoningEffort": ""}})).unwrap();
+        let r = reading_from(&json!({"thread": {"id": "t", "model": null, "reasoningEffort": ""}}))
+            .unwrap();
         assert_eq!(r, Reading::default());
         // an answer without a thread is not a reading
         assert!(reading_from(&json!({"other": 1})).is_none());
@@ -739,7 +918,13 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let server = fake_server(listener, vec![2]);
         let mut link = AppServerLink::new(path.clone());
-        assert_eq!(link.reading("good"), Some(Reading { model: Some("m-good".into()), effort: Some("high".into()) }));
+        assert_eq!(
+            link.reading("good"),
+            Some(Reading {
+                model: Some("m-good".into()),
+                effort: Some("high".into())
+            })
+        );
         drop(link);
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
@@ -752,10 +937,18 @@ mod tests {
     fn a_notification_before_the_end_of_the_connection_is_taken_and_the_ended_connection_dropped() {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(theirs);
-        let mut conn = Conn { stream: ours, buf: Vec::new(), next_id: 1, limit_updates: Vec::new() };
+        let mut conn = Conn {
+            stream: ours,
+            buf: Vec::new(),
+            next_id: 1,
+            limit_updates: Vec::new(),
+        };
         let note = json!({"method": LIMITS_UPDATED, "params": {"rateLimits": {"primary": {"usedPercent": 41}}}});
         conn.buf.extend(server_frame(note.to_string().as_bytes()));
-        let mut link = AppServerLink { path: PathBuf::new(), conn: Some(conn) };
+        let mut link = AppServerLink {
+            path: PathBuf::new(),
+            conn: Some(conn),
+        };
         let updates = link.limit_updates();
         assert_eq!(updates.len(), 1, "the notification before the end is taken");
         assert_eq!(updates[0]["primary"]["usedPercent"], 41);
@@ -782,7 +975,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        assert_eq!(updates.len(), 1, "the notification arrives before the deadline");
+        assert_eq!(
+            updates.len(),
+            1,
+            "the notification arrives before the deadline"
+        );
         assert_eq!(updates[0]["primary"]["usedPercent"], 41);
         drop(link);
         server.join().unwrap();
@@ -801,8 +998,14 @@ mod tests {
     /// A `codex` stand-in that records its arguments, one per line, in `args.txt` next to it, and
     /// answers `--version`, `queue --help` and `queue` (with the given exit status).
     fn fake_codex(tag: &str, queue_exit: i32) -> (PathBuf, PathBuf) {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("drtasks-fake-codex-{tag}-{}-{nanos}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "drtasks-fake-codex-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let args = dir.join("args.txt");
         let script = dir.join("codex");
@@ -824,32 +1027,56 @@ esac
     }
 
     #[test]
-    fn a_message_is_queued_with_the_thread_and_its_text_as_one_argument_and_resume_only_when_asked() {
+    fn a_message_is_queued_with_the_thread_and_its_text_as_one_argument_and_resume_only_when_asked()
+    {
         let (script, args) = fake_codex("queue", 0);
-        let cli = CodexCli { bin: script.display().to_string() };
+        let cli = CodexCli {
+            bin: script.display().to_string(),
+        };
         let text = "[drtasks delivery d1]\nTASK T-1 (dev, p1): it's \"quoted\" $HOME; rm -rf";
         cli.queue("thr-1", text, false).unwrap();
         let recorded = std::fs::read_to_string(&args).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
-        assert_eq!(&lines[..4], ["queue", "--thread", "thr-1", "--message"], "{recorded:?}");
+        assert_eq!(
+            &lines[..4],
+            ["queue", "--thread", "thr-1", "--message"],
+            "{recorded:?}"
+        );
         // the text is one argument: its newline is kept and nothing is expanded
         assert_eq!(lines[4], "[drtasks delivery d1]");
-        assert_eq!(lines[5], "TASK T-1 (dev, p1): it's \"quoted\" $HOME; rm -rf");
-        assert!(!recorded.contains("--resume"), "no --resume the first time: {recorded:?}");
+        assert_eq!(
+            lines[5],
+            "TASK T-1 (dev, p1): it's \"quoted\" $HOME; rm -rf"
+        );
+        assert!(
+            !recorded.contains("--resume"),
+            "no --resume the first time: {recorded:?}"
+        );
 
         cli.queue("thr-1", "again", true).unwrap();
-        assert!(std::fs::read_to_string(&args).unwrap().contains("--resume"), "the retry asks for --resume");
+        assert!(
+            std::fs::read_to_string(&args).unwrap().contains("--resume"),
+            "the retry asks for --resume"
+        );
     }
 
     #[test]
-    fn a_refused_queue_is_an_error_with_its_words_and_the_version_and_the_queue_command_are_checked() {
+    fn a_refused_queue_is_an_error_with_its_words_and_the_version_and_the_queue_command_are_checked()
+     {
         let (script, _) = fake_codex("refused", 3);
-        let cli = CodexCli { bin: script.display().to_string() };
+        let cli = CodexCli {
+            bin: script.display().to_string(),
+        };
         let err = cli.queue("thr-1", "x", false).unwrap_err();
-        assert!(err.contains("codex queue refused") && err.contains("Queued message"), "{err}");
+        assert!(
+            err.contains("codex queue refused") && err.contains("Queued message"),
+            "{err}"
+        );
         assert_eq!(cli.version().unwrap(), "codex-cli 0.166.0");
         assert!(cli.has_queue());
-        let missing = CodexCli { bin: "/nonexistent/codex".into() };
+        let missing = CodexCli {
+            bin: "/nonexistent/codex".into(),
+        };
         assert!(!missing.has_queue());
         assert!(missing.version().unwrap_err().contains("cannot run"));
     }

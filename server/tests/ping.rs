@@ -315,7 +315,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         due.sort();
         assert_eq!(due, ["T-1", "T-2", "T-3", "T-4"]);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     let conn = Connection::open(&path).unwrap();
     let old: i64 = conn
         .query_row(
@@ -332,7 +332,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         assert_eq!(db.get_task("T-1").unwrap().0.status, "in_progress");
         assert!(db.get_task("T-2").unwrap().0.confirmed);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }
 
@@ -660,8 +660,9 @@ async fn http_setup(s: &AppState) -> Router {
 /// Wait until `name` has an open `wait` or `hold` connection: a spawned request is only counted
 /// once the runtime has polled it, which on a busy machine can take longer than any fixed sleep.
 async fn connected(s: &AppState, name: &str) {
+    let id = s.db.lock().unwrap().session_by_name(name).unwrap().id;
     for _ in 0..1000 {
-        if s.live.is_connected(name) {
+        if s.live.is_connected(&id) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

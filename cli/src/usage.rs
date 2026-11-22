@@ -349,7 +349,57 @@ pub fn usage_json(r: &Reading) -> Value {
 /// The current counts of this session as a report, or `None` when they are unknown (then nothing is
 /// sent: the server keeps NULL, shown as n/a).
 pub fn current_usage() -> Option<Value> {
+    if let Some((thread_id, home)) = CODEX_USAGE_SOURCE.with(|source| source.borrow().clone()) {
+        return crate::codex_usage::read_thread(&thread_id, Some(&home)).map(|counts| counts.usage_json(None));
+    }
+    // The Codex bridge reports periodic absolute snapshots. A CLI action run from a Codex shell
+    // also has the caller thread id, so its final action snapshot can include work since the last
+    // bridge tick. The MCP process does not inherit this variable; its per-call thread context is
+    // handled above instead.
+    if let Some(thread_id) = std::env::var("CODEX_THREAD_ID").ok() {
+        if let Some(counts) = crate::codex_usage::read_thread(&thread_id, None) {
+            return Some(counts.usage_json(None));
+        }
+    }
     Counter::from_env().read().map(|r| usage_json(&r))
+}
+
+thread_local! {
+    static CODEX_USAGE_SOURCE: std::cell::RefCell<Option<(String, PathBuf)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run an MCP tool with its caller's Codex thread as the final usage source for task actions.
+/// The thread is supplied per MCP call; the MCP process environment is not a trusted identity source.
+pub fn with_codex_usage_source<T>(thread_id: Option<&str>, f: impl FnOnce() -> T) -> T {
+    let home = thread_id
+        .filter(|id| crate::codex_usage::valid_thread_id(id))
+        .and_then(|_| crate::codex_usage::codex_home_from(std::env::var("CODEX_HOME").ok().as_deref(), std::env::var("HOME").ok().as_deref()));
+    let source = thread_id.zip(home).map(|(id, home)| (id.to_string(), home));
+    with_codex_usage_source_at(source, f)
+}
+
+fn with_codex_usage_source_at<T>(source: Option<(String, PathBuf)>, f: impl FnOnce() -> T) -> T {
+    CODEX_USAGE_SOURCE.with(|cell| {
+        let old = cell.replace(source);
+        let result = f();
+        cell.replace(old);
+        result
+    })
+}
+
+/// Final snapshot fields for an action that closes the current segment. An unnamed MCP owner
+/// override carries the Claude native key so the server can match it to the open segment owner.
+/// The server ignores a key that does not resolve to that segment's owner.
+pub fn decision_usage_payload(name: Option<&str>, session_key: Option<&str>, reading: Option<&Reading>) -> Value {
+    json!({
+        "usage": reading.map(usage_json),
+        "session_key": if name.is_none() { session_key } else { None },
+    })
+}
+
+pub fn current_decision_usage(name: Option<&str>) -> Value {
+    let reading = Counter::from_env().read();
+    decision_usage_payload(name, crate::config::session_key().as_deref(), reading.as_ref())
 }
 
 /// What to send and when: the counts only when they changed since the last report the server
@@ -476,6 +526,27 @@ mod tests {
 
     fn counts(r: &Reading) -> [u64; 4] {
         [r.counts.output, r.counts.input, r.counts.cache_write, r.counts.cache_read]
+    }
+
+    #[test]
+    fn a_codex_mcp_action_gets_its_final_snapshot_from_the_callers_thread() {
+        let root = scratch("codex-final");
+        let thread = "c75c631b-d925-40e4-b69b-264f807b1751";
+        let dir = root.join("sessions/2026/11/22");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-11-22T000000-{thread}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!("{}\n", r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":80,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":12,"total_tokens":230}}}}"#),
+        )
+        .unwrap();
+        let usage = with_codex_usage_source_at(Some((thread.into(), root.clone())), current_usage).unwrap();
+        assert_eq!(usage["output"], 30);
+        assert_eq!(usage["input"], 120);
+        assert_eq!(usage["cache_write"], 0);
+        assert_eq!(usage["cache_read"], 80);
+        assert!(usage["model"].is_null(), "the bridge's app-server reading supplies the segment model");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn counter(cfg: &Path) -> Counter {
@@ -696,6 +767,24 @@ mod tests {
         let r = Reading { counts: Counts { output: 1, input: 2, cache_write: 3, cache_read: 4 }, model: Some("claude-a".into()) };
         let v = usage_json(&r);
         assert_eq!(v, serde_json::json!({"output": 1, "input": 2, "cache_write": 3, "cache_read": 4, "model": "claude-a"}));
+    }
+
+    #[test]
+    fn unnamed_mcp_review_decision_sends_the_sample_transcript_snapshot_and_native_key() {
+        let root = scratch("mcp-final-decision");
+        let (cfg, _) = transcript(&root, &[line("m1", "claude-sonnet-5-5", 100, 10, 20, 1000)]);
+        let reading = counter(&cfg).read().unwrap();
+        let payload = decision_usage_payload(None, Some(ID), Some(&reading));
+        assert_eq!(payload["session_key"], ID);
+        assert_eq!(payload["usage"]["output"], 100);
+        assert_eq!(payload["usage"]["input"], 10);
+        assert_eq!(payload["usage"]["cache_write"], 20);
+        assert_eq!(payload["usage"]["cache_read"], 1000);
+        assert_eq!(payload["usage"]["model"], "claude-sonnet-5-5");
+
+        let named = decision_usage_payload(Some("rev-1"), Some(ID), Some(&reading));
+        assert!(named["session_key"].is_null(), "named CLI decisions keep the existing name-based path");
+        assert_eq!(named["usage"]["output"], 100);
     }
 
     fn line_at(id: &str, ts: &str, one_hour: u64, five_min: u64, cr: u64) -> String {

@@ -602,7 +602,8 @@ pub fn task_detail(
     };
     // whether the person confirmed branch and folder, for an item somebody is working on
     if matches!(t.status.as_str(), "in_progress" | "reviewing" | "stalled") {
-        seen.push_str(&format!("\nconfirmed: {}", if t.confirmed { "yes" } else { "no" }));
+        let delivery = if t.confirmed { "started" } else if t.received_at.is_some() { "received, waiting for your confirmation" } else { "queued in the thread, not received yet" };
+        seen.push_str(&format!("\ndelivery: {delivery}"));
     }
     // the last note of `drtasks progress`, and when
     if let Some(p) = &t.last_progress {
@@ -909,8 +910,9 @@ pub fn session_row(v: &Value, display_width: usize) -> String {
     let model = value_cell(v["model"].as_str(), v["model_updated_at"].as_str(), v["model_stale"] == Value::Bool(true), now);
     let effort = value_cell(v["effort"].as_str(), v["effort_updated_at"].as_str(), v["effort_stale"] == Value::Bool(true), now);
     format!(
-        "{:<14} {:<display_width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} {}",
+        "{:<14} {:<32} {:<display_width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} {}",
         s("name"),
+        s("id"),
         shorten(&v["display_name"].as_str().filter(|d| !d.is_empty()).unwrap_or_else(|| v["name"].as_str().unwrap_or("-")).to_string(), display_width),
         s("role"),
         s("project"),
@@ -939,12 +941,16 @@ mod tests {
             progress: None,
             tags: vec![],
             agent: None,
+            agent_id: None,
             priority: 0,
             depends_on: vec![],
             blocked_by: vec![],
             reviewer_role: None,
             reviewer_agent: None,
+            reviewer_agent_id: None,
             reviewer: None,
+            reviewer_id: None,
+            return_to_id: None,
             review_branch: None,
             review_folder: None,
             found_in: None,
@@ -953,8 +959,10 @@ mod tests {
             owner_role: None,
             owner_from: None,
             created_by: None,
+            created_by_id: None,
             holder_seen_at: None,
             confirmed: false,
+            received_at: None,
             last_progress: None,
             first_started_at: None,
             finished_at: None,
@@ -978,7 +986,9 @@ mod tests {
             points,
             status: "todo".into(),
             holder: None,
+            holder_id: None,
             worker: None,
+            worker_id: None,
             branch: None,
             folder: None,
             created_at: "2026-11-17T00:00:00.000Z".into(),
@@ -1242,6 +1252,7 @@ mod tests {
             id: 2,
             round: 1,
             kind: "review".into(),
+            session_id: None,
             session: "rev-1".into(),
             state: "ok".into(),
             started_at: "2026-11-18T09:00:00.000Z".into(),

@@ -99,7 +99,7 @@ fn an_unpinned_task_still_goes_to_whoever_asks() {
 }
 
 #[test]
-fn a_pinned_task_whose_agent_is_offline_or_busy_waits_and_nobody_else_gets_it() {
+fn a_pin_to_an_unknown_name_does_not_attach_to_a_later_session_with_that_label() {
     let mut db = Db::open(":memory:").unwrap();
     db.register(Some("dev-1"), "p1", "dev").unwrap();
     // the agent has not registered yet
@@ -113,10 +113,13 @@ fn a_pinned_task_whose_agent_is_offline_or_busy_waits_and_nobody_else_gets_it() 
     assert_eq!(claim(&mut db, "dev-1"), Some(free.id.clone()));
     finish(&mut db, "dev-1", &free.id);
 
-    // the agent joins later and gets it
+    // A later session with the same display name has a different ID, so it cannot inherit this pin.
     db.register(Some("dev-9"), "p1", "dev").unwrap();
     assert_eq!(claim(&mut db, "dev-1"), None);
-    assert_eq!(claim(&mut db, "dev-9"), Some(t.id.clone()));
+    assert_eq!(claim(&mut db, "dev-9"), None);
+    let task = db.get_task(&t.id).unwrap().0;
+    assert_eq!(task.agent.as_deref(), Some("dev-9"));
+    assert_eq!(task.status, "todo");
 }
 
 #[test]
@@ -454,7 +457,7 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         let t = db.assign("T-2", Some(Some("dev-1")), Some(8)).unwrap();
         assert_eq!((t.agent.as_deref(), t.priority), (Some("dev-1"), 8));
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -471,6 +474,6 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         assert_eq!(db.get_task("T-2").unwrap().0.agent.as_deref(), Some("dev-1"));
         assert_eq!(db.get_task("T-3").unwrap().0.priority, 0);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }

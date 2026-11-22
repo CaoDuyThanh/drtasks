@@ -90,6 +90,12 @@ describe("cardView: the status v2 markers", () => {
     });
   });
 
+  it("shows queued, received, and started delivery states", () => {
+    expect(view({ status: "in_progress", confirmed: false }).deliveryState).toBe("queued");
+    expect(view({ status: "reviewing", confirmed: false, received_at: "2026-11-17T10:00:00.000Z" }).deliveryState).toBe("received");
+    expect(view({ status: "stalled", confirmed: true }).deliveryState).toBe("started");
+  });
+
   describe("progress line", () => {
     const note = (text: string, status = "in_progress") => view({ status, last_progress: { note: text, at: "2026-11-17T10:00:00.000Z" } }).progress;
 

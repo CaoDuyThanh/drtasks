@@ -65,6 +65,21 @@ fn sessions_set_changes_one_value_and_its_time_and_leaves_the_other_untouched() 
 }
 
 #[test]
+fn session_value_and_account_routes_accept_the_stable_identity() {
+    let mut db = setup();
+    let id = session(&db, "dev-1").id;
+    let updated = db.set_values(&id, Some("m2"), None, None).unwrap();
+    assert_eq!(updated.id, id);
+    assert_eq!(updated.model.as_deref(), Some("m2"));
+    let linked = db.set_account(&id, "codex-team", Some("openai"), None).unwrap();
+    assert_eq!(linked.id, id);
+    assert_eq!(linked.account_label.as_deref(), Some("codex-team"));
+    let renamed = db.set_display_name(&id, "Developer One", None).unwrap();
+    assert_eq!(renamed.id, id);
+    assert_eq!(renamed.display_name, "Developer One");
+}
+
+#[test]
 fn a_value_older_than_24_hours_is_stale_by_the_test_clock_and_setting_it_again_makes_it_fresh() {
     let mut db = setup();
     db.clock().advance(23.0 * 3600.0);

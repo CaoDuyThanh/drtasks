@@ -57,10 +57,6 @@ fn reason(db: &Db, id: &str) -> Option<(String, Option<String>)> {
     db.get_task(id).unwrap().0.waiting.map(|w| (w.reason, w.agent))
 }
 
-fn pair(reason: &str, agent: Option<&str>) -> Option<(String, Option<String>)> {
-    Some((reason.to_string(), agent.map(str::to_string)))
-}
-
 #[test]
 fn with_no_reviewer_connected_the_review_says_so_and_the_reason_goes_when_one_starts_listening() {
     let mut db = setup();
@@ -70,7 +66,7 @@ fn with_no_reviewer_connected_the_review_says_so_and_the_reason_goes_when_one_st
     assert_eq!((w.reason.as_str(), w.role.as_str(), w.agent), ("no_reviewer_connected", "reviewer", None));
     // rev-1 starts listening: the reason is gone and the review is handed to it
     let live = db.live();
-    let guard = live.wait_guard("rev-1");
+    let guard = live.wait_guard(&db.session_by_name("rev-1").unwrap().id);
     assert!(reason(&db, &t.id).is_none(), "a listening reviewer will take it");
     let got = db.claim_for_listening("rev-1", &live.waiting()).unwrap().expect("handed out");
     assert_eq!(got.id, t.id);

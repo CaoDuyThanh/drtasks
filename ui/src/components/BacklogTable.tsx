@@ -10,21 +10,24 @@ import {
 } from "@tanstack/react-table";
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ColumnsMenu } from "@/components/ColumnsMenu";
 import { AttachmentCount } from "@/components/AttachmentCount";
 import { NotAvailable } from "@/components/CostSection";
+import { TokenBreakdownTooltip } from "@/components/TokenBreakdownTooltip";
 import { IssueLink } from "@/components/IssueLink";
 import { KindIcon } from "@/components/KindIcon";
 import { PointsCell } from "@/components/PointsCell";
 import { RelativeTime } from "@/components/RelativeTime";
 import { StatusBadge } from "@/components/StatusBadge";
-import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
+import { DeliveryStateMarker, PausedMarker, StalledNote, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
 import { cardView } from "@/lib/card";
 import { TaskLink } from "@/components/TaskLink";
 import { Button } from "@/components/ui/button";
-import type { SearchHit, Task } from "@/lib/api";
+import { fetchSessions, type SearchHit, type Session, type Task } from "@/lib/api";
 import { tokenVolume } from "@/lib/cost";
 import { exactTokens, formatTokens } from "@/lib/format";
+import { providerTokenBreakdown, taskSegments } from "@/lib/providerTokens";
 import { matchLine } from "@/lib/search";
 import { Select } from "@/components/ui/input";
 import { COLUMN_OPTIONS } from "@/lib/columns";
@@ -53,6 +56,10 @@ interface TableMeta {
   matches?: ReadonlyMap<string, SearchHit> | null;
   /** For every item, its parents from the top, as `T-1 Title`: said in the tooltip of its title (also in a flat list, which has no indentation). */
   chains: ReadonlyMap<string, string[]>;
+  /** Provider identity/account details for cost segments. */
+  sessions: Session[];
+  /** All descendants, so container rows can group their children's segments. */
+  allItems: Task[];
 }
 
 const dash = <span aria-hidden="true" className="text-muted-foreground">–</span>;
@@ -144,7 +151,7 @@ const columns: ColumnDef<TreeNode>[] = [
       return (
         <div className="flex flex-col items-start gap-1">
           <StatusBadge status={item.status} />
-          {view.unconfirmed && <UnconfirmedMarker />}
+          {view.deliveryState && <DeliveryStateMarker state={view.deliveryState} />}
           {view.waitingForAnswer && <WaitingForAnswerMarker />}
           {view.blockedQuestion && <BlockedQuestionMarker />}
           {view.stalled && <StalledNote pingedAt={pings[item.id]} />}
@@ -303,31 +310,48 @@ columns.push(
     id: "tokens",
     header: "Tokens",
     // output + cache writes + fresh input (cache reads would drown the real work); a container: the sum below it
-    meta: { label: "Tokens", prefix: true, empty: (i) => tokenVolume(i.cost?.total) === null, cell: "order-9 text-xs md:text-sm whitespace-nowrap" } satisfies ColumnMeta,
-    cell: ({ row }) => <TokensCell item={row.original.item} />,
+    meta: {
+      label: "Tokens",
+      prefix: true,
+      // Keep n/a visible on phones when there is segment or partial-cost data to explain in the popup.
+      empty: (i) => tokenVolume(i.cost?.total) === null && !(i.cost?.segments.length || i.cost?.uncounted_work || i.cost?.uncounted_review || i.cost?.partial),
+      cell: "order-9 text-xs md:text-sm whitespace-nowrap",
+    } satisfies ColumnMeta,
+    cell: ({ row, table }) => {
+      const { sessions, allItems } = table.options.meta as TableMeta;
+      const { item } = row.original;
+      const segments = taskSegments(item, allItems);
+      const unknownRemainder = !!(item.cost?.uncounted_work || item.cost?.uncounted_review) || (!!item.cost?.partial && item.cost.segments.length === 0);
+      return <TokensCell item={item} breakdown={providerTokenBreakdown(segments, sessions, unknownRemainder)} />;
+    },
   },
 );
 
 /** The tokens of an item as one short figure (output + cache writes + fresh input), with the four exact counts in the title; `n/a` while unknown, `at least` while a segment is. */
-function TokensCell({ item }: { item: Task }) {
+function TokensCell({ item, breakdown }: { item: Task; breakdown: ReturnType<typeof providerTokenBreakdown> }) {
   const total = item.cost?.total;
   const volume = tokenVolume(total);
+  const label = volume === null ? "Tokens not available" : `Tokens ${item.cost?.partial ? "at least " : ""}${formatTokens(volume)}`;
   if (volume === null || !total) {
     return (
-      <span data-testid="tokens">
-        <NotAvailable />
-      </span>
+      <TokenBreakdownTooltip breakdown={breakdown} accessibleName={label}>
+        <span data-testid="tokens">
+          <NotAvailable />
+        </span>
+      </TokenBreakdownTooltip>
     );
   }
   const exact = (v: number | null) => (v === null ? "n/a" : exactTokens(v));
   const title = `Output ${exact(total.output)} · Input ${exact(total.input)} · Cache writes ${exact(total.cache_write)} · Cache reads ${exact(total.cache_read)}`;
   const partial = !!item.cost?.partial;
   return (
-    <span data-testid="tokens" title={title} className="tabular-nums">
-      {partial && <span aria-hidden="true">≥ </span>}
-      {formatTokens(volume)}
-      {partial && <span className="sr-only"> (at least)</span>}
-    </span>
+    <TokenBreakdownTooltip breakdown={breakdown} accessibleName={label}>
+      <span data-testid="tokens" title={title} className="tabular-nums">
+        {partial && <span aria-hidden="true">≥ </span>}
+        {formatTokens(volume)}
+        {partial && <span className="sr-only"> (at least)</span>}
+      </span>
+    </TokenBreakdownTooltip>
   );
 }
 
@@ -368,6 +392,8 @@ export function BacklogTable({ roots, total, pings = {}, matches = null }: { roo
     walk(roots, []);
     return map;
   }, [roots]);
+  const sessionsQuery = useQuery({ queryKey: ["sessions"], queryFn: ({ signal }) => fetchSessions(signal) });
+  const allItems = useMemo(() => flattenTree(roots).map((node) => node.item), [roots]);
 
   // Paging: the page and the size are in the URL. The rows that count are the visible ones (an
   // open parent's children, not a closed one's), so a page can start or end inside a subtree.
@@ -407,7 +433,7 @@ export function BacklogTable({ roots, total, pings = {}, matches = null }: { roo
     columns,
     state: { expanded, columnVisibility, pagination: { pageIndex: page - 1, pageSize: size } },
     autoResetPageIndex: false,
-    meta: { pings, matches, chains } satisfies TableMeta,
+    meta: { pings, matches, chains, sessions: sessionsQuery.data ?? [], allItems } satisfies TableMeta,
     onExpandedChange: (updater) => {
       // TanStack drops a collapsed row from the map, so record every current parent explicitly:
       // a row that is not in the map is collapsed; parents that appear later are open by default.

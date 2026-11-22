@@ -90,7 +90,7 @@ export function Sessions() {
       {sessions.data && shownSessions.length > 0 && (
         <ul aria-label="Sessions" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {shownSessions.map((s) => (
-            <SessionCard key={s.name} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} />
+            <SessionCard key={s.id} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} />
           ))}
         </ul>
       )}

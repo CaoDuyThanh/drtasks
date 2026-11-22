@@ -67,8 +67,8 @@ fn implement(db: &mut Db, who: &str, id: &str) {
     db.complete(id, who, "implemented").unwrap();
 }
 
-fn names(v: &[&str]) -> HashSet<String> {
-    v.iter().map(|s| s.to_string()).collect()
+fn session_ids(db: &Db, v: &[&str]) -> HashSet<String> {
+    v.iter().map(|name| db.session_by_name(name).unwrap().id).collect()
 }
 
 // ---------- routing of reviews ----------
@@ -316,12 +316,14 @@ fn a_rejected_item_is_offered_first_to_its_listening_implementer() {
     implement(&mut db, "dev-1", &t);
     db.reject(&t, "fix").unwrap();
 
-    let both = names(&["dev-1", "dev-2"]);
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
     // dev-1 implemented it and is waiting: dev-2 does not get it, dev-1 does
-    assert!(db.claim_for_listening("dev-2", &both).unwrap().is_none());
-    assert_eq!(db.claim_for_listening("dev-1", &both).unwrap().map(|t| t.id), Some(t.clone()));
+    let dev1 = db.session_by_name("dev-1").unwrap().id;
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert!(db.claim_for_listening(&dev2, &both).unwrap().is_none());
+    assert_eq!(db.claim_for_listening(&dev1, &both).unwrap().map(|t| t.id), Some(t.clone()));
     db.release(&t, "dev-1").unwrap(); // a release is not a rejection: no preference any more
-    assert_eq!(db.claim_for_listening("dev-2", &both).unwrap().map(|t| t.id), Some(t));
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|t| t.id), Some(t));
 }
 
 #[test]
@@ -331,8 +333,9 @@ fn a_rejected_item_goes_to_any_idle_session_when_the_implementer_is_not_listenin
     implement(&mut db, "dev-1", &t);
     db.reject(&t, "fix").unwrap();
     // dev-1 is not waiting (not in the listening set): dev-2 takes it
-    let only_dev2 = names(&["dev-2"]);
-    assert_eq!(db.claim_for_listening("dev-2", &only_dev2).unwrap().map(|t| t.id), Some(t.clone()));
+    let only_dev2 = session_ids(&db, &["dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &only_dev2).unwrap().map(|t| t.id), Some(t.clone()));
     // and without any listening information the old behaviour holds
     db.release(&t, "dev-2").unwrap();
     assert_eq!(claim(&mut db, "dev-1"), Some(t));
@@ -345,19 +348,21 @@ fn the_preference_only_covers_rejected_items_and_the_latest_implementer() {
     implement(&mut db, "dev-1", &a);
     db.reject(&a, "fix").unwrap();
     let b = db.create_task(work("B (unrelated, newer)", None)).unwrap().id;
-    let both = names(&["dev-1", "dev-2"]);
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev1 = db.session_by_name("dev-1").unwrap().id;
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
     // dev-2 skips A (preferred for dev-1) and gets the unrelated B
-    assert_eq!(db.claim_for_listening("dev-2", &both).unwrap().map(|t| t.id), Some(b.clone()));
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|t| t.id), Some(b.clone()));
     // dev-1 implemented A again? no: dev-2 does it after dev-1 stops listening, is rejected again,
     // and the preference moves to dev-2
     db.release(&b, "dev-2").unwrap();
-    let only_dev2 = names(&["dev-2"]);
-    assert_eq!(db.claim_for_listening("dev-2", &only_dev2).unwrap().map(|t| t.id), Some(a.clone()));
+    let only_dev2 = session_ids(&db, &["dev-2"]);
+    assert_eq!(db.claim_for_listening(&dev2, &only_dev2).unwrap().map(|t| t.id), Some(a.clone()));
     db.start(&a, "dev-2", "b", "/f").unwrap();
     db.complete(&a, "dev-2", "again").unwrap();
     db.reject(&a, "still wrong").unwrap();
-    assert!(db.claim_for_listening("dev-1", &both).unwrap().map(|t| t.id) != Some(a.clone()), "now dev-2 is preferred");
-    assert_eq!(db.claim_for_listening("dev-2", &both).unwrap().map(|t| t.id), Some(a));
+    assert!(db.claim_for_listening(&dev1, &both).unwrap().map(|t| t.id) != Some(a.clone()), "now dev-2 is preferred");
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|t| t.id), Some(a));
 }
 
 // ---------- re-delivery, rollup, status filter ----------
@@ -614,7 +619,7 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let n = db.create_task(work("new reviewed", Some("reviewer"))).unwrap();
         assert_eq!(n.id, "T-4");
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -631,6 +636,6 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.reviewer_role.as_deref(), Some("reviewer"));
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }

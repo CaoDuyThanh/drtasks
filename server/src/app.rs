@@ -105,7 +105,7 @@ impl AppState {
             (due, stalled, limits_changed, notices)
         };
         for ping in &due {
-            self.live.deliver_ping(&ping.holder, &ping.task);
+            self.live.deliver_ping(&ping.holder_id, &ping.task);
         }
         let stalled_changed = self.stalled_seen.swap(stalled, Ordering::Relaxed) != stalled;
         if limits_changed || !notices.is_empty() {
@@ -293,6 +293,15 @@ struct RegisterReq {
     account: Option<String>,
     #[serde(default)]
     provider: Option<String>,
+    /// Parent session id when this is a fork.
+    #[serde(default)]
+    derived_from: Option<String>,
+    /// A spawned Codex subagent thread is not a session.
+    #[serde(default)]
+    subagent: bool,
+    /// Stable client-side identity for registrations without a native id.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn register(
@@ -312,10 +321,13 @@ async fn register(
             effort: req.effort,
             account: req.account,
             provider: req.provider,
+            derived_from: req.derived_from,
+            subagent: req.subagent,
+            session_id: req.session_id,
         },
     )?;
     // a session that deregistered may wait and take work again once it registers
-    s.live.rejoin(&session.name);
+    s.live.rejoin(&session.id);
     // a taken-over session's open wait notices the new key and ends
     s.wake_waiters();
     // a session with a Codex thread is listened for by the host bridge: it gets the Codex prompt
@@ -331,6 +343,7 @@ async fn register(
     // notes that were sent while the session had no connection are delivered now
     let notes = s.db().take_notes(&session.name)?;
     let mut body = json!({
+        "id": session.id,
         "name": session.name,
         "project": session.project,
         "role": session.role,
@@ -365,6 +378,7 @@ async fn codex_heartbeat(
     };
     s.bump(); // the UI shows the reachability at once
     Ok(Json(json!({
+        "id": session.id,
         "name": session.name,
         "codex_thread": session.codex_thread,
         "reachable": session.codex_reachable,
@@ -531,7 +545,8 @@ async fn deregister_session(
     // the key is checked before the session is marked as left: a wrong key must not end a live session's wait
     s.db().check_session_key(&name, req.session_key.as_deref())?;
     // marked before the items are released: a wait that is open now cannot claim one of them back
-    s.live.leave(&name);
+    let session_id = s.db().session_by_name(&name)?.id;
+    s.live.leave(&session_id);
     let out = s.db().deregister(&name, req.session_key.as_deref())?;
     s.wake_waiters();
     Ok(Json(json!({
@@ -611,19 +626,20 @@ fn report_model(s: &AppState, name: &str, model: Option<&str>, session_key: Opti
 /// ticks of an open hold are not an agent response: they only prove that the process lives.
 async fn hold(State(s): State<AppState>, Query(q): Query<HoldQuery>) -> ApiResult<Json<Value>> {
     report_model(&s, &q.name, q.model.as_deref(), q.session_key.as_deref());
+    let session_id = s.db().session_by_name(&q.name)?.id;
     let first = {
         let db = s.db();
-        db.check_session_key(&q.name, q.session_key.as_deref())?;
-        let state = db.hold_state(&q.name, &q.task)?; // 404 for an unknown session or item
+        db.check_session_key(&session_id, q.session_key.as_deref())?;
+        let state = db.hold_state(&session_id, &q.task)?; // 404 for an unknown session or item
         if state == HoldState::Held {
-            db.acknowledge(&q.name, &q.task)?; // the hold is the acknowledgement of the pick
+            db.acknowledge(&session_id, &q.task)?; // the hold is the acknowledgement of the pick
         }
         state
     };
     if let HoldState::Ended(why) = first {
         return ended_answer(&q.task, why);
     }
-    let _holding = s.live.hold_guard(&q.name);
+    let _holding = s.live.hold_guard(&session_id);
     let deadline = Instant::now() + HOLD_MAX;
     loop {
         // enable the notification before looking, so a change in between cannot be missed
@@ -633,20 +649,20 @@ async fn hold(State(s): State<AppState>, Query(q): Query<HoldQuery>) -> ApiResul
 
         let state = {
             let db = s.db();
-            db.check_session_key(&q.name, q.session_key.as_deref())?;
-            db.touch_session(&q.name)?;
-            db.hold_state(&q.name, &q.task)?
+            db.check_session_key(&session_id, q.session_key.as_deref())?;
+            db.touch_session(&session_id)?;
+            db.hold_state(&session_id, &q.task)?
         };
         if let HoldState::Ended(why) = state {
             return ended_answer(&q.task, why);
         }
         // regular notes end the hold; owner digests stay queued until the session waits again
-        let notes = { s.db().take_hold_notes(&q.name)? };
+        let notes = { s.db().take_hold_notes(&session_id)? };
         if !notes.is_empty() {
             s.bump(); // the UI shows the note as delivered
             return Ok(Json(json!({ "notes": notes_json(&notes), "task": q.task })));
         }
-        if s.live.take_ping(&q.name, &q.task) {
+        if s.live.take_ping(&session_id, &q.task) {
             return Ok(Json(json!({ "ping": true, "task": q.task })));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -714,8 +730,9 @@ async fn wait(
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<Json<Value>> {
     s.db().check_session_key(&q.name, q.session_key.as_deref())?; // 404 / 409 before listening
+    let session_id = s.db().session_by_name(&q.name)?.id;
     report_model(&s, &q.name, q.model.as_deref(), q.session_key.as_deref());
-    let _listening = s.live.wait_guard(&q.name);
+    let _listening = s.live.wait_guard(&session_id);
     let window = match q.secs {
         Some(secs) if secs > 0 => s.wait_timeout.min(Duration::from_secs(secs)),
         _ => s.wait_timeout,
@@ -731,7 +748,7 @@ async fn wait(
     };
     loop {
         // a session that deregistered (T-112) takes no work and waits no longer: its answer says so
-        if s.live.has_left(&q.name) {
+        if s.live.has_left(&session_id) {
             return Ok(Json(json!({ "deregistered": true })));
         }
         // Create and enable the Notified future BEFORE looking at the queue, so a task created
@@ -746,15 +763,15 @@ async fn wait(
         let claimed = {
             let mut db = s.db();
             // a limited session cannot take the item that was rejected to it
-            listening_now.retain(|n| !db.is_limited(n).unwrap_or(false));
+            listening_now.retain(|id| !db.is_limited(id).unwrap_or(false));
             // a session whose name was taken over by another one must not receive work any more
-            db.check_session_key(&q.name, q.session_key.as_deref())?;
-            let taken = db.take_notes(&q.name)?;
+            db.check_session_key(&session_id, q.session_key.as_deref())?;
+            let taken = db.take_notes(&session_id)?;
             if !taken.is_empty() {
                 s.bump();
             }
             pending.extend(taken);
-            db.claim_for_listening(&q.name, &listening_now)
+            db.claim_for_listening(&session_id, &listening_now)
         };
         match claimed {
             Ok(Some(task)) => {
@@ -764,7 +781,7 @@ async fn wait(
             Ok(None) => {
                 // A resumed session that still works an item learns about it: it gets the item
                 // back as a continuation instead of waiting for new work.
-                let work = { s.db().continuation_for(&q.name)? };
+                let work = { s.db().continuation_for(&session_id)? };
                 if let Some(task) = work {
                     return Ok(Json(with_notes(json!({ "task": task, "continuation": true }), &pending)));
                 }
@@ -1013,9 +1030,11 @@ struct ProgressReq {
 /// A report that comes with an action (complete, release, approve, reject, release-review,
 /// progress): the last counts of the session's open segment, taken before the action closes it. A
 /// report that cannot be applied never stops the action itself.
-fn apply_usage(s: &AppState, id: &str, name: Option<&str>, usage: Option<&UsageReport>) {
+fn apply_usage(s: &AppState, id: &str, name: Option<&str>, session_key: Option<&str>, usage: Option<&UsageReport>) {
     if let (Some(name), Some(usage)) = (name, usage) {
         let _ = s.db().segment_update(id, name, usage);
+    } else if let (Some(session_key), Some(usage)) = (session_key, usage) {
+        let _ = s.db().segment_update_from_claude_session(id, session_key, usage);
     }
 }
 
@@ -1024,7 +1043,7 @@ async fn progress_task(
     Path(id): Path<String>,
     Json(req): Json<ProgressReq>,
 ) -> ApiResult<Json<Value>> {
-    apply_usage(&s, &id, Some(&req.name), req.usage.as_ref());
+    apply_usage(&s, &id, Some(&req.name), None, req.usage.as_ref());
     let task = s.db().progress(&id, &req.name, &req.note)?;
     s.bump(); // visible to the UI; nobody waiting needs to wake up
     Ok(Json(json!(task)))
@@ -1047,7 +1066,7 @@ async fn complete_task(
     Path(id): Path<String>,
     Json(req): Json<CompleteReq>,
 ) -> ApiResult<Json<Value>> {
-    apply_usage(&s, &id, Some(&req.name), req.usage.as_ref());
+    apply_usage(&s, &id, Some(&req.name), None, req.usage.as_ref());
     let task = s.db().complete_with(&id, &req.name, &req.feedback, req.blocked)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
@@ -1066,7 +1085,7 @@ async fn release_task(
     Path(id): Path<String>,
     Json(req): Json<ReleaseReq>,
 ) -> ApiResult<Json<Value>> {
-    apply_usage(&s, &id, Some(&req.name), req.usage.as_ref());
+    apply_usage(&s, &id, Some(&req.name), None, req.usage.as_ref());
     let task = s.db().release(&id, &req.name)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
@@ -1083,6 +1102,10 @@ struct ApproveReq {
     /// The session's token counts at this moment, read by the CLI from its own transcript.
     #[serde(default)]
     usage: Option<UsageReport>,
+    /// Claude's native caller id for an unnamed MCP owner override. It must resolve to the open
+    /// segment owner; arbitrary keys cannot change another session's segment.
+    #[serde(default)]
+    session_key: Option<String>,
 }
 
 async fn approve_task(
@@ -1097,7 +1120,7 @@ async fn approve_task(
         serde_json::from_slice(&body)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
-    apply_usage(&s, &id, req.name.as_deref(), req.usage.as_ref());
+    apply_usage(&s, &id, req.name.as_deref(), req.session_key.as_deref(), req.usage.as_ref());
     let task = s.db().approve_as_with(&id, req.name.as_deref(), req.comment.as_deref(), req.override_review)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
@@ -1115,6 +1138,9 @@ struct RejectReq {
     /// The session's token counts at this moment, read by the CLI from its own transcript.
     #[serde(default)]
     usage: Option<UsageReport>,
+    /// Claude's native caller id for an unnamed MCP owner override.
+    #[serde(default)]
+    session_key: Option<String>,
 }
 
 async fn reject_task(
@@ -1122,7 +1148,7 @@ async fn reject_task(
     Path(id): Path<String>,
     Json(req): Json<RejectReq>,
 ) -> ApiResult<Json<Value>> {
-    apply_usage(&s, &id, req.name.as_deref(), req.usage.as_ref());
+    apply_usage(&s, &id, req.name.as_deref(), req.session_key.as_deref(), req.usage.as_ref());
     let task = s.db().reject_as_with(&id, req.name.as_deref(), &req.comment, req.override_review)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
@@ -1158,7 +1184,7 @@ async fn release_review_task(
     Path(id): Path<String>,
     Json(req): Json<ReleaseReviewReq>,
 ) -> ApiResult<Json<Value>> {
-    apply_usage(&s, &id, Some(&req.name), req.usage.as_ref());
+    apply_usage(&s, &id, Some(&req.name), None, req.usage.as_ref());
     let task = s.db().release_review(&id, &req.name)?;
     s.wake_waiters();
     Ok(Json(json!(task)))
@@ -1216,7 +1242,7 @@ async fn note_task(
     let sent = s.db().send_note(&id, req.name.as_deref(), &req.text)?;
     s.wake_waiters(); // the open hold or wait of the recipient takes it now
     let mut delivered = false;
-    if s.live.is_connected(&sent.to) {
+    if sent.to_id.as_deref().is_some_and(|id| s.live.is_connected(id)) {
         for _ in 0..40 {
             if s.db().note_delivered(sent.note_id)? {
                 delivered = true;
@@ -1245,7 +1271,7 @@ async fn edit_task(
     let mut told = Value::Null;
     if let Some(t) = &done.told {
         let mut delivered = false;
-        if s.live.is_connected(&t.to) {
+        if t.to_id.as_deref().is_some_and(|id| s.live.is_connected(id)) {
             for _ in 0..40 {
                 if s.db().note_delivered(t.note_id)? {
                     delivered = true;
@@ -1428,9 +1454,9 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
     let mut stalled: HashSet<String> = HashSet::new();
     for t in &tasks {
         let holder = match t.status.as_str() {
-            "in_progress" => t.holder.clone(),
-            "reviewing" => t.reviewer.clone(),
-            "stalled" => t.holder.clone().or_else(|| t.reviewer.clone()),
+            "in_progress" => t.holder_id.clone(),
+            "reviewing" => t.reviewer_id.clone(),
+            "stalled" => t.holder_id.clone().or_else(|| t.reviewer_id.clone()),
             _ => None,
         };
         if let Some(h) = holder {
@@ -1446,17 +1472,19 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
         .map(|sess| {
             let state = if sess.limited_until.is_some() {
                 "limited"
-            } else if crate::waiting::shows_open(sess.codex_thread.is_some(), sess.codex_reachable, listening.contains(&sess.name)) {
+            } else if crate::waiting::shows_open(sess.codex_thread.is_some(), sess.codex_reachable, listening.contains(&sess.id)) {
                 "listening"
-            } else if stalled.contains(&sess.name) {
+            } else if stalled.contains(&sess.id) {
                 "stalled"
-            } else if held.contains_key(&sess.name) {
+            } else if held.contains_key(&sess.id) {
                 "busy"
             } else {
                 "idle"
             };
             json!({
+                "id": sess.id,
                 "name": sess.name,
+                "derived_from": sess.derived_from,
                 "project": sess.project,
                 "role": sess.role,
                 "display_name": sess.display_name,
@@ -1472,7 +1500,7 @@ pub(crate) async fn sessions(State(s): State<AppState>) -> ApiResult<Json<Value>
                 "effort_stale": sess.effort_stale,
                 "account": sess.account_label.as_ref().map(|label| json!({"label": label, "provider": sess.account_provider})),
                 "state": state,
-                "held": held.get(&sess.name).cloned().unwrap_or_default(),
+                "held": held.get(&sess.id).cloned().unwrap_or_default(),
             })
         })
         .collect();

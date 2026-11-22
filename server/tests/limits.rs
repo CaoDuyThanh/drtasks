@@ -218,7 +218,7 @@ fn a_task_nobody_listens_for_says_so_and_a_listening_unlimited_session_means_no_
     let t = db.create_task(item("A")).unwrap();
     let w = get(&db, &t.id).waiting.expect("nobody listens");
     assert_eq!((w.reason.as_str(), w.role.as_str()), ("not_listening", "dev"));
-    let guard = live.wait_guard("dev-2");
+    let guard = live.wait_guard(&session(&db, "dev-2").id);
     assert!(get(&db, &t.id).waiting.is_none(), "a listening session that is not limited will take it");
     limit(&mut db, "dev-2", 3600.0);
     let w = get(&db, &t.id).waiting.expect("the only listening session is limited");
@@ -653,12 +653,13 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     }
     {
         let conn = Connection::open(&path).unwrap();
+        common::strip_identity_migration(&conn).unwrap();
         conn.execute_batch("ALTER TABLE tasks DROP COLUMN blocked; ALTER TABLE tasks DROP COLUMN owner_role; ALTER TABLE tasks DROP COLUMN created_by; ALTER TABLE sessions DROP COLUMN limited_until; ALTER TABLE sessions DROP COLUMN limit_reported_at; ALTER TABLE sessions DROP COLUMN codex_thread; ALTER TABLE sessions DROP COLUMN codex_seen_at; ALTER TABLE sessions DROP COLUMN account_id; ALTER TABLE tasks DROP COLUMN acked_at; ALTER TABLE tasks DROP COLUMN pin_wait_since; ALTER TABLE tasks DROP COLUMN reviewer_required; ALTER TABLE tasks DROP COLUMN reviewer_defaulted; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at;").unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 21);
+    assert_eq!(version, 24);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str(), t.holder.as_deref()), ("Old item", "in_progress", Some("dev-1")));
     assert!(db.list_sessions().unwrap()[0].limited_until.is_none());
@@ -669,7 +670,7 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('limited_until', 'limit_reported_at')"), 2);
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('acked_at', 'pin_wait_since')"), 2);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 22).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 25).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }

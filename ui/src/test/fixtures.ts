@@ -96,7 +96,7 @@ export function detail(t: Task, events: TaskEvent[] = [event("created")], childr
 }
 
 export function session(name: string, over: Partial<Session> = {}): Session {
-  return { name, project: "drtasks", role: "dev", display_name: name, last_seen: "2026-11-17T11:59:00.000Z", state: "idle", held: [], ...over };
+  return { id: `session-${name}`, name, project: "drtasks", role: "dev", display_name: name, last_seen: "2026-11-17T11:59:00.000Z", state: "idle", held: [], ...over };
 }
 
 /** The moment the timeline fixtures are "now". */

@@ -49,6 +49,9 @@ pub struct Task {
     /// `null` means any session of the right role and project.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Stable session identity for `agent`; `agent` remains the display-name snapshot.
+    #[serde(default)]
+    pub agent_id: Option<String>,
     /// Higher first; breaks ties that creation order gets wrong. Default 0.
     #[serde(default)]
     pub priority: i64,
@@ -73,6 +76,8 @@ pub struct Task {
     /// was recorded).
     #[serde(default)]
     pub created_by: Option<String>,
+    #[serde(default)]
+    pub created_by_id: Option<String>,
     /// Role of the sessions that review this item once it is completed. `null`: manual review
     /// (the architect approves or rejects with the CLI, as before).
     #[serde(default)]
@@ -80,12 +85,19 @@ pub struct Task {
     /// Pins the review to one session by name.
     #[serde(default)]
     pub reviewer_agent: Option<String>,
+    #[serde(default)]
+    pub reviewer_agent_id: Option<String>,
     /// The reviewer role was not given when the item was created: it is the owner role (default).
     #[serde(default)]
     pub reviewer_defaulted: bool,
     /// The session that holds the review (the item is `reviewing`).
     #[serde(default)]
     pub reviewer: Option<String>,
+    #[serde(default)]
+    pub reviewer_id: Option<String>,
+    /// Stable target identity for a rejected item's return route.
+    #[serde(default)]
+    pub return_to_id: Option<String>,
     /// Branch and folder the reviewer confirmed with the person.
     #[serde(default)]
     pub review_branch: Option<String>,
@@ -130,6 +142,9 @@ pub struct Task {
     /// current hold. An item that is held but not confirmed is delivered again by `wait`.
     #[serde(default)]
     pub confirmed: bool,
+    /// First explicit acknowledgement by the holder that a queued delivery reached the thread.
+    #[serde(default)]
+    pub received_at: Option<String>,
     /// The last note the holder reported with `drtasks progress`, and when.
     #[serde(default)]
     pub last_progress: Option<ProgressNote>,
@@ -175,7 +190,11 @@ pub struct Task {
     pub points: Option<f64>,
     pub status: String,
     pub holder: Option<String>,
+    #[serde(default)]
+    pub holder_id: Option<String>,
     pub worker: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
     pub branch: Option<String>,
     pub folder: Option<String>,
     pub created_at: String,
@@ -210,6 +229,9 @@ pub struct Segment {
     /// The review round: 1 for the first pass, one more after each rejection.
     pub round: i64,
     pub kind: String,
+    /// Stable internal identity; `session` remains the historical label snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub session: String,
     pub state: String,
     pub started_at: String,
@@ -315,10 +337,15 @@ pub struct TaskEvent {
     pub at: String,
     pub kind: String,
     pub session: Option<String>,
+    /// Stable internal identity; `session` remains the historical label snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub text: Option<String>,
     /// Only on a `note` event: the session the note is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_id: Option<String>,
     /// Only on a `note` event: `queued` (not delivered yet), `delivered` or `dropped` (the item
     /// was cancelled or reassigned before the note was delivered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +357,15 @@ pub struct TaskEvent {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Session {
+    /// Stable server-issued identity. Names are display labels and can change.
+    #[serde(default)]
+    pub id: String,
+    /// Whether this old identity was replaced after its label was reused.
+    #[serde(default)]
+    pub retired: bool,
+    /// Parent session identity for a fork.
+    #[serde(default)]
+    pub derived_from: Option<String>,
     pub name: String,
     pub project: String,
     pub role: String,

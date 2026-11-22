@@ -60,8 +60,8 @@ function rounds(): Cost {
   });
 }
 
-function page(t: Task) {
-  mockBackend({ tasks: [t], details: { [t.id]: detail(t, [event("created")]) } });
+function page(t: Task, allTasks: Task[] = [t]) {
+  mockBackend({ tasks: allTasks, details: { [t.id]: detail(t, [event("created")]) } });
   return renderWithApp(
     <Routes>
       <Route path="/task/:id" element={<TaskDetail id={t.id} />} />
@@ -73,6 +73,39 @@ function page(t: Task) {
 const section = async () => (await screen.findByRole("heading", { name: "Cost" })).closest("section")!;
 
 describe("the Cost section of the detail", () => {
+  it("shows a billable total with the provider breakdown, including an unknown Codex segment", async () => {
+    const c = rounds();
+    c.segments.push(seg(5, { session: "dev-codex", model: "gpt-6.1-terra", state: "unknown", tokens: none }));
+    c.partial = true;
+    c.unknown_segments = 1;
+    page(task("T-1", { status: "done", cost: c }));
+    const user = userEvent.setup();
+    const sec = await section();
+    const trigger = within(sec).getByRole("button", { name: /Billable tokens/ });
+    expect(trigger).toHaveTextContent("≥ 4.3M");
+    await user.hover(trigger);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Claude");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Codex");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("n/a");
+  });
+
+  it("uses child segments to show the provider totals for a container", async () => {
+    const parent = task("T-9", { kind: "story", cost: cost({ total: tok(30_000, 0, 0, 0) }) });
+    const childOne = task("T-10", { parent: parent.id, cost: cost({ segments: [seg(1, { session: "dev-1", model: "claude-3-7-sonnet", tokens: tok(10_000, 0, 0, 0) })] }) });
+    const childTwo = task("T-11", { parent: parent.id, cost: cost({ segments: [seg(2, { session: "dev-2", model: "gpt-6.1-terra", tokens: tok(20_000, 0, 0, 0) })] }) });
+    page(parent, [parent, childOne, childTwo]);
+    const user = userEvent.setup();
+    const trigger = within(await section()).getByRole("button", { name: /Billable tokens/ });
+
+    await user.hover(trigger);
+
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Claude");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Codex");
+    expect(trigger).toHaveTextContent("30.0K");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("10.0K");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("20.0K");
+  });
+
   it("has a table per segment: round, kind, session, the four token kinds, started and ended with the reason", async () => {
     page(task("T-1", { status: "done", cost: rounds() }));
     const sec = await section();
@@ -234,10 +267,11 @@ describe("the Cost section of the detail", () => {
     expect(container.querySelector("[onerror]")).toBeNull();
   });
 
-  it("is read-only: no control in the section", async () => {
+  it("has only the billable-token tooltip trigger as a control", async () => {
     page(task("T-1", { status: "done", cost: rounds() }));
     const sec = await section();
-    expect(sec.querySelector("input, button, select, textarea")).toBeNull();
+    expect(sec.querySelectorAll("input, button, select, textarea")).toHaveLength(1);
+    expect(within(sec).getByRole("button", { name: /Billable tokens/ })).toBeInTheDocument();
   });
 });
 
@@ -245,7 +279,7 @@ describe("the Tokens column of the backlog", () => {
   function items(): Task[] {
     return [
       task("T-1", { title: "Big", status: "done", cost: rounds() }),
-      task("T-2", { title: "Small", status: "done", cost: cost({ segments: [seg(9)], total: tok(10_000, 5, 20_000, 99_000_000) }) }),
+      task("T-2", { title: "Small", status: "done", cost: cost({ segments: [seg(9, { tokens: tok(10_000, 5, 20_000, 99_000_000) })], total: tok(10_000, 5, 20_000, 99_000_000) }) }),
       task("T-3", { title: "Unknown", status: "in_progress", cost: cost({ segments: [seg(8, { state: "unknown", tokens: none })], partial: true, unknown_segments: 1 }) }),
       task("T-4", { title: "Never picked", status: "todo", cost: cost() }),
       task("T-5", { title: "Partial", status: "done", cost: cost({ segments: [seg(7)], total: tok(7_000, 0, 3_000, 1), partial: true, unknown_segments: 1 }) }),
@@ -289,6 +323,7 @@ describe("the Tokens column of the backlog", () => {
     const unknown = within(row("Unknown")).getByTestId("tokens");
     expect(unknown).toHaveTextContent("n/a");
     expect(unknown).toHaveTextContent("not available");
+    expect(unknown.closest("td")).not.toHaveClass("max-md:hidden");
     expect(within(row("Never picked")).getByTestId("tokens")).toHaveTextContent("n/a");
     // a partial total is "at least"
     const partial = within(row("Partial")).getByTestId("tokens");
@@ -296,6 +331,18 @@ describe("the Tokens column of the backlog", () => {
     expect(partial).toHaveTextContent(/at least/i);
     // a container shows the sum below it
     expect(within(row("A story")).getByTestId("tokens")).toHaveTextContent("600.0K");
+  });
+
+  it("opens the provider breakdown from a table token number", async () => {
+    await backlog();
+    await showColumn();
+    const tokens = within(row("Small")).getByTestId("tokens");
+    expect(tokens).toHaveTextContent("30.0K");
+
+    await userEvent.hover(tokens);
+
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Claude");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("30.0K");
   });
 
   it("sorts by that total, empty last in both directions", async () => {

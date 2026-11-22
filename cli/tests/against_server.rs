@@ -14,6 +14,7 @@ const TOKEN: &str = "test-token";
 
 struct Server {
     url: String,
+    state_home: PathBuf,
     /// The clock of the ping rules: tests move it forward instead of waiting for an hour.
     clock: std::sync::Arc<drtasks_server::clock::Clock>,
     /// The server state, to run the ping check by hand (`ping_tick`) after moving the clock.
@@ -39,11 +40,28 @@ fn start_server(wait_ms: u64) -> Server {
         });
     });
     let (addr, clock, state) = rx.recv().unwrap();
+    let url = format!("http://{addr}");
+    let state_home = state_home(&url);
     Server {
-        url: format!("http://{addr}"),
+        url,
+        state_home,
         clock,
         state,
     }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.state_home);
+    }
+}
+
+fn state_home(url: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "drtasks-cli-test-state-{}-{}",
+        std::process::id(),
+        url.rsplit(':').next().unwrap_or("server")
+    ))
 }
 
 impl Server {
@@ -51,7 +69,7 @@ impl Server {
     /// process needs a moment to start and connect; a fixed sleep is too short on a busy machine).
     fn wait_connected(&self, name: &str) {
         for _ in 0..1000 {
-            if self.state.live.is_connected(name) {
+            if !self.state.live.connected().is_empty() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -67,10 +85,14 @@ impl Server {
 }
 
 fn cli(url: &str, token: &str) -> Command {
+    // A no-native session must persist its server-issued id, but tests must never write to the
+    // developer's real state directory. Keep one throwaway state home per ephemeral server.
+    let state_home = state_home(url);
     let mut c = Command::new(env!("CARGO_BIN_EXE_drtasks"));
     c.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home)
         .env("DRTASKS_URL", url)
         .env("DRTASKS_TOKEN", token)
         .env("DRTASKS_WAIT_SECS", "1")
@@ -93,7 +115,14 @@ fn with_owner<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 fn run(url: &str, args: &[&str]) -> Output {
-    cli(url, TOKEN).args(with_owner(args)).output_within()
+    let mut command = cli(url, TOKEN);
+    if args.first() == Some(&"register") && !args.iter().any(|arg| *arg == "--codex-thread") {
+        // Most CLI integration tests model several separately named sessions from the same
+        // checkout. Give each one a stable fake native key; the dedicated no-native tests keep
+        // exercising the per-folder file path directly.
+        command.env("CLAUDE_CODE_SESSION_ID", synthetic_native_key(url, args));
+    }
+    command.args(with_owner(args)).output_within()
 }
 
 fn stdout(o: &Output) -> String {
@@ -378,7 +407,21 @@ fn git_repo(tag: &str, name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn run_in(dir: &PathBuf, url: &str, args: &[&str]) -> Output {
-    cli(url, TOKEN).current_dir(dir).args(with_owner(args)).output_within()
+    let mut command = cli(url, TOKEN);
+    if args.first() == Some(&"register") && !args.iter().any(|arg| *arg == "--codex-thread") {
+        command.env("CLAUDE_CODE_SESSION_ID", synthetic_native_key(url, args));
+    }
+    command.current_dir(dir).args(with_owner(args)).output_within()
+}
+
+fn synthetic_native_key(url: &str, args: &[&str]) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1]);
+    let identity = value("--name")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}-{}", value("--role").unwrap_or("agent"), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let server = url.rsplit(':').next().unwrap_or("server");
+    format!("cli-test-{server}-{identity}")
 }
 
 #[test]
@@ -390,6 +433,8 @@ fn register_without_project_or_name_uses_the_git_folder_and_prints_both() {
     let out = stdout(&o);
     assert!(out.contains("registered as engineer-1 (role engineer, project friendly-proj)"), "{out}");
     assert!(out.contains("session name: engineer-1"), "{out}");
+    let returned_id = out.lines().find_map(|line| line.strip_prefix("session id: ")).expect("register prints the server-issued session id");
+    assert_eq!(sessions_json(&s.url).into_iter().find(|row| row["name"] == "engineer-1").unwrap()["id"], returned_id);
     assert!(out.contains("project: friendly-proj"), "{out}");
     assert!(last_line(&out).contains("drtasks wait --name engineer-1"), "{out}");
 
@@ -645,6 +690,7 @@ fn register_in_a_worktree_uses_the_main_repo_and_without_git_the_folder_name() {
         .env_clear()
         .env("PATH", "/nonexistent-dir-without-git")
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home(&s.url))
         .env("DRTASKS_URL", &s.url)
         .env("DRTASKS_TOKEN", TOKEN)
         .current_dir(&sub)
@@ -1412,7 +1458,7 @@ fn progress_records_a_note_and_shows_in_show_and_the_history() {
     assert!(shown.contains("last progress: 20"), "{shown}");
     assert!(shown.contains("reading the code") && shown.contains("**half** done"), "{shown}");
     assert!(shown.contains(" progress [dev-1]: - reading the code"), "history event: {shown}");
-    assert!(shown.contains("\nconfirmed: yes"), "{shown}");
+    assert!(shown.contains("\ndelivery: started"), "{shown}");
     // a second note replaces the shown one, both stay in the history
     ok(&s.url, &["progress", "T-1", "--name", "dev-1", "--note", "second note"]);
     let shown = ok(&s.url, &["show", "T-1"]);
@@ -2588,7 +2634,9 @@ fn start_server_limited(limits: drtasks_server::settings::AttachmentLimits) -> S
         });
     });
     let (addr, clock, state) = rx.recv().unwrap();
-    Server { url: format!("http://{addr}"), clock, state }
+    let url = format!("http://{addr}");
+    let state_home = state_home(&url);
+    Server { url, state_home, clock, state }
 }
 
 /// A file with this content in a folder of its own (so two tests never share a name).
@@ -2830,7 +2878,10 @@ fn write_lines(home: &PathBuf, session: &str, lines: &[String], append: bool) {
 /// The CLI as the session `session` that runs with this HOME: its transcript is the one the CLI counts.
 fn cost_cli(url: &str, home: &PathBuf, session: &str, count_secs: &str) -> Command {
     let mut c = cli(url, TOKEN);
-    c.env("HOME", home).env("CLAUDE_CODE_SESSION_ID", session).env("DRTASKS_COUNT_SECS", count_secs);
+    c.env("HOME", home)
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        .env("DRTASKS_COUNT_SECS", count_secs);
     c
 }
 
@@ -3075,7 +3126,9 @@ fn pre_segment_server(tag: &str) -> Server {
         });
     });
     let (addr, clock, state) = rx.recv().unwrap();
-    Server { url: format!("http://{addr}"), clock, state }
+    let url = format!("http://{addr}");
+    let state_home = state_home(&url);
+    Server { url, state_home, clock, state }
 }
 
 #[test]

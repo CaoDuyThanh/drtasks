@@ -459,7 +459,7 @@ fn a_version_4_database_gets_the_dependencies_table_and_old_rows_keep_working() 
         db.register(Some("dev-2"), "p1", "dev").unwrap();
         assert_eq!(claim(&mut db, "dev-2"), Some("T-1".into()));
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     let conn = Connection::open(&path).unwrap();
     let table: String = conn
         .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='task_deps'", [], |r| r.get(0))
@@ -470,7 +470,7 @@ fn a_version_4_database_gets_the_dependencies_table_and_old_rows_keep_working() 
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.depends_on, s(&["T-1"]));
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }
 

@@ -4,6 +4,10 @@ import { exactTokens, formatTokens } from "@/lib/format";
 import { formatAbsolute } from "@/lib/time";
 import { isContainer } from "@/lib/tree";
 import { cn } from "@/lib/utils";
+import { TokenBreakdownTooltip } from "@/components/TokenBreakdownTooltip";
+import type { Session } from "@/lib/api";
+import { tokenVolume } from "@/lib/cost";
+import { providerTokenBreakdown, taskSegments } from "@/lib/providerTokens";
 
 /** An unknown value: `n/a` on screen, "not available" for assistive technology. Never 0. */
 export function NotAvailable({ className }: { className?: string }) {
@@ -80,6 +84,24 @@ function SegmentRow({ s, now }: { s: Segment; now: number }) {
 
 const th = "px-3 py-1.5 font-medium";
 
+function BillableTokens({ task, sessions, allItems }: { task: Task; sessions: Session[]; allItems: Task[] }) {
+  const cost = task.cost;
+  const total = tokenVolume(cost?.total);
+  const unknownRemainder = !!(cost?.uncounted_work || cost?.uncounted_review) || (!!cost?.partial && cost.segments.length === 0);
+  const breakdown = providerTokenBreakdown(taskSegments(task, allItems), sessions, unknownRemainder);
+  const label = total === null ? "Billable tokens not available" : `Billable tokens ${cost?.partial ? "at least " : ""}${formatTokens(total)}`;
+  return (
+    <p className="flex flex-wrap items-center gap-x-2 text-sm">
+      <span className="text-muted-foreground">Billable tokens</span>
+      <TokenBreakdownTooltip breakdown={breakdown} accessibleName={label}>
+        <span className="tabular-nums">
+          {total === null ? <NotAvailable /> : <>{cost?.partial && <span aria-hidden="true">≥ </span>}{formatTokens(total)}</>}
+        </span>
+      </TokenBreakdownTooltip>
+    </p>
+  );
+}
+
 /** The sums for work, review and both: four kinds each, never one blended number. */
 function Totals({ cost, caption }: { cost: Cost; caption: string }) {
   const rows: [string, Tokens][] = [
@@ -144,7 +166,7 @@ function partialNote(cost: Cost, container: boolean): string {
  * text from the data (nothing here is markdown or a link). Unknown is n/a, never 0; a sum that
  * leaves out an unknown segment says "at least". No money estimate: token counts only.
  */
-export function CostSection({ task, now }: { task: Task; now: number }) {
+export function CostSection({ task, now, sessions = [], allItems = [task] }: { task: Task; now: number; sessions?: Session[]; allItems?: Task[] }) {
   const cost = task.cost;
   if (!cost) {
     return <p className="text-sm text-muted-foreground">The cost is not available: this server does not send it.</p>;
@@ -167,13 +189,15 @@ export function CostSection({ task, now }: { task: Task; now: number }) {
   }
   if (container && !anyKnown(cost.total)) {
     return (
-      <p className="text-sm text-muted-foreground">
-        <NotAvailable /> No work item below it has counts yet.
-      </p>
+      <div className="space-y-2">
+        <BillableTokens task={task} sessions={sessions} allItems={allItems} />
+        <p className="text-sm text-muted-foreground"><NotAvailable /> No work item below it has counts yet.</p>
+      </div>
     );
   }
   return (
     <div className="space-y-3">
+      <BillableTokens task={task} sessions={sessions} allItems={allItems} />
       {!container && (
         <div className="relative overflow-x-auto rounded-md border" tabIndex={0}>
           <table className="w-full border-collapse text-left text-sm">

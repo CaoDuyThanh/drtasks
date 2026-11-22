@@ -17,3 +17,4 @@ drtasks-server = { path = "../server" }
 axum = "0.7"
 rusqlite = { version = "0.31", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+tower = { version = "0.5", features = ["util"] }

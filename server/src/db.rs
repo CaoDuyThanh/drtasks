@@ -55,11 +55,12 @@ const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_
                          status, holder, worker, branch, folder, created_at, updated_at, \
                          kind, parent_num, agent, priority, reviewer_role, reviewer_agent, reviewer, \
                          review_branch, review_folder, found_in, confirmed_at, issue, owner_role, created_by, \
-                         reviewer_defaulted, (blocked = 1 AND status IN ('in_review', 'reviewing')) AS blocked";
+                         reviewer_defaulted, (blocked = 1 AND status IN ('in_review', 'reviewing')) AS blocked, \
+                         holder_id, worker_id, reviewer_id, agent_id, reviewer_agent_id, created_by_id, return_to_id, received_at";
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 21] = [
+const MIGRATIONS: [&str; 24] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -368,6 +369,81 @@ const MIGRATIONS: [&str; 21] = [
      WHEN new.kind IN ('rejected', 'approved', 'answered') AND new.text IS NOT NULL BEGIN
          UPDATE task_search SET review = CASE WHEN COALESCE(review, '') = '' THEN new.text ELSE review || char(10) || new.text END WHERE rowid = new.task_num;
      END;",
+    // 22: stable server identities. Names remain unique, readable labels; provider-native ids map
+    // to the identity. Duplicate legacy keys keep their extra owners as aliases.
+    "ALTER TABLE sessions ADD COLUMN session_id TEXT;
+     ALTER TABLE sessions ADD COLUMN derived_from TEXT;
+     ALTER TABLE sessions ADD COLUMN retired_at TEXT;
+     UPDATE sessions SET session_id = lower(hex(randomblob(16))) WHERE session_id IS NULL;
+     CREATE UNIQUE INDEX sessions_session_id ON sessions(session_id);
+     CREATE TABLE session_natives (
+         native_id TEXT PRIMARY KEY,
+         provider TEXT NOT NULL,
+         session_id TEXT NOT NULL REFERENCES sessions(session_id)
+     );
+     CREATE TABLE session_native_aliases (
+         native_id TEXT NOT NULL,
+         provider TEXT NOT NULL,
+         session_id TEXT NOT NULL REFERENCES sessions(session_id),
+         PRIMARY KEY(native_id, provider, session_id)
+     );
+     INSERT INTO session_natives(native_id, provider, session_id)
+         SELECT session_key, 'claude', session_id FROM sessions
+         WHERE session_key IS NOT NULL AND session_key != '' ORDER BY rowid
+         ON CONFLICT(native_id) DO NOTHING;
+     INSERT INTO session_native_aliases(native_id, provider, session_id)
+         SELECT s.session_key, 'claude', s.session_id FROM sessions s
+         WHERE s.session_key IS NOT NULL AND s.session_key != ''
+           AND EXISTS (SELECT 1 FROM session_natives n WHERE n.native_id = s.session_key AND n.session_id != s.session_id);
+     INSERT INTO session_natives(native_id, provider, session_id)
+         SELECT codex_thread, 'codex', session_id FROM sessions
+         WHERE codex_thread IS NOT NULL AND codex_thread != '' ORDER BY rowid
+         ON CONFLICT(native_id) DO NOTHING;
+     INSERT INTO session_native_aliases(native_id, provider, session_id)
+         SELECT s.codex_thread, 'codex', s.session_id FROM sessions s
+         WHERE s.codex_thread IS NOT NULL AND s.codex_thread != ''
+           AND EXISTS (SELECT 1 FROM session_natives n WHERE n.native_id = s.codex_thread AND n.session_id != s.session_id);
+     CREATE INDEX sessions_active ON sessions(retired_at, name);
+     ALTER TABLE tasks ADD COLUMN holder_id TEXT;
+     ALTER TABLE tasks ADD COLUMN worker_id TEXT;
+     ALTER TABLE tasks ADD COLUMN reviewer_id TEXT;
+     ALTER TABLE tasks ADD COLUMN agent_id TEXT;
+     ALTER TABLE tasks ADD COLUMN reviewer_agent_id TEXT;
+     ALTER TABLE tasks ADD COLUMN return_to_id TEXT;
+     ALTER TABLE tasks ADD COLUMN created_by_id TEXT;
+     UPDATE tasks SET holder_id=(SELECT session_id FROM sessions WHERE name=holder), worker_id=(SELECT session_id FROM sessions WHERE name=worker), reviewer_id=(SELECT session_id FROM sessions WHERE name=reviewer), agent_id=(SELECT session_id FROM sessions WHERE name=agent), reviewer_agent_id=(SELECT session_id FROM sessions WHERE name=reviewer_agent), return_to_id=(SELECT session_id FROM sessions WHERE name=return_to), created_by_id=(SELECT session_id FROM sessions WHERE name=created_by);
+     ALTER TABLE task_events ADD COLUMN session_id TEXT;
+     UPDATE task_events SET session_id=(SELECT session_id FROM sessions WHERE name=task_events.session);
+     ALTER TABLE work_segments ADD COLUMN session_id TEXT;
+     UPDATE work_segments SET session_id=(SELECT session_id FROM sessions WHERE name=work_segments.session);
+     ALTER TABLE task_notes ADD COLUMN recipient_id TEXT;
+     UPDATE task_notes SET recipient_id=(SELECT session_id FROM sessions WHERE name=task_notes.recipient);
+     CREATE TRIGGER tasks_session_ids AFTER INSERT ON tasks BEGIN
+         UPDATE tasks SET holder_id=(SELECT session_id FROM sessions WHERE name=NEW.holder), worker_id=(SELECT session_id FROM sessions WHERE name=NEW.worker), reviewer_id=(SELECT session_id FROM sessions WHERE name=NEW.reviewer), agent_id=(SELECT session_id FROM sessions WHERE name=NEW.agent), reviewer_agent_id=(SELECT session_id FROM sessions WHERE name=NEW.reviewer_agent), return_to_id=(SELECT session_id FROM sessions WHERE name=NEW.return_to), created_by_id=(SELECT session_id FROM sessions WHERE name=NEW.created_by) WHERE num=NEW.num;
+     END;
+     CREATE TRIGGER tasks_session_ids_update AFTER UPDATE OF holder, worker, reviewer, agent, reviewer_agent, return_to, created_by ON tasks BEGIN
+         UPDATE tasks SET holder_id=(SELECT session_id FROM sessions WHERE name=NEW.holder), worker_id=(SELECT session_id FROM sessions WHERE name=NEW.worker), reviewer_id=(SELECT session_id FROM sessions WHERE name=NEW.reviewer), agent_id=(SELECT session_id FROM sessions WHERE name=NEW.agent), reviewer_agent_id=(SELECT session_id FROM sessions WHERE name=NEW.reviewer_agent), return_to_id=(SELECT session_id FROM sessions WHERE name=NEW.return_to), created_by_id=(SELECT session_id FROM sessions WHERE name=NEW.created_by) WHERE num=NEW.num;
+     END;
+     CREATE TRIGGER task_events_session_ids AFTER INSERT ON task_events BEGIN UPDATE task_events SET session_id=(SELECT session_id FROM sessions WHERE name=NEW.session) WHERE id=NEW.id; END;
+     CREATE TRIGGER work_segments_session_ids AFTER INSERT ON work_segments BEGIN UPDATE work_segments SET session_id=(SELECT session_id FROM sessions WHERE name=NEW.session) WHERE id=NEW.id; END;
+     CREATE TRIGGER task_notes_recipient_ids AFTER INSERT ON task_notes BEGIN UPDATE task_notes SET recipient_id=(SELECT session_id FROM sessions WHERE name=NEW.recipient) WHERE event_id=NEW.event_id; END;",
+    // 23: ID references are authoritative; the legacy text columns are display/history snapshots.
+    // Remove name-to-ID triggers so an old snapshot can never redirect a pin or hold.
+    "DROP TRIGGER IF EXISTS tasks_session_ids;
+     DROP TRIGGER IF EXISTS tasks_session_ids_update;
+     DROP TRIGGER IF EXISTS task_events_session_ids;
+     DROP TRIGGER IF EXISTS work_segments_session_ids;
+     DROP TRIGGER IF EXISTS task_notes_recipient_ids;
+     CREATE INDEX tasks_holder_id ON tasks(holder_id, status);
+     CREATE INDEX tasks_reviewer_id ON tasks(reviewer_id, status);
+     CREATE INDEX tasks_agent_id ON tasks(agent_id, status);
+     CREATE INDEX tasks_reviewer_agent_id ON tasks(reviewer_agent_id, status);
+     CREATE INDEX task_notes_recipient_id ON task_notes(recipient_id, delivered_at, dropped_at);
+     CREATE INDEX task_events_session_id ON task_events(session_id, task_num, id);
+     CREATE INDEX work_segments_session_id ON work_segments(session_id, ended_at);",
+    // 24: when a holder first responds to a queued delivery. This is separate from branch/folder
+    // confirmation (`confirmed_at`) so the UI can distinguish an undelivered item from one received.
+    "ALTER TABLE tasks ADD COLUMN received_at TEXT;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -420,6 +496,12 @@ pub struct RegisterOptions {
     /// Kept when not given again.
     pub account: Option<String>,
     pub provider: Option<String>,
+    /// Parent session id when this registration is a fork.
+    pub derived_from: Option<String>,
+    /// Explicitly marks a spawned subagent thread, which must not become a session.
+    pub subagent: bool,
+    /// Stable id retained by a client without a provider-native identity.
+    pub session_id: Option<String>,
 }
 
 /// A model or an effort as the person types it: trimmed, 1 to 40 characters, no control characters.
@@ -453,6 +535,9 @@ fn normalize_codex_thread(raw: &str) -> Result<String> {
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
+        id: r.get(16)?,
+        retired: r.get::<_, i64>(17)? != 0,
+        derived_from: r.get(18)?,
         account_label: r.get(14)?,
         account_provider: r.get(15)?,
         name: r.get(0)?,
@@ -473,16 +558,96 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
 }
 
 fn session_by_name(conn: &Connection, name: &str) -> Result<Session> {
+    match session_by_id(conn, name) {
+        Ok(session) => return Ok(session),
+        Err(DbError::NotFound(_)) => {},
+        Err(error) => return Err(error),
+    }
     conn.query_row(
         "SELECT name, project, role, last_seen, COALESCE(display_name, name), limited_until, codex_thread, 0, \
                 model, model_updated_at, effort, effort_updated_at, 0, 0, \
-                accounts.label, accounts.provider \
+                accounts.label, accounts.provider, sessions.session_id, sessions.retired_at IS NOT NULL, sessions.derived_from \
          FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.name = ?1",
         params![name],
         session_from_row,
     )
     .optional()?
     .ok_or_else(|| DbError::NotFound(name.to_string()))
+}
+
+fn session_by_id(conn: &Connection, id: &str) -> Result<Session> {
+    conn.query_row(
+        "SELECT name, project, role, last_seen, COALESCE(display_name, name), limited_until, codex_thread, 0, \
+                model, model_updated_at, effort, effort_updated_at, 0, 0, \
+                accounts.label, accounts.provider, sessions.session_id, sessions.retired_at IS NOT NULL, sessions.derived_from \
+         FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.session_id = ?1",
+        params![id], session_from_row,
+    ).optional()?.ok_or_else(|| DbError::NotFound(id.to_string()))
+}
+
+fn session_is_reachable(
+    tx: &rusqlite::Transaction<'_>,
+    live: &LiveSessions,
+    session_id: &str,
+    now: &str,
+    codex_timeout_secs: f64,
+) -> Result<bool> {
+    if live.is_connected(session_id) {
+        return Ok(true);
+    }
+    let age_secs: Option<f64> = tx.query_row(
+        "SELECT (julianday(?2) - julianday(codex_seen_at)) * 86400.0 FROM sessions WHERE session_id = ?1",
+        params![session_id, now],
+        |row| row.get(0),
+    )?;
+    Ok(age_secs.is_some_and(|age| age <= codex_timeout_secs))
+}
+
+/// Resolve the CLI/MCP label once at the database boundary. All durable routing and liveness
+/// decisions use this ID; the name remains a readable snapshot for output and history.
+fn session_id_for_name(conn: &Connection, name: &str) -> Result<Option<String>> {
+    let by_id: Option<String> = conn
+        .query_row("SELECT session_id FROM sessions WHERE session_id = ?1 AND retired_at IS NULL", params![name], |r| r.get(0))
+        .optional()?;
+    if by_id.is_some() {
+        return Ok(by_id);
+    }
+    Ok(conn.query_row("SELECT session_id FROM sessions WHERE name = ?1 AND retired_at IS NULL", params![name], |r| r.get(0)).optional()?)
+}
+
+fn require_session_id(conn: &Connection, name: &str) -> Result<String> {
+    session_id_for_name(conn, name)?.ok_or_else(|| DbError::NotFound(name.to_string()))
+}
+
+fn session_name_for_id(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT name FROM sessions WHERE session_id = ?1 AND retired_at IS NULL",
+        params![id],
+        |r| r.get(0),
+    ).optional()?)
+}
+
+/// Keep current task routing labels aligned with a session's stable id. Historical events, notes
+/// and work segments keep their original snapshots; these columns describe the current route.
+fn relabel_task_references(conn: &Connection, id: &str, label: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET \
+            holder = CASE WHEN holder_id = ?1 THEN ?2 ELSE holder END, \
+            worker = CASE WHEN worker_id = ?1 THEN ?2 ELSE worker END, \
+            reviewer = CASE WHEN reviewer_id = ?1 THEN ?2 ELSE reviewer END, \
+            agent = CASE WHEN agent_id = ?1 THEN ?2 ELSE agent END, \
+            reviewer_agent = CASE WHEN reviewer_agent_id = ?1 THEN ?2 ELSE reviewer_agent END, \
+            return_to = CASE WHEN return_to_id = ?1 THEN ?2 ELSE return_to END, \
+            created_by = CASE WHEN created_by_id = ?1 THEN ?2 ELSE created_by END \
+         WHERE holder_id = ?1 OR worker_id = ?1 OR reviewer_id = ?1 OR agent_id = ?1 \
+            OR reviewer_agent_id = ?1 OR return_to_id = ?1 OR created_by_id = ?1",
+        params![id, label],
+    )?;
+    conn.execute(
+        "UPDATE task_notes SET recipient = ?2 WHERE recipient_id = ?1 AND delivered_at IS NULL AND dropped_at IS NULL",
+        params![id, label],
+    )?;
+    Ok(())
 }
 
 fn another_session(name: &str) -> DbError {
@@ -1100,6 +1265,7 @@ pub struct RecentEvent {
     pub at: String,
     pub kind: String,
     pub session: Option<String>,
+    pub session_id: Option<String>,
     pub text: Option<String>,
 }
 
@@ -1109,6 +1275,7 @@ pub struct RecentEvent {
 pub struct NoteSent {
     pub task: Task,
     pub to: String,
+    pub to_id: Option<String>,
     pub note_id: i64,
 }
 
@@ -1127,6 +1294,7 @@ pub struct PendingNote {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Told {
     pub to: String,
+    pub to_id: Option<String>,
     pub note_id: i64,
 }
 
@@ -1152,12 +1320,13 @@ pub struct Cancelled {
 pub struct Ping {
     pub task: String,
     pub holder: String,
+    pub holder_id: String,
 }
 
 /// What happens to an item when it stops being held (completed, released, rejected, approved):
 /// the hold bookkeeping is cleared.
 const CLEAR_HOLD: &str =
-    "confirmed_at = NULL, held_since = NULL, ping_sent_at = NULL, last_ping_at = NULL, acked_at = NULL";
+    "confirmed_at = NULL, received_at = NULL, held_since = NULL, ping_sent_at = NULL, last_ping_at = NULL, acked_at = NULL";
 
 /// The notes of an item that nobody has received are dropped: the item was cancelled, or
 /// reassigned to another session. The history keeps them, marked `dropped`.
@@ -1278,14 +1447,14 @@ fn duration_text(secs: i64) -> String {
 fn take_back(conn: &Connection, num: i64, status: &str, session: &str, why: &str) -> Result<()> {
     if status == "in_progress" {
         conn.execute(
-            &format!("UPDATE tasks SET status = 'todo', holder = NULL, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
+            &format!("UPDATE tasks SET status = 'todo', holder = NULL, holder_id = NULL, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
             params![num],
         )?;
         close_segments(conn, num, Some("work"), "released")?;
     } else {
         conn.execute(
             &format!(
-                "UPDATE tasks SET status = 'in_review', reviewer = NULL, review_branch = NULL, \
+                "UPDATE tasks SET status = 'in_review', reviewer = NULL, reviewer_id = NULL, review_branch = NULL, \
                  review_folder = NULL, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"
             ),
             params![num],
@@ -1296,20 +1465,20 @@ fn take_back(conn: &Connection, num: i64, status: &str, session: &str, why: &str
 }
 
 /// After a limit: the ping and stalled timers of what the session works on count from `now` again.
-fn restart_timers(conn: &Connection, session: &str, now: &str) -> Result<()> {
+fn restart_timers(conn: &Connection, session_id: &str, now: &str) -> Result<()> {
     conn.execute(
         "UPDATE tasks SET held_since = ?1, ping_sent_at = NULL, last_ping_at = NULL \
-         WHERE (holder = ?2 AND status = 'in_progress') OR (reviewer = ?2 AND status = 'reviewing')",
-        params![now, session],
+         WHERE (holder_id = ?2 AND status = 'in_progress') OR (reviewer_id = ?2 AND status = 'reviewing')",
+        params![now, session_id],
     )?;
     Ok(())
 }
 
 /// The wait for a limited pinned agent is over (it recovered): a later limit counts anew.
-fn clear_pin_waits(conn: &Connection, session: &str) -> Result<()> {
+fn clear_pin_waits(conn: &Connection, session_id: &str) -> Result<()> {
     conn.execute(
-        "UPDATE tasks SET pin_wait_since = NULL WHERE (status = 'todo' AND agent = ?1) OR (status = 'in_review' AND reviewer_agent = ?1)",
-        params![session],
+        "UPDATE tasks SET pin_wait_since = NULL WHERE (status = 'todo' AND agent_id = ?1) OR (status = 'in_review' AND reviewer_agent_id = ?1)",
+        params![session_id],
     )?;
     Ok(())
 }
@@ -1553,6 +1722,7 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         progress: None,
         tags: Vec::new(),
         agent: r.get(16)?,
+        agent_id: r.get(33)?,
         priority: r.get(17)?,
         holder_seen_at: None,
         depends_on: Vec::new(),
@@ -1561,16 +1731,20 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         owner_role: r.get(26)?,
         owner_from: None,
         created_by: r.get(27)?,
+        created_by_id: r.get(35)?,
         reviewer_defaulted: r.get::<_, i64>(28)? != 0,
         reviewer_role: r.get(18)?,
         reviewer_agent: r.get(19)?,
+        reviewer_agent_id: r.get(34)?,
         reviewer: r.get(20)?,
+        reviewer_id: r.get(32)?,
         review_branch: r.get(21)?,
         review_folder: r.get(22)?,
         found_in: r.get::<_, Option<i64>>(23)?.map(|n| format!("T-{n}")),
         issue_label: issue.as_deref().map(crate::issue::label),
         issue,
         confirmed: r.get::<_, Option<String>>(24)?.is_some(),
+        received_at: r.get(37)?,
         last_progress: None,
         first_started_at: None,
         finished_at: None,
@@ -1585,6 +1759,9 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         wait_seconds: None,
         span: None,
         blocked: r.get::<_, i64>(29)? != 0,
+        holder_id: r.get(30)?,
+        worker_id: r.get(31)?,
+        return_to_id: r.get(36)?,
     })
 }
 
@@ -1758,6 +1935,7 @@ struct SegRow {
     task_num: i64,
     session: String,
     kind: String,
+    session_id: Option<String>,
     round: i64,
     started_at: String,
     ended_at: Option<String>,
@@ -1770,7 +1948,7 @@ struct SegRow {
 }
 
 const SEG_COLS: &str = "id, task_num, session, kind, round, started_at, ended_at, end_reason, last_changed_at, state, model, \
-     start_output, start_input, start_cache_write, start_cache_read, last_output, last_input, last_cache_write, last_cache_read";
+     start_output, start_input, start_cache_write, start_cache_read, last_output, last_input, last_cache_write, last_cache_read, session_id";
 
 fn seg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegRow> {
     Ok(SegRow {
@@ -1787,6 +1965,7 @@ fn seg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegRow> {
         model: r.get(10)?,
         start: [r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?],
         last: [r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?],
+        session_id: r.get(19)?,
     })
 }
 
@@ -1796,15 +1975,20 @@ fn all_segment_rows(conn: &Connection) -> Result<Vec<SegRow>> {
     Ok(rows)
 }
 
-/// The open segment of `session` on item `num`, if any.
-fn open_segment_of(conn: &Connection, num: i64, session: &str) -> Result<Option<SegRow>> {
+fn open_segment_for_session_id(conn: &Connection, num: i64, session_id: &str) -> Result<Option<SegRow>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {SEG_COLS} FROM work_segments WHERE task_num = ?1 AND session = ?2 AND ended_at IS NULL ORDER BY id DESC LIMIT 1"),
-            params![num, session],
+            &format!("SELECT {SEG_COLS} FROM work_segments WHERE task_num = ?1 AND session_id = ?2 AND ended_at IS NULL ORDER BY id DESC LIMIT 1"),
+            params![num, session_id],
             seg_from_row,
         )
         .optional()?)
+}
+
+#[derive(Clone, Copy)]
+enum SegmentIdentity<'a> {
+    Name(&'a str),
+    ClaudeNative(&'a str),
 }
 
 /// The review round of an item now: 1 plus the number of times a review sent it back.
@@ -1819,25 +2003,27 @@ fn review_round(conn: &Connection, num: i64) -> Result<i64> {
 /// session that vanished and is closed as `crashed` with its last counts. A session that has another
 /// open segment gets both marked `shared`.
 fn open_segment(conn: &Connection, num: i64, session: &str, kind: &str) -> Result<()> {
+    let session_id = require_session_id(conn, session)?;
+    let session_name = session_name_for_id(conn, &session_id)?.unwrap_or_else(|| session.to_string());
     conn.execute(
         &format!("UPDATE work_segments SET ended_at = {NOW}, end_reason = 'crashed' WHERE task_num = ?1 AND ended_at IS NULL"),
         params![num],
     )?;
     let others: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM work_segments WHERE session = ?1 AND ended_at IS NULL",
-        params![session],
+        "SELECT COUNT(*) FROM work_segments WHERE session_id = ?1 AND ended_at IS NULL",
+        params![session_id],
         |r| r.get(0),
     )?;
     let round = review_round(conn, num)?;
     let state = if others > 0 { "shared" } else { "unknown" };
     if others > 0 {
-        conn.execute("UPDATE work_segments SET state = 'shared' WHERE session = ?1 AND ended_at IS NULL", params![session])?;
+        conn.execute("UPDATE work_segments SET state = 'shared' WHERE session_id = ?1 AND ended_at IS NULL", params![session_id])?;
     }
     conn.execute(
         &format!(
-            "INSERT INTO work_segments (task_num, session, kind, round, started_at, state) VALUES (?1, ?2, ?3, ?4, {NOW}, ?5)"
+            "INSERT INTO work_segments (task_num, session, session_id, kind, round, started_at, state) VALUES (?1, ?2, ?3, ?4, ?5, {NOW}, ?6)"
         ),
-        params![num, session, kind, round, state],
+        params![num, session_name, session_id, kind, round, state],
     )?;
     Ok(())
 }
@@ -1868,7 +2054,7 @@ fn share_count(row: &SegRow, all: &[SegRow]) -> i64 {
     let end = |r: &SegRow| r.ended_at.clone().unwrap_or_else(|| "9999".to_string());
     let n = all
         .iter()
-        .filter(|o| o.session == row.session && o.state == "shared")
+        .filter(|o| o.session_id == row.session_id && o.state == "shared")
         .filter(|o| o.started_at <= end(row) && row.started_at <= end(o))
         .count() as i64;
     n.max(1)
@@ -1886,6 +2072,7 @@ fn to_segment(row: &SegRow, all: &[SegRow]) -> Segment {
         id: row.id,
         round: row.round,
         kind: row.kind.clone(),
+        session_id: row.session_id.clone(),
         session: row.session.clone(),
         state: row.state.clone(),
         started_at: row.started_at.clone(),
@@ -2060,10 +2247,11 @@ fn clock_iso(conn: &Connection, clock: &Clock) -> Result<String> {
 /// Record an agent response of `session`: an explicit call that carries its name. Not called for
 /// the silent ticks of `wait` and `hold`.
 fn touch_agent(conn: &Connection, session: &str, now: &str) -> Result<()> {
+    let Some(session_id) = session_id_for_name(conn, session)? else { return Ok(()); };
     // the session answers, so its usage limit is over (it could not answer otherwise)
     conn.execute(
-        "UPDATE sessions SET agent_seen_at = ?1, limited_until = NULL, limit_reported_at = NULL WHERE name = ?2",
-        params![now, session],
+        "UPDATE sessions SET agent_seen_at = ?1, limited_until = NULL, limit_reported_at = NULL WHERE session_id = ?2",
+        params![now, session_id],
     )?;
     Ok(())
 }
@@ -2081,6 +2269,7 @@ fn status_alias(status: &str) -> &str {
 struct Working {
     num: i64,
     holder: String,
+    holder_id: String,
     /// The holder's last agent response.
     seen_at: Option<String>,
     /// Seconds since the later of the pick and the holder's last agent response.
@@ -2095,9 +2284,10 @@ struct Working {
 
 /// Record contact of a session. Returns how many sessions matched (0 for an unknown name).
 fn touch(conn: &Connection, session: &str) -> Result<usize> {
+    let Some(session_id) = session_id_for_name(conn, session)? else { return Ok(0); };
     Ok(conn.execute(
-        &format!("UPDATE sessions SET last_seen = {NOW} WHERE name = ?1"),
-        params![session],
+        &format!("UPDATE sessions SET last_seen = {NOW} WHERE session_id = ?1"),
+        params![session_id],
     )?)
 }
 
@@ -2108,12 +2298,22 @@ fn add_event(
     session: Option<&str>,
     text: Option<&str>,
 ) -> Result<()> {
+    let (session_snapshot, session_id) = match session {
+        Some(reference) => match session_name_for_id(conn, reference)? {
+            Some(name) => (Some(name), Some(reference.to_string())),
+            None => match session_id_for_name(conn, reference)? {
+                Some(id) => (Some(reference.to_string()), Some(id)),
+                None => (Some(reference.to_string()), None),
+            },
+        },
+        None => (None, None),
+    };
     conn.execute(
         &format!(
-            "INSERT INTO task_events (task_num, at, kind, session, text) \
-             VALUES (?1, {NOW}, ?2, ?3, ?4)"
+            "INSERT INTO task_events (task_num, at, kind, session, session_id, text) \
+             VALUES (?1, {NOW}, ?2, ?3, ?4, ?5)"
         ),
-        params![num, kind, session, text],
+        params![num, kind, session_snapshot, session_id, text],
     )?;
     Ok(())
 }
@@ -2135,8 +2335,9 @@ fn decide_by(
         Db::check_decider(task, None, action)?;
         return Ok(false);
     };
-    if task.status == "reviewing" && task.reviewer.as_deref() == Some(name) {
-        Db::check_decider(task, session, action)?;
+    let session_id = require_session_id(conn, name)?;
+    if task.status == "reviewing" && task.reviewer_id.as_deref() == Some(session_id.as_str()) {
+        Db::check_decider(task, Some(&session_id), action)?;
         return Ok(false);
     }
     let id = &task.id;
@@ -2198,16 +2399,17 @@ fn cancelled_error(task: &Task) -> DbError {
 /// since: the last event of the item says so.
 fn taken_back_error(conn: &Connection, task: &Task, session: &str) -> Result<Option<DbError>> {
     let Some(num) = parse_num(&task.id) else { return Ok(None) };
+    let Some(session_id) = session_id_for_name(conn, session)? else { return Ok(None) };
     let last: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT kind, session FROM task_events WHERE task_num = ?1 AND kind != 'note' \
+            "SELECT kind, session_id FROM task_events WHERE task_num = ?1 AND kind != 'note' \
              ORDER BY id DESC LIMIT 1",
             params![num],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     Ok(match last {
-        Some((kind, who)) if kind == "taken_back" && who.as_deref() == Some(session) => {
+        Some((kind, who)) if kind == "taken_back" && who.as_deref() == Some(session_id.as_str()) => {
             Some(DbError::Conflict(format!(
                 "{} was taken back: it was not acknowledged; run drtasks wait again",
                 task.id
@@ -2221,7 +2423,17 @@ fn require_holder(conn: &Connection, task: &Task, session: &str, action: &str) -
     if task.status == "cancelled" {
         return Err(cancelled_error(task));
     }
-    if task.holder.as_deref() != Some(session) {
+    if task.status != "in_progress" {
+        if session_id_for_name(conn, session)?.is_some() {
+            if let Some(e) = taken_back_error(conn, task, session)? {
+                return Err(e);
+            }
+        }
+        return Err(wrong_state(task, action));
+    }
+    let session_id = require_session_id(conn, session)?;
+    let held_by = task.holder_id.as_deref();
+    if held_by != Some(session_id.as_str()) {
         if let Some(e) = taken_back_error(conn, task, session)? {
             return Err(e);
         }
@@ -2291,7 +2503,7 @@ impl Db {
     /// the last counts start there too, so a segment that has spent nothing yet is 0, which is known.
     /// A repeated snapshot changes nothing.
     pub fn segment_start(&mut self, id: &str, session: &str, usage: &UsageReport) -> Result<SegmentChange> {
-        self.segment_report(id, session, usage, true)
+        self.segment_report(id, SegmentIdentity::Name(session), usage, true)
     }
 
     /// The latest counts of the session's open segment: a count is taken only if it is the same or
@@ -2299,17 +2511,38 @@ impl Db {
     /// is not a count of this period. A closed segment accepts nothing; a repeated snapshot changes
     /// nothing. `model` is the last model seen.
     pub fn segment_update(&mut self, id: &str, session: &str, usage: &UsageReport) -> Result<SegmentChange> {
-        self.segment_report(id, session, usage, false)
+        self.segment_report(id, SegmentIdentity::Name(session), usage, false)
     }
 
-    fn segment_report(&mut self, id: &str, session: &str, usage: &UsageReport, start: bool) -> Result<SegmentChange> {
+    /// Final report from a Claude MCP decision that has no drtasks session name. The native key
+    /// resolves to the registered session, and only that session's open segment can be updated.
+    pub fn segment_update_from_claude_session(&mut self, id: &str, native_key: &str, usage: &UsageReport) -> Result<SegmentChange> {
+        self.segment_report(id, SegmentIdentity::ClaudeNative(native_key), usage, false)
+    }
+
+    fn segment_report(&mut self, id: &str, identity: SegmentIdentity<'_>, usage: &UsageReport, start: bool) -> Result<SegmentChange> {
         let counts = check_usage(usage)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         load_task(&tx, id)?; // NotFound for an unknown id
         let num = parse_num(id).expect("validated by load_task");
-        let Some(row) = open_segment_of(&tx, num, session)? else {
+        let session_id = match identity {
+            SegmentIdentity::Name(name) => require_session_id(&tx, name)?,
+            SegmentIdentity::ClaudeNative(key) => tx
+                .query_row(
+                    "SELECT session_id FROM session_natives WHERE native_id = ?1 AND provider = 'claude'",
+                    params![key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::Conflict(format!("no registered Claude session has native key {key}")))?,
+        };
+        let Some(row) = open_segment_for_session_id(&tx, num, &session_id)? else {
+            let session = match identity {
+                SegmentIdentity::Name(name) => name.to_string(),
+                SegmentIdentity::ClaudeNative(_) => session_name_for_id(&tx, &session_id)?.unwrap_or_else(|| session_id.clone()),
+            };
             return Err(DbError::Conflict(format!(
                 "{id} has no open segment for {session} (the item is not held by it, or the segment is closed): nothing to record"
             )));
@@ -2570,13 +2803,14 @@ impl Db {
     }
 
     /// Is the session limited right now (its usage limit was reported and has not passed)?
-    pub fn is_limited(&self, name: &str) -> Result<bool> {
+    pub fn is_limited(&self, session_ref: &str) -> Result<bool> {
+        let Some(session_id) = session_id_for_name(&self.conn, session_ref)? else { return Ok(false); };
         let now = self.now()?;
         Ok(self
             .conn
             .query_row(
-                "SELECT limited_until IS NOT NULL AND limited_until > ?2 FROM sessions WHERE name = ?1",
-                params![name, now],
+                "SELECT limited_until IS NOT NULL AND limited_until > ?2 FROM sessions WHERE session_id = ?1",
+                params![session_id, now],
                 |r| r.get::<_, Option<bool>>(0),
             )
             .optional()?
@@ -2587,12 +2821,13 @@ impl Db {
     /// The session acknowledges an item it holds (`hold`): a pick that is not acknowledged within
     /// `DRTASKS_ACK_SECS` goes back to the queue. Not an agent response.
     pub fn acknowledge(&self, session: &str, id: &str) -> Result<()> {
+        let session_id = require_session_id(&self.conn, session)?;
         let num = parse_num(id).ok_or_else(|| DbError::NotFound(id.to_string()))?;
         let now = self.now()?;
         self.conn.execute(
             "UPDATE tasks SET acked_at = COALESCE(acked_at, ?1) WHERE num = ?2 \
-               AND ((holder = ?3 AND status = 'in_progress') OR (reviewer = ?3 AND status = 'reviewing'))",
-            params![now, num, session],
+               AND ((holder_id = ?3 AND status = 'in_progress') OR (reviewer_id = ?3 AND status = 'reviewing'))",
+            params![now, num, session_id],
         )?;
         Ok(())
     }
@@ -2612,17 +2847,19 @@ impl Db {
         };
         let default_end = now_epoch + self.limits.default_secs as f64;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found: Option<(String, Option<String>)> = if key.is_empty() {
+        let found: Option<(String, String, Option<String>)> = if key.is_empty() {
             None
         } else {
             tx.query_row(
-                "SELECT name, limited_until FROM sessions WHERE session_key = ?1 ORDER BY last_seen DESC LIMIT 1",
+                "SELECT sessions.session_id, sessions.name, sessions.limited_until FROM session_natives \
+                 JOIN sessions ON sessions.session_id = session_natives.session_id \
+                 WHERE session_natives.native_id = ?1 AND session_natives.provider = 'claude'",
                 params![key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
         };
-        let Some((name, old)) = found else {
+        let Some((session_id, name, old)) = found else {
             return Err(DbError::NotFound("no session has that key".to_string()));
         };
         let old_active = old.filter(|o| o.as_str() > now.as_str());
@@ -2645,19 +2882,19 @@ impl Db {
                 if changed {
                     tx.execute(
                         "UPDATE sessions SET limited_until = ?1, \
-                         limit_reported_at = CASE WHEN ?3 THEN ?2 ELSE limit_reported_at END WHERE name = ?4",
-                        params![t, now, old_active.is_none(), name],
+                         limit_reported_at = CASE WHEN ?3 THEN ?2 ELSE limit_reported_at END WHERE session_id = ?4",
+                        params![t, now, old_active.is_none(), session_id],
                     )?;
                 }
                 // what it picked and did not acknowledge yet goes back at once
                 let unacked: Vec<(i64, String)> = {
                     let mut stmt = tx.prepare(
                         "SELECT num, status FROM tasks WHERE acked_at IS NULL AND \
-                         ((holder = ?1 AND status = 'in_progress') OR (reviewer = ?1 AND status = 'reviewing')) \
+                         ((holder_id = ?1 AND status = 'in_progress') OR (reviewer_id = ?1 AND status = 'reviewing')) \
                          ORDER BY num",
                     )?;
                     let rows = stmt
-                        .query_map(params![name], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     rows
                 };
@@ -2668,18 +2905,18 @@ impl Db {
                 // an item pinned to this session starts to wait for it
                 tx.execute(
                     "UPDATE tasks SET pin_wait_since = ?1 WHERE pin_wait_since IS NULL AND \
-                     ((status = 'todo' AND agent = ?2) OR (status = 'in_review' AND reviewer_agent = ?2))",
-                    params![now, name],
+                     ((status = 'todo' AND agent_id = ?2) OR (status = 'in_review' AND reviewer_agent_id = ?2))",
+                    params![now, session_id],
                 )?;
             }
             None => {
                 if changed {
                     tx.execute(
-                        "UPDATE sessions SET limited_until = NULL, limit_reported_at = NULL WHERE name = ?1",
-                        params![name],
+                        "UPDATE sessions SET limited_until = NULL, limit_reported_at = NULL WHERE session_id = ?1",
+                        params![session_id],
                     )?;
-                    restart_timers(&tx, &name, &now)?;
-                    clear_pin_waits(&tx, &name)?;
+                    restart_timers(&tx, &session_id, &now)?;
+                    clear_pin_waits(&tx, &session_id)?;
                 }
             }
         }
@@ -2700,27 +2937,27 @@ impl Db {
         let mut tick = LimitsTick::default();
 
         // 1. limits that have passed
-        let recovered: Vec<String> = {
+        let recovered: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT name FROM sessions WHERE limited_until IS NOT NULL AND limited_until <= ?1 ORDER BY rowid",
+                "SELECT session_id, name FROM sessions WHERE limited_until IS NOT NULL AND limited_until <= ?1 ORDER BY rowid",
             )?;
-            let rows = stmt.query_map(params![now], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        for name in &recovered {
+        for (session_id, _) in &recovered {
             tx.execute(
-                "UPDATE sessions SET limited_until = NULL, limit_reported_at = NULL WHERE name = ?1",
-                params![name],
+                "UPDATE sessions SET limited_until = NULL, limit_reported_at = NULL WHERE session_id = ?1",
+                params![session_id],
             )?;
-            restart_timers(&tx, name, &now)?;
-            clear_pin_waits(&tx, name)?;
+            restart_timers(&tx, session_id, &now)?;
+            clear_pin_waits(&tx, session_id)?;
         }
-        tick.recovered = recovered;
+        tick.recovered = recovered.into_iter().map(|(_, name)| name).collect();
 
         // 2. picks that were not acknowledged in time
         let late: Vec<(i64, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT num, status, CASE status WHEN 'in_progress' THEN holder ELSE reviewer END FROM tasks \
+                "SELECT num, status, CASE status WHEN 'in_progress' THEN holder_id ELSE reviewer_id END FROM tasks \
                  WHERE status IN ('in_progress', 'reviewing') AND acked_at IS NULL \
                    AND held_since IS NOT NULL AND held_since <= ?1 ORDER BY num",
             )?;
@@ -2741,9 +2978,9 @@ impl Db {
             let mut stmt = tx.prepare(
                 "SELECT t.num, t.status, CASE t.status WHEN 'todo' THEN t.agent ELSE t.reviewer_agent END, t.pin_wait_since, \
                         COALESCE(s.limited_until > ?1, 0) \
-                 FROM tasks t LEFT JOIN sessions s ON s.name = CASE t.status WHEN 'todo' THEN t.agent ELSE t.reviewer_agent END \
+                 FROM tasks t LEFT JOIN sessions s ON s.session_id = CASE t.status WHEN 'todo' THEN t.agent_id ELSE t.reviewer_agent_id END \
                  WHERE t.kind IN ('task', 'bug') \
-                   AND ((t.status = 'todo' AND t.agent IS NOT NULL) OR (t.status = 'in_review' AND t.reviewer_agent IS NOT NULL)) \
+                   AND ((t.status = 'todo' AND t.agent_id IS NOT NULL) OR (t.status = 'in_review' AND t.reviewer_agent_id IS NOT NULL)) \
                  ORDER BY t.num",
             )?;
             let rows = stmt
@@ -2764,8 +3001,9 @@ impl Db {
                 }
                 Some(s) if s <= pin_before => {
                     let column = if status == "todo" { "agent" } else { "reviewer_agent" };
+                    let id_column = if status == "todo" { "agent_id" } else { "reviewer_agent_id" };
                     tx.execute(
-                        &format!("UPDATE tasks SET {column} = NULL, pin_wait_since = NULL, updated_at = {NOW} WHERE num = ?1"),
+                        &format!("UPDATE tasks SET {column} = NULL, {id_column} = NULL, pin_wait_since = NULL, updated_at = {NOW} WHERE num = ?1"),
                         params![num],
                     )?;
                     drop_notes(&tx, num)?;
@@ -2807,6 +3045,7 @@ impl Db {
         }
         let now = self.now()?;
         struct S {
+            id: String,
             name: String,
             project: String,
             role: String,
@@ -2817,18 +3056,19 @@ impl Db {
         let window = self.codex_window();
         let sessions: Vec<S> = {
             let mut stmt = self.conn.prepare(
-                "SELECT name, project, role, CASE WHEN limited_until > ?1 THEN limited_until END, \
+                "SELECT session_id, name, project, role, CASE WHEN limited_until > ?1 THEN limited_until END, \
                         codex_seen_at IS NOT NULL AND codex_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?2) \
                  FROM sessions ORDER BY rowid",
             )?;
             let rows = stmt
                 .query_map(params![now, window], |r| {
                     Ok(S {
-                        name: r.get(0)?,
-                        project: r.get(1)?,
-                        role: r.get(2)?,
-                        limited_until: r.get(3)?,
-                        codex_up: r.get::<_, i64>(4)? != 0,
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        project: r.get(2)?,
+                        role: r.get(3)?,
+                        limited_until: r.get(4)?,
+                        codex_up: r.get::<_, i64>(5)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2844,11 +3084,12 @@ impl Db {
         let listening = self.live.waiting();
         // connected: an open wait or hold, or a Codex session the bridge can still reach
         let mut connected = self.live.connected();
-        connected.extend(sessions.iter().filter(|s| s.codex_up).map(|s| s.name.clone()));
+        connected.extend(sessions.iter().filter(|s| s.codex_up).map(|s| s.id.clone()));
         // the decision is the plain rule in `waiting.rs`; this function only reads its inputs
         let rules: Vec<crate::waiting::Sess> = sessions
             .iter()
             .map(|s| crate::waiting::Sess {
+                id: s.id.clone(),
                 name: s.name.clone(),
                 project: s.project.clone(),
                 role: s.role.clone(),
@@ -2859,13 +3100,13 @@ impl Db {
         for t in tasks.iter_mut().filter(|t| queued(t)) {
             let review = t.status == "in_review";
             let role = if review { t.reviewer_role.clone().unwrap_or_default() } else { t.assignee_role.clone() };
-            let pin = if review { t.reviewer_agent.clone() } else { t.agent.clone() };
+            let pin = if review { t.reviewer_agent_id.clone() } else { t.agent_id.clone() };
             let item = crate::waiting::Queued {
                 review,
                 project: &t.project,
                 role: &role,
                 pin: pin.as_deref(),
-                worker: t.worker.as_deref(),
+                worker: t.worker_id.as_deref(),
             };
             let mut waiting = crate::waiting::waiting_reason(&item, &snapshot);
             if let Some(w) = waiting.as_mut().filter(|w| w.reason == "pinned_limited") {
@@ -2973,7 +3214,8 @@ impl Db {
         for name in &recipients {
             add_event(&tx, num, "note", Some(NOTICE_SENDER), Some(text))?;
             let event_id = tx.last_insert_rowid();
-            tx.execute("INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)", params![event_id, num, name])?;
+            let recipient_id = session_id_for_name(&tx, name)?;
+            tx.execute("INSERT INTO task_notes (event_id, task_num, recipient, recipient_id) VALUES (?1, ?2, ?3, ?4)", params![event_id, num, name, recipient_id])?;
         }
         tx.commit()?;
         Ok(recipients)
@@ -3006,9 +3248,10 @@ impl Db {
         for name in &recipients {
             add_event(&tx, carrier.num, "note", Some(NOTICE_SENDER), Some(&text))?;
             let event_id = tx.last_insert_rowid();
+            let recipient_id = session_id_for_name(&tx, name)?;
             tx.execute(
-                "INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)",
-                params![event_id, carrier.num, name],
+                "INSERT INTO task_notes (event_id, task_num, recipient, recipient_id) VALUES (?1, ?2, ?3, ?4)",
+                params![event_id, carrier.num, name, recipient_id],
             )?;
         }
         tx.commit()?;
@@ -3054,6 +3297,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT t.num, \
                     CASE t.status WHEN 'in_progress' THEN t.holder ELSE t.reviewer END, \
+                    CASE t.status WHEN 'in_progress' THEN t.holder_id ELSE t.reviewer_id END, \
                     s.agent_seen_at, t.ping_sent_at, \
                     (julianday(?1) - julianday(t.held_since)) * 86400.0, \
                     (julianday(?1) - julianday(s.agent_seen_at)) * 86400.0, \
@@ -3061,20 +3305,20 @@ impl Db {
                     (julianday(?1) - julianday(t.ping_sent_at)) * 86400.0, \
                     CASE WHEN s.limited_until > ?1 THEN s.limited_until END \
              FROM tasks t LEFT JOIN sessions s \
-               ON s.name = CASE t.status WHEN 'in_progress' THEN t.holder ELSE t.reviewer END \
+               ON s.session_id = CASE t.status WHEN 'in_progress' THEN t.holder_id ELSE t.reviewer_id END \
              WHERE t.status IN ('in_progress', 'reviewing') \
              ORDER BY t.num",
         )?;
         let rows = stmt
             .query_map(params![now], |r| {
-                let seen_at: Option<String> = r.get(2)?;
-                let ping_sent_at: Option<String> = r.get(3)?;
+                let seen_at: Option<String> = r.get(3)?;
+                let ping_sent_at: Option<String> = r.get(4)?;
                 let (since_pick, since_seen, since_last_ping, since_first_ping): (
                     Option<f64>,
                     Option<f64>,
                     Option<f64>,
                     Option<f64>,
-                ) = (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+                ) = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?);
                 // the later of the pick and the last response is the smaller age
                 let quiet_for = match (since_pick, since_seen) {
                     (Some(a), Some(b)) => a.min(b),
@@ -3090,11 +3334,12 @@ impl Db {
                 Ok(Working {
                     num: r.get(0)?,
                     holder: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    holder_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     seen_at,
                     quiet_for,
                     since_last_ping,
                     unanswered_for,
-                    limited_until: r.get(8)?,
+                    limited_until: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3158,7 +3403,7 @@ impl Db {
                 None,
                 Some(&format!("asked {} whether it is still working on it", w.holder)),
             )?;
-            sent.push(Ping { task: format!("T-{}", w.num), holder: w.holder });
+            sent.push(Ping { task: format!("T-{}", w.num), holder: w.holder, holder_id: w.holder_id });
         }
         tx.commit()?;
         Ok(sent)
@@ -3167,15 +3412,16 @@ impl Db {
     /// The items `name` holds: its implementation (`in_progress`) and its review (`reviewing`),
     /// confirmed or not, with the computed status.
     pub fn held_by(&self, name: &str) -> Result<Vec<Task>> {
+        let Some(session_id) = session_id_for_name(&self.conn, name)? else { return Ok(Vec::new()); };
         let nums: Vec<i64> = {
             let mut stmt = self.conn.prepare(
                 "SELECT num FROM tasks \
-                 WHERE (holder = ?1 AND status = 'in_progress') \
-                    OR (reviewer = ?1 AND status = 'reviewing') \
+                 WHERE (holder_id = ?1 AND status = 'in_progress') \
+                    OR (reviewer_id = ?1 AND status = 'reviewing') \
                  ORDER BY num",
             )?;
             let rows = stmt
-                .query_map(params![name], |r| r.get(0))?
+                .query_map(params![session_id], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
@@ -3191,27 +3437,20 @@ impl Db {
     /// person, if any: what a resumed session gets from `wait` as a continuation instead of
     /// nothing. An item that is not confirmed yet is delivered again by `claim_for` instead.
     pub fn continuation_for(&self, name: &str) -> Result<Option<Task>> {
-        let known: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE name = ?1)",
-            params![name],
-            |r| r.get(0),
-        )?;
-        if !known {
-            return Err(DbError::NotFound(name.to_string()));
-        }
+        let session_id = require_session_id(&self.conn, name)?;
         let num: Option<i64> = self
             .conn
             .query_row(
                 "SELECT num FROM tasks \
-                 WHERE ((holder = ?1 AND status = 'in_progress') OR (reviewer = ?1 AND status = 'reviewing')) \
+                 WHERE ((holder_id = ?1 AND status = 'in_progress') OR (reviewer_id = ?1 AND status = 'reviewing')) \
                    AND confirmed_at IS NOT NULL \
                  ORDER BY num LIMIT 1",
-                params![name],
+                params![session_id],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(num) = num else { return Ok(None) };
-        if self.is_limited(name)? {
+        if self.is_limited(&session_id)? {
             return Ok(None); // a limited session is not woken with work either
         }
         let mut tasks = vec![load_task(&self.conn, &format!("T-{num}"))?];
@@ -3223,18 +3462,11 @@ impl Db {
     /// review), released, or never held it / somebody else has it now. The last event of the item
     /// tells which of the first two, and only counts when it was the session's own.
     pub fn hold_state(&self, session: &str, id: &str) -> Result<HoldState> {
-        let known: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE name = ?1)",
-            params![session],
-            |r| r.get(0),
-        )?;
-        if !known {
-            return Err(DbError::NotFound(session.to_string()));
-        }
+        let session_id = require_session_id(&self.conn, session)?;
         let task = load_task(&self.conn, id)?;
         let held = match task.status.as_str() {
-            "in_progress" => task.holder.as_deref() == Some(session),
-            "reviewing" => task.reviewer.as_deref() == Some(session),
+            "in_progress" => task.holder_id.as_deref() == Some(session_id.as_str()),
+            "reviewing" => task.reviewer_id.as_deref() == Some(session_id.as_str()),
             _ => false,
         };
         if held {
@@ -3244,7 +3476,7 @@ impl Db {
         let last: Option<(String, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT kind, session FROM task_events WHERE task_num = ?1 AND kind != 'note' \
+                "SELECT kind, session_id FROM task_events WHERE task_num = ?1 AND kind != 'note' \
                  ORDER BY id DESC LIMIT 1",
                 params![num],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3253,7 +3485,7 @@ impl Db {
         Ok(HoldState::Ended(match last {
             // cancelling is not the session's own act: whoever asks learns that the item was dropped
             Some((kind, _)) if kind == "cancelled" => HoldEnd::Cancelled,
-            Some((kind, who)) if who.as_deref() == Some(session) => match kind.as_str() {
+            Some((kind, who)) if who.as_deref() == Some(session_id.as_str()) => match kind.as_str() {
                 "completed" | "blocked" | "approved" | "rejected" | "answered" => HoldEnd::Completed,
                 "released" | "review_released" => HoldEnd::Released,
                 "taken_back" => HoldEnd::TakenBack,
@@ -3272,7 +3504,7 @@ impl Db {
     /// `register` with an identity key and a display name.
     ///
     /// A name that is registered again with a DIFFERENT key while the old session is live (it has
-    /// an open `wait` or `hold`) is refused with a `Conflict`, unless `takeover` is set; the same
+    /// an open `wait` or `hold`, or a reachable Codex heartbeat) is refused with a `Conflict`, unless `takeover` is set; the same
     /// key, no key, an old registration without a key, or an old session that is not live are the
     /// normal re-registration. The key is stored (a new key replaces the old one).
     pub fn register_with(
@@ -3291,7 +3523,7 @@ impl Db {
         if matches!(name, Some(n) if n.trim().is_empty()) {
             return Err(DbError::Invalid("name must not be empty".into()));
         }
-        let display = match opts.display_name.as_deref() {
+        let mut display = match opts.display_name.as_deref() {
             Some(d) => Some(normalize_display(d)?),
             None => None,
         };
@@ -3312,6 +3544,9 @@ impl Db {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if opts.subagent {
+            return Err(DbError::Conflict("subagent threads must not register as sessions".into()));
+        }
         let name = match name {
             Some(n) => n.to_string(),
             None => {
@@ -3330,6 +3565,78 @@ impl Db {
                 }
             }
         };
+        let native = key.map(|v| ("claude", v)).or_else(|| codex.as_deref().map(|v| ("codex", v)));
+        let native_session: Option<(String, String)> = if let Some((provider, native_id)) = native {
+            tx.query_row(
+                "SELECT provider, session_id FROM session_natives WHERE native_id = ?1",
+                params![native_id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?
+            .map(|(stored_provider, id)| {
+                if stored_provider != provider {
+                    Err(DbError::Conflict(format!("native session id {native_id} is already registered by provider {stored_provider}")))
+                } else { Ok((stored_provider, id)) }
+            }).transpose()?
+        } else { None };
+        let derived_from = opts.derived_from.as_deref().map(|parent| {
+            let by_id: Option<String> = tx.query_row("SELECT session_id FROM sessions WHERE session_id = ?1", params![parent], |r| r.get(0)).optional()?;
+            if let Some(id) = by_id { return Ok::<_, DbError>(Some(id)); }
+            tx.query_row("SELECT session_id FROM session_natives WHERE native_id = ?1", params![parent], |r| r.get(0))
+                .optional().map_err(DbError::from)?.ok_or_else(|| DbError::NotFound(parent.to_string())).map(Some)
+        }).transpose()?;
+        let requested_id = opts.session_id.as_deref().filter(|v| !v.trim().is_empty());
+        let requested_id = if let Some(requested_id) = requested_id {
+            let owner: Option<(String, bool, bool)> = tx
+                .query_row(
+                    "SELECT name, EXISTS(SELECT 1 FROM session_natives WHERE session_id = sessions.session_id), retired_at IS NOT NULL \
+                     FROM sessions WHERE session_id = ?1",
+                    params![requested_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match owner {
+                None => Some(requested_id),
+                Some((owner_name, true, _)) if owner_name == name => {
+                    return Err(DbError::Conflict(format!(
+                        "the per-folder identity for {name} belongs to a session with a provider-native id; register with that native id or choose another name"
+                    )))
+                }
+                Some((owner_name, false, false)) if owner_name == name => Some(requested_id),
+                Some((_, false, false)) if !self.live.is_connected(requested_id) => {
+                    let target_taken: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE name = ?1 AND session_id != ?2)",
+                        params![name, requested_id],
+                        |row| row.get(0),
+                    )?;
+                    if target_taken {
+                        None
+                    } else {
+                        tx.execute("UPDATE sessions SET name = ?1 WHERE session_id = ?2", params![name, requested_id])?;
+                        relabel_task_references(&tx, requested_id, &name)?;
+                        Some(requested_id)
+                    }
+                }
+                // A per-folder fallback is only a hint for a client with no native identity. It
+                // cannot claim a provider-backed identity or an identity currently used under
+                // another label; let this registration receive a fresh server-issued ID instead.
+                Some(_) => None,
+            }
+        } else {
+            None
+        };
+        let stable_id = if let Some((_, id)) = &native_session {
+            let current_name: String = tx.query_row("SELECT name FROM sessions WHERE session_id = ?1", params![id], |r| r.get(0))?;
+            if current_name != name {
+                let occupied: Option<String> = tx.query_row("SELECT session_id FROM sessions WHERE name = ?1", params![name], |r| r.get(0)).optional()?;
+                if occupied.as_deref().is_some_and(|other| other != id) {
+                    return Err(DbError::Conflict(format!("name {name} is already used by another session")));
+                }
+                tx.execute("UPDATE sessions SET name = ?1 WHERE session_id = ?2", params![name, id])?;
+                relabel_task_references(&tx, id, &name)?;
+            }
+            Some(id.clone())
+        } else { requested_id.map(str::to_string) };
+        let current_id: Option<String> = tx.query_row("SELECT session_id FROM sessions WHERE name = ?1 AND retired_at IS NULL", params![name], |r| r.get(0)).optional()?.flatten();
+        let live_session_id = native_session.as_ref().map(|(_, id)| id.as_str()).or(current_id.as_deref());
         let old_key: Option<Option<String>> = tx
             .query_row(
                 "SELECT session_key FROM sessions WHERE name = ?1",
@@ -3337,18 +3644,52 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?;
+        let session_is_live = match live_session_id {
+            Some(id) => session_is_reachable(&tx, &self.live, id, &now, self.codex.heartbeat_timeout_secs)?,
+            None => false,
+        };
         if let (Some(Some(old)), Some(new)) = (&old_key, key) {
-            if old != new && !opts.takeover && self.live.is_connected(&name) {
+            if old != new && !opts.takeover && session_is_live {
                 return Err(DbError::Conflict(format!(
                     "{name} is in use by another live session; pick another name or pass --takeover"
                 )));
             }
         }
+        let current_native: Option<String> = current_id.as_deref().map(|id| tx.query_row("SELECT native_id FROM session_natives WHERE session_id = ?1 ORDER BY native_id LIMIT 1", params![id], |r| r.get(0)).optional()).transpose()?.flatten();
+        let new_native_id = native.map(|(_, native_id)| native_id);
+        let replacing_native = native_session.is_none() && new_native_id.is_some() && current_native.as_deref().is_some_and(|old| Some(old) != new_native_id);
+        if replacing_native && !opts.takeover && session_is_live {
+            return Err(DbError::Conflict(format!("{name} is in use by another live session; pick another name or pass --takeover")));
+        }
+        if replacing_native {
+            if let Some(id) = current_id.as_deref() {
+                if opts.takeover && display.is_none() {
+                    display = tx.query_row("SELECT display_name FROM sessions WHERE session_id = ?1", params![id], |r| r.get(0)).optional()?.flatten();
+                }
+                let retired_name = format!("{} [retired {}]", name, &id[..id.len().min(8)]);
+                tx.execute("UPDATE sessions SET name = ?1, retired_at = ?2 WHERE session_id = ?3", params![retired_name, now, id])?;
+                relabel_task_references(&tx, id, &retired_name)?;
+            }
+        } else if native_session.is_none() {
+            if let (Some(Some(old)), Some(new)) = (&old_key, key) {
+                if old != new && !opts.takeover && session_is_live {
+                    return Err(DbError::Conflict(format!("{name} is in use by another live session; pick another name or pass --takeover")));
+                }
+                if old != new {
+                    if let Some(id) = current_id.as_deref() {
+                        let retired_name = format!("{} [retired {}]", name, &id[..id.len().min(8)]);
+                        tx.execute("UPDATE sessions SET name = ?1, retired_at = ?2 WHERE session_id = ?3", params![retired_name, now, id])?;
+                        relabel_task_references(&tx, id, &retired_name)?;
+                    }
+                }
+            }
+        }
         tx.execute(
             &format!(
                 "INSERT INTO sessions (name, project, role, last_seen, session_key, display_name, agent_seen_at, codex_thread, \
+                                       session_id, derived_from, \
                                        model, model_updated_at, effort, effort_updated_at) \
-                 VALUES (?1, ?2, ?3, {NOW}, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?8 IS NULL THEN NULL ELSE ?6 END, ?9, CASE WHEN ?9 IS NULL THEN NULL ELSE ?6 END) \
+                 VALUES (?1, ?2, ?3, {NOW}, ?4, ?5, ?6, ?7, COALESCE(?8, lower(hex(randomblob(16)))), ?9, ?10, CASE WHEN ?10 IS NULL THEN NULL ELSE ?6 END, ?11, CASE WHEN ?11 IS NULL THEN NULL ELSE ?6 END) \
                  ON CONFLICT(name) DO UPDATE SET \
                  project = excluded.project, role = excluded.role, last_seen = excluded.last_seen, \
                  agent_seen_at = excluded.agent_seen_at, \
@@ -3358,10 +3699,15 @@ impl Db {
                  model = COALESCE(excluded.model, sessions.model), \
                  model_updated_at = CASE WHEN excluded.model IS NULL THEN sessions.model_updated_at ELSE excluded.model_updated_at END, \
                  effort = COALESCE(excluded.effort, sessions.effort), \
-                 effort_updated_at = CASE WHEN excluded.effort IS NULL THEN sessions.effort_updated_at ELSE excluded.effort_updated_at END"
+                 effort_updated_at = CASE WHEN excluded.effort IS NULL THEN sessions.effort_updated_at ELSE excluded.effort_updated_at END, \
+                 derived_from = COALESCE(excluded.derived_from, sessions.derived_from)"
             ),
-            params![name, project, role, key, display, now, codex, model, effort],
+            params![name, project, role, key, display, now, codex, stable_id, derived_from, model, effort],
         )?;
+        if let Some((provider, native_id)) = native {
+            let id: String = tx.query_row("SELECT session_id FROM sessions WHERE name = ?1", params![name], |r| r.get(0))?;
+            tx.execute("INSERT INTO session_natives(native_id, provider, session_id) VALUES (?1, ?2, ?3) ON CONFLICT(native_id) DO UPDATE SET provider = excluded.provider, session_id = excluded.session_id", params![native_id, provider, id])?;
+        }
         if let Some(label) = opts.account.as_deref() {
             let label = normalize_label(label)?;
             let account = ensure_account(&tx, &label, opts.provider.as_deref())?;
@@ -3376,28 +3722,52 @@ impl Db {
     /// with. A name registered without a key adopts the first key it sees; no key in the request,
     /// or the same key, is fine; a different key is a `Conflict` (the name was taken over).
     pub fn check_session_key(&self, name: &str, key: Option<&str>) -> Result<()> {
-        let stored: Option<Option<String>> = self
+        let retired: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1 AND retired_at IS NOT NULL)",
+            params![name], |r| r.get(0),
+        )?;
+        if retired { return Err(another_session(name)); }
+        let stored: Option<(Option<String>, String)> = self
             .conn
             .query_row(
-                "SELECT session_key FROM sessions WHERE name = ?1",
+                "SELECT session_key, session_id FROM sessions WHERE (name = ?1 OR session_id = ?1) AND retired_at IS NULL",
                 params![name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let Some(stored) = stored else {
             return Err(DbError::NotFound(name.to_string()));
         };
         let key = key.map(str::trim).filter(|k| !k.is_empty());
-        match (stored, key) {
+        let (stored_key, session_id) = stored;
+        match (stored_key, key) {
             (_, None) => Ok(()),
             (None, Some(k)) => {
+                let owner: Option<String> = self.conn.query_row("SELECT session_id FROM session_natives WHERE native_id = ?1", params![k], |r| r.get(0)).optional()?;
+                if owner.as_deref().is_some_and(|id| id != session_id) { return Err(another_session(name)); }
                 self.conn.execute(
-                    "UPDATE sessions SET session_key = ?1 WHERE name = ?2 AND session_key IS NULL",
-                    params![k, name],
+                    "UPDATE sessions SET session_key = ?1 WHERE session_id = ?2 AND session_key IS NULL",
+                    params![k, session_id],
                 )?;
+                self.conn.execute("INSERT INTO session_natives(native_id, provider, session_id) VALUES (?1, 'claude', ?2) ON CONFLICT(native_id) DO NOTHING", params![k, session_id])?;
                 Ok(())
             }
-            (Some(old), Some(k)) if old == k => Ok(()),
+            (Some(old), Some(k)) if old == k => {
+                // A legacy database can contain duplicate session_key values. Migration keeps
+                // only the first session as the primary native-id owner and records the rest as
+                // aliases. Never authenticate an alias owner as though it were the primary.
+                let owner: Option<String> = self.conn.query_row(
+                    "SELECT session_id FROM session_natives WHERE native_id = ?1 AND provider = 'claude'",
+                    params![k], |r| r.get(0),
+                ).optional()?;
+                if owner.as_deref().is_some_and(|id| id != session_id) {
+                    return Err(another_session(name));
+                }
+                if owner.is_none() {
+                    self.conn.execute("INSERT INTO session_natives(native_id, provider, session_id) VALUES (?1, 'claude', ?2)", params![k, session_id])?;
+                }
+                Ok(())
+            },
             (Some(_), Some(_)) => Err(another_session(name)),
         }
     }
@@ -3407,9 +3777,10 @@ impl Db {
     pub fn set_display_name(&mut self, name: &str, display: &str, key: Option<&str>) -> Result<Session> {
         let display = normalize_display(display)?;
         self.check_session_key(name, key)?;
+        let session_id = require_session_id(&self.conn, name)?;
         self.conn.execute(
-            "UPDATE sessions SET display_name = ?1 WHERE name = ?2",
-            params![display, name],
+            "UPDATE sessions SET display_name = ?1 WHERE session_id = ?2",
+            params![display, session_id],
         )?;
         session_by_name(&self.conn, name)
     }
@@ -3585,6 +3956,9 @@ impl Db {
             None => None,
         };
         let created_by = creator.as_ref().map(|s| s.name.clone());
+        let agent_id = new.agent.as_deref().map(|n| session_id_for_name(&tx, n)).transpose()?.flatten();
+        let reviewer_agent_id = new.reviewer_agent.as_deref().map(|n| session_id_for_name(&tx, n)).transpose()?.flatten();
+        let created_by_id = creator.as_ref().map(|s| s.id.clone());
         // a new item waits in backlog, unless it is created ready (then it is todo at once)
         let status = if new.ready { "todo" } else { "backlog" };
         let owner_role: Option<String> = match (given_owner, parent_has_owner, &creator) {
@@ -3602,8 +3976,8 @@ impl Db {
             &format!(
                 "INSERT INTO tasks (project, title, description, acceptance, assignee_role, \
                  points, status, created_at, updated_at, kind, parent_num, agent, priority, \
-                 reviewer_role, reviewer_agent, found_in, issue, owner_role, created_by) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?17, {NOW}, {NOW}, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                 reviewer_role, reviewer_agent, found_in, issue, owner_role, created_by, agent_id, reviewer_agent_id, created_by_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?17, {NOW}, {NOW}, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?18, ?19, ?20)"
             ),
             params![
                 new.project,
@@ -3623,6 +3997,9 @@ impl Db {
                 owner_role,
                 created_by,
                 status,
+                agent_id,
+                reviewer_agent_id,
+                created_by_id,
             ],
         )?;
         let num = tx.last_insert_rowid();
@@ -3993,11 +4370,17 @@ impl Db {
             text.push_str(&format!("\n\nRead the item again with: drtasks show {id}"));
             add_event(&tx, num, "note", editor, Some(&text))?;
             let note_id = tx.last_insert_rowid();
+            let to_id = match task.status.as_str() {
+                "in_progress" => task.holder_id.as_deref(),
+                "reviewing" => task.reviewer_id.as_deref(),
+                "in_review" => task.reviewer_agent_id.as_deref(),
+                _ => task.agent_id.as_deref(),
+            };
             tx.execute(
-                "INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)",
-                params![note_id, num, to],
+                "INSERT INTO task_notes (event_id, task_num, recipient, recipient_id) VALUES (?1, ?2, ?3, ?4)",
+                params![note_id, num, to, to_id],
             )?;
-            told = Some(Told { to, note_id });
+            told = Some(Told { to, to_id: to_id.map(str::to_string), note_id });
         }
         if let Some(name) = editor {
             touch(&tx, name)?;
@@ -4220,12 +4603,14 @@ impl Db {
                 )),
             });
         }
+        let new_agent_id = new_agent.as_deref().map(|n| session_id_for_name(&tx, n)).transpose()?.flatten();
+        let new_reviewer_agent_id = new_reviewer_agent.as_deref().map(|n| session_id_for_name(&tx, n)).transpose()?.flatten();
         tx.execute(
             &format!(
-                "UPDATE tasks SET agent = ?1, priority = ?2, reviewer_role = ?3, \
-                 reviewer_agent = ?4, updated_at = {NOW} WHERE num = ?5"
+                "UPDATE tasks SET agent = ?1, agent_id = ?6, priority = ?2, reviewer_role = ?3, \
+                 reviewer_agent = ?4, reviewer_agent_id = ?7, updated_at = {NOW} WHERE num = ?5"
             ),
-            params![new_agent, new_priority, new_reviewer_role, new_reviewer_agent, num],
+            params![new_agent, new_priority, new_reviewer_role, new_reviewer_agent, num, new_agent_id, new_reviewer_agent_id],
         )?;
         if agent_changed || ragent_changed {
             drop_notes(&tx, num)?; // a note was for the session it was pinned to
@@ -4337,22 +4722,24 @@ impl Db {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session_id = require_session_id(&tx, session)?;
+        let session_name = session_name_for_id(&tx, &session_id)?.unwrap_or_else(|| session.to_string());
         let (project, role): (String, String) = tx
             .query_row(
-                "SELECT project, role FROM sessions WHERE name = ?1",
-                params![session],
+                "SELECT project, role FROM sessions WHERE session_id = ?1 AND retired_at IS NULL",
+                params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| DbError::NotFound(session.to_string()))?;
         tx.execute(
-            &format!("UPDATE sessions SET last_seen = {NOW} WHERE name = ?1"),
-            params![session],
+            &format!("UPDATE sessions SET last_seen = {NOW} WHERE session_id = ?1"),
+            params![session_id],
         )?;
         // a session that reached its usage limit is offered nothing, not even a re-delivery
         let limited: bool = tx.query_row(
-            "SELECT limited_until IS NOT NULL AND limited_until > ?2 FROM sessions WHERE name = ?1",
-            params![session, now],
+            "SELECT limited_until IS NOT NULL AND limited_until > ?2 FROM sessions WHERE session_id = ?1",
+            params![session_id, now],
             |r| r.get(0),
         )?;
         if limited {
@@ -4363,10 +4750,10 @@ impl Db {
         let own: Option<i64> = tx
             .query_row(
                 "SELECT num FROM tasks \
-                 WHERE ((holder = ?1 AND status = 'in_progress') OR (reviewer = ?1 AND status = 'reviewing')) \
+                 WHERE ((holder_id = ?1 AND status = 'in_progress') OR (reviewer_id = ?1 AND status = 'reviewing')) \
                    AND confirmed_at IS NULL \
                  ORDER BY num LIMIT 1",
-                params![session],
+                params![session_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -4378,8 +4765,8 @@ impl Db {
 
         let busy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE \
-                 (holder = ?1 AND status = 'in_progress') OR (reviewer = ?1 AND status = 'reviewing'))",
-            params![session],
+                 (holder_id = ?1 AND status = 'in_progress') OR (reviewer_id = ?1 AND status = 'reviewing'))",
+            params![session_id],
             |r| r.get(0),
         )?;
         if busy {
@@ -4393,20 +4780,20 @@ impl Db {
                 "SELECT num FROM tasks \
                  WHERE status = 'in_review' AND kind IN ('task', 'bug') \
                    AND project = ?1 AND reviewer_role = ?2 \
-                   AND (worker IS NULL OR worker != ?3) \
-                   AND (reviewer_agent IS NULL OR reviewer_agent = ?3) \
+                   AND (worker_id IS NULL OR worker_id != ?3) \
+                   AND ((reviewer_agent IS NULL AND reviewer_agent_id IS NULL) OR reviewer_agent_id = ?3) \
                  ORDER BY priority DESC, num ASC LIMIT 1",
-                params![project, role, session],
+                params![project, role, session_id],
                 |r| r.get(0),
             )
             .optional()?;
         if let Some(num) = review {
             tx.execute(
                 &format!(
-                    "UPDATE tasks SET status = 'reviewing', reviewer = ?1, {CLEAR_HOLD}, \
+                    "UPDATE tasks SET status = 'reviewing', reviewer = ?1, reviewer_id = ?4, {CLEAR_HOLD}, \
                      held_since = ?3, updated_at = {NOW} WHERE num = ?2"
                 ),
-                params![session, num, now],
+                params![session_name, num, now, session_id],
             )?;
             add_event(&tx, num, "review_assigned", Some(session), None)?;
             open_segment(&tx, num, session, "review")?;
@@ -4417,23 +4804,23 @@ impl Db {
 
         let candidates: Vec<(i64, Option<String>)> = {
             let mut stmt = tx.prepare(
-                "SELECT num, return_to FROM tasks \
+                "SELECT num, return_to_id FROM tasks \
                  WHERE status = 'todo' AND project = ?1 AND assignee_role = ?2 \
-                   AND kind IN ('task', 'bug') AND (agent IS NULL OR agent = ?3) \
+                   AND kind IN ('task', 'bug') AND ((agent IS NULL AND agent_id IS NULL) OR agent_id = ?3) \
                    AND NOT EXISTS (SELECT 1 FROM task_deps d \
                                    JOIN tasks dep ON dep.num = d.depends_on_num \
                                    WHERE d.task_num = tasks.num AND dep.status != 'done') \
                  ORDER BY priority DESC, num ASC",
             )?;
             let rows = stmt
-                .query_map(params![project, role, session], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![project, role, session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
         // a rejected item is offered first to the session that implemented it, while that
         // session is waiting; otherwise to any idle session of the role
         let next = candidates.into_iter().find(|(_, return_to)| match return_to {
-            Some(implementer) => implementer == session || !listening.contains(implementer),
+            Some(implementer) => implementer == &session_id || !listening.contains(implementer),
             None => true,
         });
         let Some((num, _)) = next else {
@@ -4442,10 +4829,10 @@ impl Db {
         };
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'in_progress', holder = ?1, worker = ?1, \
-                 return_to = NULL, {CLEAR_HOLD}, held_since = ?3, updated_at = {NOW} WHERE num = ?2"
+                "UPDATE tasks SET status = 'in_progress', holder = ?1, holder_id = ?4, worker = ?1, worker_id = ?4, \
+                 return_to = NULL, return_to_id = NULL, {CLEAR_HOLD}, held_since = ?3, updated_at = {NOW} WHERE num = ?2"
             ),
-            params![session, num, now],
+            params![session_name, num, now, session_id],
         )?;
         add_event(&tx, num, "assigned", Some(session), None)?;
         open_segment(&tx, num, session, "work")?;
@@ -4470,7 +4857,7 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET branch = ?1, folder = ?2, confirmed_at = ?3, \
+                "UPDATE tasks SET branch = ?1, folder = ?2, confirmed_at = ?3, received_at = COALESCE(received_at, ?3), \
                  acked_at = COALESCE(acked_at, ?3), updated_at = {NOW} WHERE num = ?4"
             ),
             params![branch, folder, now, num],
@@ -4504,12 +4891,13 @@ impl Db {
         if task.status == "cancelled" {
             return Err(cancelled_error(&task));
         }
+        let session_id = require_session_id(&tx, session)?;
         let holder = match task.status.as_str() {
-            "in_progress" => task.holder.as_deref(),
-            "reviewing" => task.reviewer.as_deref(),
+            "in_progress" => task.holder_id.as_deref(),
+            "reviewing" => task.reviewer_id.as_deref(),
             _ => None,
         };
-        if holder != Some(session) {
+        if holder != Some(session_id.as_str()) {
             if let Some(e) = taken_back_error(&tx, &task, session)? {
                 return Err(e);
             }
@@ -4520,10 +4908,19 @@ impl Db {
         }
         let num = parse_num(id).expect("validated by load_task");
         add_event(&tx, num, "progress", Some(session), Some(note))?;
-        tx.execute(
-            "UPDATE tasks SET acked_at = COALESCE(acked_at, ?1) WHERE num = ?2",
-            params![now, num],
-        )?;
+        // Bridge keepalive progress is a transport acknowledgement, not proof that the agent
+        // read the queued delivery. Its prefix is deliberately stable and not user-authored.
+        if !note.starts_with("queued in the Codex thread ") {
+            tx.execute(
+                "UPDATE tasks SET received_at = COALESCE(received_at, ?1), acked_at = COALESCE(acked_at, ?1) WHERE num = ?2",
+                params![now, num],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE tasks SET acked_at = COALESCE(acked_at, ?1) WHERE num = ?2",
+                params![now, num],
+            )?;
+        }
         touch(&tx, session)?;
         touch_agent(&tx, session, &now)?;
         let task = load_task(&tx, id)?;
@@ -4556,7 +4953,7 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'in_review', holder = NULL, {CLEAR_HOLD}, blocked = ?2, \
+                "UPDATE tasks SET status = 'in_review', holder = NULL, holder_id = NULL, {CLEAR_HOLD}, blocked = ?2, \
                  updated_at = {NOW} WHERE num = ?1"
             ),
             params![num, blocked as i64],
@@ -4633,7 +5030,7 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'todo', holder = NULL, {CLEAR_HOLD}, \
+                "UPDATE tasks SET status = 'todo', holder = NULL, holder_id = NULL, {CLEAR_HOLD}, \
                  updated_at = {NOW} WHERE num = ?1"
             ),
             params![num],
@@ -4653,9 +5050,10 @@ impl Db {
     /// is cleared. An unknown session is `NotFound`.
     pub fn deregister(&mut self, name: &str, session_key: Option<&str>) -> Result<Deregistered> {
         self.check_session_key(name, session_key)?;
+        let session_id = require_session_id(&self.conn, name)?;
         let (role, project, thread): (String, String, Option<String>) = self.conn.query_row(
-            "SELECT role, project, codex_thread FROM sessions WHERE name = ?1",
-            params![name],
+            "SELECT role, project, codex_thread FROM sessions WHERE session_id = ?1",
+            params![session_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let mut out = Deregistered { role, project, codex_thread: thread.clone(), ..Deregistered::default() };
@@ -4674,8 +5072,8 @@ impl Db {
         }
         if thread.is_some() {
             self.conn.execute(
-                "UPDATE sessions SET codex_thread = NULL, codex_seen_at = NULL WHERE name = ?1",
-                params![name],
+                "UPDATE sessions SET codex_thread = NULL, codex_seen_at = NULL WHERE session_id = ?1",
+                params![session_id],
             )?;
         }
         Ok(out)
@@ -4695,9 +5093,9 @@ impl Db {
     /// Check who may decide a review. Without a session (the architect's override) any item that
     /// is in review is fine. With a session, only the reviewer that holds the item (it is
     /// `reviewing`) may decide; everything else is a `Conflict`.
-    fn check_decider(task: &Task, session: Option<&str>, action: &str) -> Result<()> {
+    fn check_decider(task: &Task, session_id: Option<&str>, action: &str) -> Result<()> {
         let in_review_stage = matches!(task.status.as_str(), "in_review" | "reviewing");
-        let Some(name) = session else {
+        let Some(session_id) = session_id else {
             return if in_review_stage { Ok(()) } else { Err(wrong_state(task, action)) };
         };
         let id = &task.id;
@@ -4706,13 +5104,13 @@ impl Db {
                 "{id} has no reviewer role; the architect decides it without --name"
             )));
         }
-        match (task.status.as_str(), task.reviewer.as_deref()) {
-            ("reviewing", Some(r)) if r == name => Ok(()),
-            ("reviewing", Some(other)) => Err(DbError::Conflict(format!(
-                "{id} is under review by {other}, not {name}"
+        match (task.status.as_str(), task.reviewer_id.as_deref()) {
+            ("reviewing", Some(r)) if r == session_id => Ok(()),
+            ("reviewing", Some(_)) => Err(DbError::Conflict(format!(
+                "{id} is under review by {}, not this session", task.reviewer.as_deref().unwrap_or("another session")
             ))),
             _ => Err(DbError::Conflict(format!(
-                "{id} is {}; {name} does not hold its review",
+                "{id} is {}; this session does not hold its review",
                 task.status
             ))),
         }
@@ -4769,8 +5167,8 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'todo', holder = NULL, reviewer = NULL, \
-                 review_branch = NULL, review_folder = NULL, return_to = worker, blocked = 0, {CLEAR_HOLD}, \
+                "UPDATE tasks SET status = 'todo', holder = NULL, holder_id = NULL, reviewer = NULL, reviewer_id = NULL, \
+                 review_branch = NULL, review_folder = NULL, return_to = worker, return_to_id = worker_id, blocked = 0, {CLEAR_HOLD}, \
                  updated_at = {NOW} WHERE num = ?1"
             ),
             params![num],
@@ -4801,7 +5199,8 @@ impl Db {
         if task.status == "cancelled" {
             return Err(cancelled_error(&task));
         }
-        if task.reviewer.as_deref() != Some(session) {
+        let session_id = require_session_id(&tx, session)?;
+        if task.reviewer_id.as_deref() != Some(session_id.as_str()) {
             if let Some(e) = taken_back_error(&tx, &task, session)? {
                 return Err(e);
             }
@@ -4815,7 +5214,7 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET review_branch = ?1, review_folder = ?2, confirmed_at = ?3, \
+                "UPDATE tasks SET review_branch = ?1, review_folder = ?2, confirmed_at = ?3, received_at = COALESCE(received_at, ?3), \
                  acked_at = COALESCE(acked_at, ?3), updated_at = {NOW} WHERE num = ?4"
             ),
             params![branch, folder, now, num],
@@ -4845,7 +5244,8 @@ impl Db {
         if task.status == "cancelled" {
             return Err(cancelled_error(&task));
         }
-        if task.reviewer.as_deref() != Some(session) || task.status != "reviewing" {
+        let session_id = require_session_id(&tx, session)?;
+        if task.reviewer_id.as_deref() != Some(session_id.as_str()) || task.status != "reviewing" {
             return Err(DbError::Conflict(format!(
                 "{id} is not under review by {session}; nothing to release"
             )));
@@ -4853,7 +5253,7 @@ impl Db {
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!(
-                "UPDATE tasks SET status = 'in_review', reviewer = NULL, review_branch = NULL, \
+                "UPDATE tasks SET status = 'in_review', reviewer = NULL, reviewer_id = NULL, review_branch = NULL, \
                  review_folder = NULL, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"
             ),
             params![num],
@@ -4889,15 +5289,15 @@ impl Db {
                 with_article(&task.kind)
             )));
         }
-        let to = match task.status.as_str() {
+        let (to, to_id) = match task.status.as_str() {
             "done" => {
                 return Err(DbError::Conflict(format!("{id} is done; nobody works on it any more")))
             }
             "cancelled" => return Err(cancelled_error(&task)),
-            "in_progress" => task.holder.clone(),
-            "reviewing" => task.reviewer.clone(),
-            "in_review" => task.reviewer_agent.clone(),
-            _ => task.agent.clone(), // todo, blocked
+            "in_progress" => (task.holder.clone(), task.holder_id.clone()),
+            "reviewing" => (task.reviewer.clone(), task.reviewer_id.clone()),
+            "in_review" => (task.reviewer_agent.clone(), task.reviewer_agent_id.clone()),
+            _ => (task.agent.clone(), task.agent_id.clone()), // todo, blocked
         };
         let Some(to) = to else {
             return Err(DbError::Conflict(format!(
@@ -4912,8 +5312,8 @@ impl Db {
         add_event(&tx, num, "note", sender, Some(text))?;
         let note_id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO task_notes (event_id, task_num, recipient) VALUES (?1, ?2, ?3)",
-            params![note_id, num, to],
+            "INSERT INTO task_notes (event_id, task_num, recipient, recipient_id) VALUES (?1, ?2, ?3, ?4)",
+            params![note_id, num, to, to_id],
         )?;
         if let Some(name) = sender {
             touch(&tx, name)?;
@@ -4921,15 +5321,16 @@ impl Db {
         }
         let task = load_task(&tx, id)?;
         tx.commit()?;
-        Ok(NoteSent { task, to, note_id })
+        Ok(NoteSent { task, to, to_id, note_id })
     }
 
     /// Whether `session` has a note that was neither delivered nor dropped.
     pub fn has_notes(&self, session: &str) -> Result<bool> {
+        let session_id = require_session_id(&self.conn, session)?;
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_notes \
-                           WHERE recipient = ?1 AND delivered_at IS NULL AND dropped_at IS NULL)",
-            params![session],
+                           WHERE recipient_id = ?1 AND delivered_at IS NULL AND dropped_at IS NULL)",
+            params![session_id],
             |r| r.get(0),
         )?)
     }
@@ -4947,7 +5348,12 @@ impl Db {
     }
 
     fn take_notes_matching(&mut self, session: &str, include_attention_digests: bool) -> Result<Vec<PendingNote>> {
-        if !self.has_notes(session)? {
+        let session_id = require_session_id(&self.conn, session)?;
+        let has_notes: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_notes WHERE recipient_id = ?1 AND delivered_at IS NULL AND dropped_at IS NULL)",
+            params![session_id], |r| r.get(0),
+        )?;
+        if !has_notes {
             return Ok(Vec::new());
         }
         let tx = self
@@ -4964,11 +5370,11 @@ impl Db {
             let mut stmt = tx.prepare(&format!(
                 "SELECT n.event_id, n.task_num, e.session, e.text, e.at \
                  FROM task_notes n JOIN task_events e ON e.id = n.event_id \
-                 WHERE n.recipient = ?1 AND n.delivered_at IS NULL AND n.dropped_at IS NULL \
+                 WHERE n.recipient_id = ?1 AND n.delivered_at IS NULL AND n.dropped_at IS NULL \
                  {digest_filter} ORDER BY n.event_id"
             ))?;
             let rows = stmt
-                .query_map(params![session], |r| {
+                .query_map(params![session_id], |r| {
                     Ok(PendingNote {
                         id: r.get(0)?,
                         task: format!("T-{}", r.get::<_, i64>(1)?),
@@ -5046,8 +5452,8 @@ impl Db {
         for n in &targets {
             tx.execute(
                 &format!(
-                    "UPDATE tasks SET status = 'cancelled', holder = NULL, reviewer = NULL, \
-                     review_branch = NULL, review_folder = NULL, return_to = NULL, {CLEAR_HOLD}, \
+                    "UPDATE tasks SET status = 'cancelled', holder = NULL, holder_id = NULL, reviewer = NULL, reviewer_id = NULL, \
+                     review_branch = NULL, review_folder = NULL, return_to = NULL, return_to_id = NULL, {CLEAR_HOLD}, \
                      updated_at = {NOW} WHERE num = ?1"
                 ),
                 params![n],
@@ -5096,14 +5502,15 @@ impl Db {
     /// computed one for containers); every returned item has its tags and rollup.
     pub fn list_tasks_query(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
         let wanted = normalize_tags(filter.tags)?;
+        let agent_id = filter.agent.as_deref().map(|name| session_id_for_name(&self.conn, name)).transpose()?.flatten();
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TASK_COLS} FROM tasks \
              WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR kind = ?2) \
-               AND (?3 IS NULL OR agent = ?3) \
+               AND (?3 IS NULL OR agent_id = ?3) \
              ORDER BY num"
         ))?;
         let mut tasks = stmt
-            .query_map(params![filter.project, filter.kind, filter.agent], task_from_row)?
+            .query_map(params![filter.project, filter.kind, agent_id], task_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let rollups = rollups(&self.conn)?;
         let mut tag_map = all_tags(&self.conn)?;
@@ -5156,7 +5563,7 @@ impl Db {
         let [task] = one;
         let num = parse_num(id).expect("validated by load_task");
         let mut stmt = self.conn.prepare(
-            "SELECT e.at, e.kind, e.session, e.text, n.recipient, n.delivered_at, \
+            "SELECT e.at, e.kind, e.session, e.text, n.recipient, n.delivered_at, e.session_id, n.recipient_id, \
                     CASE WHEN n.event_id IS NULL THEN NULL \
                          WHEN n.dropped_at IS NOT NULL THEN 'dropped' \
                          WHEN n.delivered_at IS NOT NULL THEN 'delivered' \
@@ -5173,7 +5580,9 @@ impl Db {
                     text: r.get(3)?,
                     to: r.get(4)?,
                     delivered_at: r.get(5)?,
-                    delivery: r.get(6)?,
+                    delivery: r.get(8)?,
+                    session_id: r.get(6)?,
+                    to_id: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5194,9 +5603,10 @@ impl Db {
     /// heartbeat timeout passes without another one. A session without a Codex thread is refused.
     pub fn codex_heartbeat(&mut self, name: &str, session_key: Option<&str>) -> Result<Session> {
         self.check_session_key(name, session_key)?;
+        let session_id = require_session_id(&self.conn, name)?;
         let thread: Option<String> = self.conn.query_row(
-            "SELECT codex_thread FROM sessions WHERE name = ?1",
-            params![name],
+            "SELECT codex_thread FROM sessions WHERE session_id = ?1",
+            params![session_id],
             |r| r.get(0),
         )?;
         if thread.is_none() {
@@ -5206,8 +5616,8 @@ impl Db {
         }
         let now = self.now()?;
         self.conn.execute(
-            "UPDATE sessions SET codex_seen_at = ?1 WHERE name = ?2",
-            params![now, name],
+            "UPDATE sessions SET codex_seen_at = ?1 WHERE session_id = ?2",
+            params![now, session_id],
         )?;
         let mut session = session_by_name(&self.conn, name)?;
         session.codex_reachable = true;
@@ -5218,7 +5628,7 @@ impl Db {
     /// first. Read-only; the dashboard's activity list.
     pub fn recent_events(&self, project: Option<&str>, limit: i64) -> Result<Vec<RecentEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT t.num, e.at, e.kind, e.session, e.text FROM task_events e \
+            "SELECT t.num, e.at, e.kind, e.session, e.text, e.session_id FROM task_events e \
              JOIN tasks t ON t.num = e.task_num \
              WHERE (?1 IS NULL OR t.project = ?1) \
              ORDER BY e.id DESC LIMIT ?2",
@@ -5231,6 +5641,7 @@ impl Db {
                     kind: r.get(2)?,
                     session: r.get(3)?,
                     text: r.get(4)?,
+                    session_id: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5250,11 +5661,19 @@ impl Db {
                     model, model_updated_at, effort, effort_updated_at, \
                     model_updated_at IS NOT NULL AND model_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3), \
                     effort_updated_at IS NOT NULL AND effort_updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, ?3), \
-                    accounts.label, accounts.provider \
-             FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id ORDER BY sessions.rowid",
+                    accounts.label, accounts.provider, sessions.session_id, sessions.retired_at IS NOT NULL, sessions.derived_from \
+             FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.retired_at IS NULL ORDER BY sessions.rowid",
         )?;
         let rows = stmt.query_map(params![now, window, stale_before], session_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn session_by_name(&self, name: &str) -> Result<Session> {
+        session_by_name(&self.conn, name)
+    }
+
+    pub fn session_by_id(&self, id: &str) -> Result<Session> {
+        session_by_id(&self.conn, id)
     }
 
     /// `sessions set`: change the model and/or the effort of a session, each with the time it was set.
@@ -5264,6 +5683,7 @@ impl Db {
         if model.is_none() && effort.is_none() {
             return Err(DbError::Invalid("nothing to set: give --effort <level> or --model <name>".into()));
         }
+        let session_id = require_session_id(&self.conn, name)?;
         let model = model.map(|m| normalize_value("the model", m)).transpose()?;
         let effort = effort.map(|e| normalize_value("the effort", e)).transpose()?;
         let now = self.now()?;
@@ -5273,8 +5693,8 @@ impl Db {
                  model_updated_at = CASE WHEN ?1 IS NULL THEN model_updated_at ELSE ?3 END, \
                  effort = COALESCE(?2, effort), \
                  effort_updated_at = CASE WHEN ?2 IS NULL THEN effort_updated_at ELSE ?3 END \
-             WHERE name = ?4",
-            params![model, effort, now, name],
+             WHERE session_id = ?4",
+            params![model, effort, now, session_id],
         )?;
         session_by_name(&self.conn, name)
     }
@@ -5361,8 +5781,10 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT sessions.name, accounts.label FROM sessions LEFT JOIN accounts ON accounts.id = sessions.account_id \
-                 WHERE sessions.session_key = ?1",
+                "SELECT sessions.name, accounts.label FROM session_natives \
+                 JOIN sessions ON sessions.session_id = session_natives.session_id \
+                 LEFT JOIN accounts ON accounts.id = sessions.account_id \
+                 WHERE session_natives.native_id = ?1 AND session_natives.provider = 'claude'",
                 params![session_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -5373,9 +5795,10 @@ impl Db {
     /// the one it was registered with when a key is kept (see `check_session_key`).
     pub fn set_account(&mut self, name: &str, label: &str, provider: Option<&str>, session_key: Option<&str>) -> Result<Session> {
         self.check_session_key(name, session_key)?;
+        let session_id = require_session_id(&self.conn, name)?;
         let label = normalize_label(label)?;
         let account = ensure_account(&self.conn, &label, provider)?;
-        self.conn.execute("UPDATE sessions SET account_id = ?1 WHERE name = ?2", params![account, name])?;
+        self.conn.execute("UPDATE sessions SET account_id = ?1 WHERE session_id = ?2", params![account, session_id])?;
         session_by_name(&self.conn, name)
     }
 
@@ -5511,6 +5934,21 @@ mod tests {
             .join(format!("drtasks-test-{tag}-{}-{nanos}.db", std::process::id()))
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn a_duplicate_legacy_native_id_authenticates_only_its_primary_session() {
+        let mut db = Db::open(":memory:").unwrap();
+        let first = db.register_with(Some("dev-1"), "p1", "dev", &RegisterOptions {
+            session_key: Some("duplicate-key".into()), ..Default::default()
+        }).unwrap();
+        let second = db.register(Some("dev-2"), "p1", "dev").unwrap();
+        // Model a legacy duplicate: the second row retained the key, but migration mapped
+        // the unique native id to the first row and recorded the second as an alias.
+        db.conn.execute("UPDATE sessions SET session_key = 'duplicate-key' WHERE session_id = ?1", [&second.id]).unwrap();
+        db.conn.execute("INSERT INTO session_native_aliases(native_id, provider, session_id) VALUES ('duplicate-key','claude',?1)", [&second.id]).unwrap();
+        assert!(db.check_session_key(&first.name, Some("duplicate-key")).is_ok());
+        assert!(matches!(db.check_session_key(&second.name, Some("duplicate-key")), Err(DbError::Conflict(_))));
     }
 
     #[test]
@@ -5822,6 +6260,36 @@ mod tests {
         assert_eq!(db.list_sessions().unwrap().len(), 1);
     }
 
+    #[test]
+    fn holder_progress_records_delivery_receipt_but_transport_keepalive_does_not() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let task = db.create_task(nt("p1", "delivery", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap().unwrap();
+        let keepalive = db.progress(&task.id, "dev-1", "queued in the Codex thread dev-1, waiting for it to start").unwrap();
+        assert_eq!(keepalive.received_at, None);
+        let received = db.progress(&task.id, "dev-1", "received").unwrap();
+        assert!(received.received_at.is_some());
+        assert!(!received.confirmed, "receipt does not stand in for the person's folder/branch confirmation");
+    }
+
+    #[test]
+    fn schema_23_migration_adds_receipt_without_losing_existing_task_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, sql) in MIGRATIONS[..23].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO tasks(project,title,description,acceptance,assignee_role,status,created_at,updated_at) VALUES ('p1','legacy','d','a','dev','in_progress','2026-11-22T00:00:00Z','2026-11-22T00:00:00Z')",
+            [],
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        let (title, receipt): (String, Option<String>) = conn.query_row("SELECT title, received_at FROM tasks WHERE num=1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(title, "legacy");
+        assert_eq!(receipt, None, "the old schema cannot claim an agent receipt it never recorded");
+    }
+
     /// A database written by schema version 19 (before the accounts) keeps its sessions and gets the
     /// account tables and the column, through migration 20, with no data lost.
     #[test]
@@ -5850,6 +6318,27 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'account_id'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(account_col, 1, "the session has its account column, unset");
+    }
+
+    #[test]
+    fn identity_migration_backfills_ids_and_preserves_duplicate_native_keys_as_aliases() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (index, sql) in MIGRATIONS[..21].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (index + 1) as i64).unwrap();
+        }
+        conn.execute_batch("INSERT INTO sessions(name, project, role, last_seen, session_key) VALUES
+            ('dev-a','p','dev','2026-01-01T00:00:00Z','duplicate'),
+            ('dev-b','p','dev','2026-01-01T00:00:00Z','duplicate');").unwrap();
+        migrate(&mut conn).unwrap();
+        let ids: Vec<String> = conn.prepare("SELECT session_id FROM sessions ORDER BY rowid").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let primary: String = conn.query_row("SELECT session_id FROM session_natives WHERE native_id='duplicate'", [], |r| r.get(0)).unwrap();
+        assert_eq!(primary, ids[0], "the first old owner remains the primary mapping");
+        let alias: String = conn.query_row("SELECT session_id FROM session_native_aliases WHERE native_id='duplicate'", [], |r| r.get(0)).unwrap();
+        assert_eq!(alias, ids[1], "the duplicate identity is preserved as an alias");
     }
 
     #[test]

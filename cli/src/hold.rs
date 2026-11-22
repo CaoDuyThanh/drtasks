@@ -4,7 +4,7 @@
 //! keeps the hold open for it, and delivers what the hold returns through the same queue path as the work.
 
 use crate::bridge::{Arrival, Work};
-use crate::codex::ThreadView;
+use crate::codex_activity::Activity;
 use serde_json::Value;
 
 /// What one answer of the server's `hold` says.
@@ -35,10 +35,16 @@ pub fn hold_answer(v: &Value) -> HoldAnswer {
     }
 }
 
-/// A ping is answered with a progress note only when the thread shows life: a turn runs now, or one
-/// finished within `window` seconds (read-only). Otherwise the item is allowed to stall, as it should.
-pub fn answer_ping(view: &ThreadView, now: f64, window: f64) -> bool {
-    view.busy || view.last_turn_end.is_some_and(|end| now - end <= window)
+/// A running thread gets a bridge-side response; an idle one gets a queued nudge.
+pub fn ping_step(activity: Activity) -> PingStep {
+    match activity { Activity::Running => PingStep::Progress, Activity::Idle => PingStep::Nudge, Activity::Unknown => PingStep::Wait }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingStep { Progress, Nudge, Wait }
+
+pub fn ping_nudge(task: &str, name: &str) -> String {
+    format!("First action: reply with `drtasks_progress` for {task}, `name: {name}`, and note `still working on it`. If you already answered this ping, ignore this nudge.")
 }
 
 /// The message queued to the agent when its item was cancelled or is no longer its to hold; `None` for the
@@ -52,10 +58,7 @@ pub fn ended_text(task: &str, why: &str) -> Option<String> {
 }
 
 /// The progress note the bridge sends for a ping when the thread shows life.
-pub const PING_NOTE: &str = "still working on it (answer to a ping: the Codex thread shows a turn running or recently finished)";
-
-/// How long after a turn ended the thread still counts as alive for a ping: the server's ping interval.
-pub const PING_WINDOW_SECS: f64 = 3600.0;
+pub const PING_NOTE: &str = "still working on it (answer to a ping: a Codex turn is running)";
 
 /// The hold of one item for one agent: the agent, the item it holds and its Codex thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,21 +68,20 @@ pub struct Watch {
     pub thread: String,
 }
 
-/// What the hold loop talks to: the server's hold, the thread view, the progress notes, and the clock.
+/// What the hold loop talks to: the server's hold, the bounded activity signal, the progress notes, and the clock.
 pub struct HoldIo<'a> {
     /// `GET /api/hold` for (agent, item): the answer, which may take as long as the server allows.
     pub hold: &'a mut dyn FnMut(&str, &str) -> Result<Value, String>,
-    /// The read-only view of a thread.
-    pub view: &'a mut dyn FnMut(&str) -> Result<ThreadView, String>,
+    /// The bounded activity signal from the thread rollout tail.
+    pub activity: &'a mut dyn FnMut(&str) -> Result<Activity, String>,
     /// A progress note of the agent on the item.
     pub progress: &'a mut dyn FnMut(&str, &str, &str) -> Result<(), String>,
-    pub now: &'a dyn Fn() -> f64,
 }
 
 /// The hold of one item for one agent (T-97), until the item is over for the agent, the watch is stopped, or the
 /// server refuses the hold. Notes and the end message go out as work (each its own message, acknowledged by its
-/// marker only); a ping is answered only when the thread shows life. `Err` is a failed call: the caller starts
-/// the hold again on its next pass, so nothing is lost.
+/// marker only); a running ping gets a bridge-side progress call, and an idle ping gets a queued nudge. `Err`
+/// is a failed call: the caller starts the hold again on its next pass, so nothing is lost.
 pub fn hold_loop(w: &Watch, stop: &std::sync::atomic::AtomicBool, tx: &std::sync::mpsc::Sender<Arrival>, io: &mut HoldIo) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     while !stop.load(Ordering::Relaxed) {
@@ -95,11 +97,12 @@ pub fn hold_loop(w: &Watch, stop: &std::sync::atomic::AtomicBool, tx: &std::sync
                 let _ = tx.send(Arrival::Work(w.name.clone(), works));
             }
             HoldAnswer::Ping => {
-                let now = (io.now)();
-                if let Ok(view) = (io.view)(&w.thread) {
-                    if answer_ping(&view, now, PING_WINDOW_SECS) {
-                        (io.progress)(&w.name, &w.task, PING_NOTE)?;
+                match (io.activity)(&w.thread) {
+                    Ok(activity) if ping_step(activity) == PingStep::Progress => (io.progress)(&w.name, &w.task, PING_NOTE)?,
+                    Ok(activity) if ping_step(activity) == PingStep::Nudge => {
+                        let _ = tx.send(Arrival::Work(w.name.clone(), vec![Work { task: w.task.clone(), ack: false, text: ping_nudge(&w.task, &w.name) }]));
                     }
+                    Ok(_) | Err(_) => {}
                 }
             }
             HoldAnswer::Ended(why) if why == "timeout" => {}
@@ -182,23 +185,24 @@ pub fn spawn_hold(
     tx: std::sync::mpsc::Sender<Arrival>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    socket: std::path::PathBuf,
 ) {
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
             let cfg = crate::config::load()?;
             let client = crate::client::Client::new(&cfg, crate::config::wait_http_timeout());
-            let mut link = crate::codex::AppServerLink::new(socket);
+            let home = crate::codex_usage::codex_home_from(
+                std::env::var("CODEX_HOME").ok().as_deref(),
+                std::env::var("HOME").ok().as_deref(),
+            ).ok_or_else(|| "CODEX_HOME and HOME are unset".to_string())?;
+            let mut activity = move |thread: &str| crate::codex_activity::read_activity(thread, &home);
             let mut hold = |name: &str, task: &str| client.hold(name, task, None, None).map_err(|e| e.to_string());
-            let mut view = |thread: &str| link.read_view(thread);
             let mut progress = |name: &str, task: &str, note: &str| {
                 client
                     .post(&format!("/api/tasks/{task}/progress"), serde_json::json!({"name": name, "note": note}))
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             };
-            let now = || crate::bridge::now_secs();
-            let mut io = HoldIo { hold: &mut hold, view: &mut view, progress: &mut progress, now: &now };
+            let mut io = HoldIo { hold: &mut hold, activity: &mut activity, progress: &mut progress };
             hold_loop(&w, &stop, &tx, &mut io)
         })();
         if let Err(e) = result {
@@ -228,17 +232,11 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_is_answered_only_while_the_thread_shows_life() {
-        let window = 3600.0;
-        let now = 10_000.0;
-        // a turn runs now: alive
-        assert!(answer_ping(&ThreadView { busy: true, user_messages: vec![], last_turn_end: None }, now, window));
-        // a turn finished within the window: alive
-        assert!(answer_ping(&ThreadView { busy: false, user_messages: vec![], last_turn_end: Some(now - 3000.0) }, now, window));
-        // the last turn finished before the window: not alive, so the item may stall
-        assert!(!answer_ping(&ThreadView { busy: false, user_messages: vec![], last_turn_end: Some(now - 3601.0) }, now, window));
-        // no turn at all: not alive
-        assert!(!answer_ping(&ThreadView::default(), now, window));
+    fn ping_decision_distinguishes_running_idle_and_unknown() {
+        assert_eq!(ping_step(Activity::Running), PingStep::Progress);
+        assert_eq!(ping_step(Activity::Idle), PingStep::Nudge);
+        assert_eq!(ping_step(Activity::Unknown), PingStep::Wait);
+        assert!(ping_nudge("T-1", "codex-1").contains("drtasks_progress"));
     }
 
     use crate::bridge::Arrival;
@@ -250,8 +248,8 @@ mod tests {
         Watch { name: "codex-1".into(), task: "T-1".into(), thread: "th-1".into() }
     }
 
-    /// A hold that answers from a script, one answer per call; a view and a clock that the test sets.
-    fn run_loop(answers: Vec<Result<Value, String>>, view: ThreadView, now: f64) -> (Result<(), String>, Vec<Arrival>, Vec<(String, String, String)>, usize) {
+    /// A hold that answers from a script, one answer per call; an activity signal and a clock the test sets.
+    fn run_loop(answers: Vec<Result<Value, String>>, activity: Activity) -> (Result<(), String>, Vec<Arrival>, Vec<(String, String, String)>, usize) {
         let script = RefCell::new(answers.into_iter());
         let calls = Cell::new(0usize);
         let progress = RefCell::new(Vec::new());
@@ -261,13 +259,12 @@ mod tests {
             calls.set(calls.get() + 1);
             script.borrow_mut().next().unwrap_or(Ok(json!({"ended": "completed"})))
         };
-        let mut view_fn = |_: &str| -> Result<ThreadView, String> { Ok(view.clone()) };
+        let mut activity_fn = |_: &str| -> Result<Activity, String> { Ok(activity) };
         let mut progress_fn = |name: &str, task: &str, note: &str| -> Result<(), String> {
             progress.borrow_mut().push((name.to_string(), task.to_string(), note.to_string()));
             Ok(())
         };
-        let clock = move || now;
-        let mut io = HoldIo { hold: &mut hold, view: &mut view_fn, progress: &mut progress_fn, now: &clock };
+        let mut io = HoldIo { hold: &mut hold, activity: &mut activity_fn, progress: &mut progress_fn };
         let result = hold_loop(&watch(), &stop, &tx, &mut io);
         drop(io);
         let arrivals: Vec<Arrival> = rx.try_iter().collect();
@@ -275,12 +272,12 @@ mod tests {
     }
 
     #[test]
-    fn the_notes_of_a_hold_are_queued_as_work_that_the_marker_acknowledges_and_the_cancel_is_told_once() {
+    fn the_notes_of_a_hold_are_queued_as_work_and_the_cancel_is_told_once() {
         let answers = vec![
             Ok(json!({"notes": [{"task": "T-1", "text": "a note"}, {"task": "T-1", "text": "another"}], "task": "T-1"})),
             Ok(json!({"ended": "cancelled", "task": "T-1"})),
         ];
-        let (result, arrivals, _, calls) = run_loop(answers, ThreadView::default(), 0.0);
+        let (result, arrivals, _, calls) = run_loop(answers, Activity::Unknown);
         assert_eq!(result, Ok(()));
         assert_eq!(calls, 2, "the hold is opened again after the notes, and stops at the cancel");
         let Arrival::Work(name, works) = &arrivals[0] else { panic!("{arrivals:?}") };
@@ -292,28 +289,30 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_is_answered_with_a_progress_note_only_while_the_thread_shows_life() {
-        let alive = ThreadView { busy: true, user_messages: vec![], last_turn_end: None };
-        let (_, _, progress, _) = run_loop(vec![Ok(json!({"ping": true, "task": "T-1"})), Ok(json!({"ended": "completed"}))], alive, 1000.0);
+    fn running_ping_gets_progress_and_idle_ping_queues_one_nudge() {
+        let (_, _, progress, _) = run_loop(vec![Ok(json!({"ping": true, "task": "T-1"})), Ok(json!({"ended": "completed"}))], Activity::Running);
         assert_eq!(progress, vec![("codex-1".to_string(), "T-1".to_string(), PING_NOTE.to_string())]);
 
-        let quiet = ThreadView { busy: false, user_messages: vec![], last_turn_end: Some(0.0) };
-        let (_, _, progress, _) = run_loop(vec![Ok(json!({"ping": true, "task": "T-1"})), Ok(json!({"ended": "completed"}))], quiet, 1000.0 + PING_WINDOW_SECS * 2.0);
-        assert!(progress.is_empty(), "no evidence of life: the item may stall");
+        let (_, arrivals, progress, _) = run_loop(vec![Ok(json!({"ping": true, "task": "T-1"})), Ok(json!({"ended": "completed"}))], Activity::Idle);
+        assert!(progress.is_empty());
+        assert_eq!(arrivals.len(), 1, "the consumed ping queues one nudge");
+        let Arrival::Work(_, works) = &arrivals[0] else { panic!("{arrivals:?}") };
+        assert_eq!(works.len(), 1);
+        assert!(works[0].text.contains("drtasks_progress"));
     }
 
     #[test]
     fn a_taken_back_pick_ends_the_hold_quietly_and_a_failed_call_is_an_error_for_the_next_pass() {
-        let (result, arrivals, _, _) = run_loop(vec![Err("T-1 was taken back: it was not acknowledged".into())], ThreadView::default(), 0.0);
+        let (result, arrivals, _, _) = run_loop(vec![Err("T-1 was taken back: it was not acknowledged".into())], Activity::Unknown);
         assert_eq!(result, Ok(()));
         assert!(arrivals.is_empty());
-        let (result, _, _, _) = run_loop(vec![Err("the server is down".into())], ThreadView::default(), 0.0);
+        let (result, _, _, _) = run_loop(vec![Err("the server is down".into())], Activity::Unknown);
         assert_eq!(result, Err("the server is down".to_string()));
     }
 
     #[test]
     fn a_timeout_opens_the_hold_again_and_a_completed_item_ends_it_without_a_message() {
-        let (result, arrivals, _, calls) = run_loop(vec![Ok(json!({"ended": "timeout"})), Ok(json!({"ended": "completed"}))], ThreadView::default(), 0.0);
+        let (result, arrivals, _, calls) = run_loop(vec![Ok(json!({"ended": "timeout"})), Ok(json!({"ended": "completed"}))], Activity::Unknown);
         assert_eq!(result, Ok(()));
         assert_eq!(calls, 2);
         assert!(arrivals.is_empty(), "completing is the agent's own doing: nothing is queued");

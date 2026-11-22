@@ -187,10 +187,11 @@ describe("Kanban cards", () => {
     it("mark a working item that the person has not confirmed, calmly, and no other card", async () => {
       await board();
       const marker = within(card("T-14")).getByTestId("unconfirmed");
-      expect(marker).toHaveTextContent("Waiting for your confirmation");
+      expect(marker).toHaveTextContent("Queued in the thread, not received yet");
       expect(marker.querySelector("svg")).toHaveAttribute("aria-hidden", "true"); // icon and text
-      expect(screen.getAllByTestId("unconfirmed")).toHaveLength(1);
-      expect(within(card("T-5")).queryByTestId("unconfirmed")).not.toBeInTheDocument();
+      // Three in-progress items plus the stalled held item all show delivery state.
+      expect(screen.getAllByTestId("unconfirmed")).toHaveLength(4);
+      expect(within(card("T-5")).getByTestId("unconfirmed")).toHaveTextContent("Started");
     });
 
     it("show the latest progress note as one line with its age", async () => {

@@ -72,7 +72,7 @@ impl Debounce {
 pub struct LiveSessions {
     waiting: Mutex<HashMap<String, usize>>,
     holding: Mutex<HashMap<String, usize>>,
-    /// Pings handed to an open `hold` and not yet taken by it: (session, task).
+    /// Pings handed to an open `hold` and not yet taken by it: (session ID, task).
     pings: Mutex<HashSet<(String, String)>>,
     /// Told (debounced) whenever a connection opens or closes: the UI change stream.
     listener: Mutex<Option<Arc<Debounce>>>,
@@ -90,7 +90,7 @@ enum Kind {
 /// Keeps one open connection of a session counted. Dropping it ends the count.
 pub struct ConnectionGuard {
     live: Arc<LiveSessions>,
-    name: String,
+    session_id: String,
     kind: Kind,
 }
 
@@ -99,23 +99,23 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl LiveSessions {
-    fn open(self: &Arc<Self>, name: &str, kind: Kind) -> ConnectionGuard {
+    fn open(self: &Arc<Self>, session_id: &str, kind: Kind) -> ConnectionGuard {
         let map = match kind {
             Kind::Wait => &self.waiting,
             Kind::Hold => &self.holding,
         };
         let mut counts = lock(map);
-        *counts.entry(name.to_string()).or_insert(0) += 1;
+        *counts.entry(session_id.to_string()).or_insert(0) += 1;
         if matches!(kind, Kind::Hold) {
             // a new hold starts clean: a ping that an earlier hold never took is not delivered to it
             // (the counts lock is still held, so a ping delivered from now on is kept)
-            lock(&self.pings).retain(|(n, _)| n != name);
+            lock(&self.pings).retain(|(id, _)| id != session_id);
         }
         drop(counts);
         self.announce();
         ConnectionGuard {
             live: self.clone(),
-            name: name.to_string(),
+            session_id: session_id.to_string(),
             kind,
         }
     }
@@ -134,29 +134,29 @@ impl LiveSessions {
         }
     }
 
-    /// `name` left drtasks on purpose (`deregister`): its waits end, and it takes no work until it registers again.
-    pub fn leave(&self, name: &str) {
-        lock(&self.left).insert(name.to_string());
+    /// A session left drtasks on purpose (`deregister`): its waits end, keyed by stable ID.
+    pub fn leave(&self, session_id: &str) {
+        lock(&self.left).insert(session_id.to_string());
     }
 
-    /// Whether `name` left drtasks and has not registered again since.
-    pub fn has_left(&self, name: &str) -> bool {
-        lock(&self.left).contains(name)
+    /// Whether this session ID left drtasks and has not registered again since.
+    pub fn has_left(&self, session_id: &str) -> bool {
+        lock(&self.left).contains(session_id)
     }
 
-    /// `name` registered again: it may wait and take work again.
-    pub fn rejoin(&self, name: &str) {
-        lock(&self.left).remove(name);
+    /// This session ID registered again: it may wait and take work again.
+    pub fn rejoin(&self, session_id: &str) {
+        lock(&self.left).remove(session_id);
     }
 
-    /// A `wait` request of `name` is open while the guard lives.
-    pub fn wait_guard(self: &Arc<Self>, name: &str) -> ConnectionGuard {
-        self.open(name, Kind::Wait)
+    /// A `wait` request of `session_id` is open while the guard lives.
+    pub fn wait_guard(self: &Arc<Self>, session_id: &str) -> ConnectionGuard {
+        self.open(session_id, Kind::Wait)
     }
 
-    /// A `hold` request of `name` is open while the guard lives.
-    pub fn hold_guard(self: &Arc<Self>, name: &str) -> ConnectionGuard {
-        self.open(name, Kind::Hold)
+    /// A `hold` request of `session_id` is open while the guard lives.
+    pub fn hold_guard(self: &Arc<Self>, session_id: &str) -> ConnectionGuard {
+        self.open(session_id, Kind::Hold)
     }
 
     /// The sessions with an open `wait`.
@@ -172,25 +172,25 @@ impl LiveSessions {
         all
     }
 
-    /// Hand a ping to the open `hold` of `name` on `task`. False when `name` has no open `hold`:
+    /// Hand a ping to the open `hold` of a session ID on `task`. False when it has no open `hold`:
     /// the ping is then not delivered and is not kept for a later hold.
-    pub fn deliver_ping(&self, name: &str, task: &str) -> bool {
+    pub fn deliver_ping(&self, session_id: &str, task: &str) -> bool {
         let holding = lock(&self.holding);
-        if !holding.contains_key(name) {
+        if !holding.contains_key(session_id) {
             return false;
         }
-        lock(&self.pings).insert((name.to_string(), task.to_string()));
+        lock(&self.pings).insert((session_id.to_string(), task.to_string()));
         true
     }
 
-    /// Take the ping waiting for the hold of `name` on `task`, if any (the hold then ends with it).
-    pub fn take_ping(&self, name: &str, task: &str) -> bool {
-        lock(&self.pings).remove(&(name.to_string(), task.to_string()))
+    /// Take the ping waiting for this session ID on `task`, if any (the hold then ends with it).
+    pub fn take_ping(&self, session_id: &str, task: &str) -> bool {
+        lock(&self.pings).remove(&(session_id.to_string(), task.to_string()))
     }
 
-    /// Whether `name` has an open `wait` or `hold`.
-    pub fn is_connected(&self, name: &str) -> bool {
-        lock(&self.waiting).contains_key(name) || lock(&self.holding).contains_key(name)
+    /// Whether this session ID has an open `wait` or `hold`.
+    pub fn is_connected(&self, session_id: &str) -> bool {
+        lock(&self.waiting).contains_key(session_id) || lock(&self.holding).contains_key(session_id)
     }
 }
 
@@ -202,12 +202,12 @@ impl Drop for ConnectionGuard {
         };
         {
             let mut map = lock(map);
-            if let Some(n) = map.get_mut(&self.name) {
+            if let Some(n) = map.get_mut(&self.session_id) {
                 *n -= 1;
                 if *n == 0 {
-                    map.remove(&self.name);
+                    map.remove(&self.session_id);
                     if matches!(self.kind, Kind::Hold) {
-                        lock(&self.live.pings).retain(|(n, _)| *n != self.name);
+                        lock(&self.live.pings).retain(|(id, _)| *id != self.session_id);
                     }
                 }
             }

@@ -2,6 +2,8 @@
 //! released with `ready` (by its owner role, or the person). A container is in backlog while all its
 //! work items are. Existing items keep their status.
 
+mod common;
+
 use drtasks_server::db::{Db, DbError, SearchFilters};
 use drtasks_types::NewTask;
 use rusqlite::Connection;
@@ -70,7 +72,7 @@ fn a_new_task_starts_in_backlog_and_a_ready_one_starts_in_todo() {
 fn a_backlog_item_is_never_handed_out_until_it_is_readied() {
     let mut db = setup();
     let live = db.live();
-    let guard = live.wait_guard("dev-1");
+    let guard = live.wait_guard(&db.session_by_name("dev-1").unwrap().id);
     let t = db.create_task(task("A", false)).unwrap();
     assert!(db.claim_for("dev-1").unwrap().is_none(), "backlog is never handed out");
     db.ready(&t.id, None).unwrap();
@@ -201,13 +203,14 @@ fn a_database_from_schema_version_17_keeps_its_items_and_their_statuses() {
     }
     {
         let conn = Connection::open(&path).unwrap();
+        common::strip_identity_migration(&conn).unwrap();
         // the release before backlog: the session value columns of migration 19 do not exist yet
         conn.execute_batch("ALTER TABLE tasks DROP COLUMN blocked; ALTER TABLE sessions DROP COLUMN model; ALTER TABLE sessions DROP COLUMN model_updated_at; ALTER TABLE sessions DROP COLUMN effort; ALTER TABLE sessions DROP COLUMN effort_updated_at; ALTER TABLE sessions DROP COLUMN account_id;").unwrap();
         conn.pragma_update(None, "user_version", 17).unwrap(); // the release before backlog
     }
     let db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 21, "migration 18 ran");
+    assert_eq!(version, 24, "migration 18 onward ran");
     assert_eq!(status(&db, "T-1"), "todo", "existing rows keep their status");
     assert_eq!(status(&db, "T-2"), "todo");
     assert_eq!(status(&db, "T-3"), "cancelled");

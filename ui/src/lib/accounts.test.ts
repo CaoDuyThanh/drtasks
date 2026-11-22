@@ -11,7 +11,7 @@ function account(label: string, over: Partial<Account> = {}): Account {
   return { label, provider: "anthropic", sessions: 1, warn_percent: 90, windows: [win(), win({ window: "weekly", used_percent: null, state: "unknown", resets_at: null, updated_at: null, source: null, age_secs: null })], ...over };
 }
 function session(name: string, project: string, label?: string): Session {
-  return { name, project, role: "dev", last_seen: "2026-11-20T11:59:00.000Z", state: "idle", held: [], account: label ? { label, provider: "anthropic" } : null };
+  return { id: `session-${name}`, name, project, role: "dev", last_seen: "2026-11-20T11:59:00.000Z", state: "idle", held: [], account: label ? { label, provider: "anthropic" } : null };
 }
 
 describe("accountsOfProject: the project limits the accounts to those its sessions use", () => {

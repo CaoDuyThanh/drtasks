@@ -195,28 +195,28 @@ describe("TaskDetail sections", () => {
     expect(fact("Reviewer")).toBe("rev-1");
   });
 
-  it("shows whether the person confirmed the hold, and the latest progress note as markdown", async () => {
+  it("shows the delivery state and latest progress note as markdown", async () => {
     const { item, tasks, events } = rich();
     const working = { ...item, confirmed: false, last_progress: { note: "Wiring the **submit**", at: "2026-11-17T11:30:00.000Z" } };
     mockBackend({ tasks, details: { "T-5": detail(working, events) } });
     page("T-5");
     await screen.findByTestId("detail-header");
     const holder = section("Holder");
-    expect(within(holder).getByText("Confirmed").nextElementSibling).toHaveTextContent("no");
+    expect(within(holder).getByText("Delivery").nextElementSibling).toHaveTextContent("queued in the thread, not received yet");
     const progress = within(holder).getByText("Last progress").nextElementSibling as HTMLElement;
     expect(within(progress).getByText("submit").tagName).toBe("STRONG");
     expect(within(progress).getByText("30 minutes ago")).toBeInTheDocument();
     expect(within(screen.getByTestId("detail-header")).getByTestId("unconfirmed")).toBeInTheDocument();
   });
 
-  it("says confirmed 'yes' for a confirmed hold and shows no progress row without a note", async () => {
+  it("says started for a confirmed hold and shows no progress row without a note", async () => {
     const { item, tasks, events } = rich();
     mockBackend({ tasks, details: { "T-5": detail({ ...item, confirmed: true, last_progress: null }, events) } });
     page("T-5");
     await screen.findByTestId("detail-header");
-    expect(within(section("Holder")).getByText("Confirmed").nextElementSibling).toHaveTextContent("yes");
+    expect(within(section("Holder")).getByText("Delivery").nextElementSibling).toHaveTextContent("started");
     expect(within(section("Holder")).queryByText("Last progress")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("unconfirmed")).not.toBeInTheDocument();
+    expect(screen.getByTestId("unconfirmed")).toHaveTextContent("Started");
   });
 
   it("says in the header that a stalled item got no answer to the server's ping, with the time", async () => {

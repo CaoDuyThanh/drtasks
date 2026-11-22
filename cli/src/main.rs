@@ -7,6 +7,8 @@ mod bridge;
 mod client;
 mod hold;
 mod codex;
+mod codex_usage;
+mod codex_activity;
 mod config;
 mod launch;
 #[cfg(test)]
@@ -290,6 +292,18 @@ enum Cmd {
         /// when not given: openai for a session with a Codex thread, else anthropic)
         #[arg(long)]
         provider: Option<String>,
+        /// Parent session id for a new fork.
+        #[arg(long)]
+        derived_from: Option<String>,
+        /// A spawned subagent thread is refused as a session.
+        #[arg(long)]
+        subagent: bool,
+        /// Do not trust the environment inherited by an MCP server at startup.
+        #[arg(long, hide = true)]
+        ignore_session_key: bool,
+        /// MCP sessions without a trustworthy native identity must not share a folder identity.
+        #[arg(long, hide = true)]
+        disable_folder_session_id: bool,
         /// The Codex thread this session works in: the session is reachable while `drtasks bridge` runs
         /// on this host and can read the thread (a stored id alone is not reachability). Default: the
         /// CODEX_THREAD_ID that Codex sets for its agent's shell commands
@@ -1296,6 +1310,10 @@ fn run(cmd: Cmd) -> CliResult<()> {
             effort,
             account,
             provider,
+            derived_from,
+            subagent,
+            ignore_session_key,
+            disable_folder_session_id,
         } => {
             let project = resolve_project(project)?;
             // the Codex thread: --codex-thread, else the one Codex sets in the shell of its agent (T-113)
@@ -1307,6 +1325,14 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 None
             };
             let sent_display = display.clone().or_else(|| from_title.clone());
+            let session_key = if ignore_session_key { None } else { config::session_key() };
+            let no_native_path = if !disable_folder_session_id && session_key.is_none() && codex_thread.is_none() {
+                config::folder_session_id_path(
+                    &std::env::current_dir().unwrap_or_default(),
+                    std::env::var("XDG_STATE_HOME").ok().as_deref(),
+                    std::env::var("HOME").ok().as_deref(),
+                )
+            } else { None };
             let mut body = json!({
                 "name": name,
                 "project": project.name,
@@ -1314,12 +1340,26 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 "display_name": sent_display,
                 "takeover": takeover,
             });
-            if let Some(k) = config::session_key() {
+            if let Some(k) = session_key.as_deref() {
                 body["session_key"] = json!(k);
+            }
+            if let Some(path) = no_native_path.as_deref() {
+                if let Some(id) = config::read_folder_session_id(path) { body["session_id"] = json!(id); }
             }
             if let Some(t) = codex_thread.as_deref() {
                 body["codex_thread"] = json!(t.trim());
             }
+            let derived_from = derived_from.or_else(|| {
+                if ignore_session_key {
+                    None // an MCP process can outlive the conversation whose environment it inherited
+                } else {
+                    std::env::var("CLAUDE_CODE_DERIVED_FROM").ok()
+                        .or_else(|| std::env::var("CODEX_FORKED_FROM_ID").ok())
+                        .or_else(title::fork_parent_from_env)
+                }
+            });
+            if let Some(parent) = derived_from.as_deref().filter(|p| !p.trim().is_empty()) { body["derived_from"] = json!(parent); }
+            if subagent { body["subagent"] = json!(true); }
             if let Some(m) = model.as_deref() {
                 body["model"] = json!(m);
             }
@@ -1341,6 +1381,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 other => from_client(other, fallback),
             })?;
             let name = v["name"].as_str().unwrap_or_default();
+            if let (Some(path), Some(id)) = (no_native_path.as_deref(), v["id"].as_str()) {
+                config::write_folder_session_id(path, id).map_err(|message| CliError { message, next: "fix the state directory permissions and register again".into() })?;
+            }
             warm::mark_work(name); // registering is activity: the idle time starts again
             outln!(
                 "registered as {name} (role {}, project {})",
@@ -1348,6 +1391,9 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 v["project"].as_str().unwrap_or_default()
             );
             outln!("session name: {name}");
+            if let Some(id) = v["id"].as_str() {
+                outln!("session id: {id}");
+            }
             if let Some(thread) = codex_thread.as_deref().map(str::trim) {
                 let path = bridge::registration_state_path(
                     &cfg.url,
@@ -1356,11 +1402,13 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 );
                 if let Some(path) = path {
                     let agent = bridge::Agent {
+                        id: v["id"].as_str().unwrap_or_default().to_string(),
                         name: name.to_string(),
                         project: v["project"].as_str().unwrap_or_default().to_string(),
                         thread: thread.to_string(),
                         deliveries: Vec::new(),
                         delivered: Vec::new(),
+                        codex_segments: Vec::new(),
                     };
                     bridge::remember(&path, agent).map_err(|m| CliError {
                         message: m,
@@ -1429,7 +1477,11 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 next: "set DRTASKS_TOKEN or put the token in ~/.config/drtasks/token and run it again".to_string(),
             })?;
             let c = Client::new(&cfg, Duration::from_secs(5));
-            let mut codex = codex::RealCodex { link: codex::AppServerLink::new(socket.clone()), cli: codex::CodexCli { bin: codex::codex_bin() } };
+            let mut codex = codex::RealCodex {
+                link: codex::AppServerLink::new(socket.clone()),
+                cli: codex::CodexCli { bin: codex::codex_bin() },
+                usage_readers: std::collections::HashMap::new(),
+            };
             // the long waits: one thread per Codex agent, each with its own client (the wait timeout is the server's)
             let wait_cfg = cfg.clone();
             let waits = bridge::ThreadWaits::new(move || {
@@ -1618,11 +1670,24 @@ fn run(cmd: Cmd) -> CliResult<()> {
         }
         Cmd::Deregister { name } => {
             let key = config::session_key();
+            // Resolve the accepted label once; subsequent server and bridge state changes use the stable ID.
+            let session_id = c
+                .get("/api/sessions", &[])
+                .ok()
+                .and_then(|sessions| {
+                    let sessions = sessions.as_array()?;
+                    sessions
+                        .iter()
+                        .find(|s| s["id"].as_str() == Some(name.as_str()))
+                        .or_else(|| sessions.iter().find(|s| s["name"].as_str() == Some(name.as_str())))
+                        .and_then(|s| s["id"].as_str().map(str::to_string))
+                })
+                .unwrap_or_else(|| name.clone());
             // the bridge state first (T-112): a Codex session the bridge looks after is no longer checked from its next
             // pass, and nothing more is queued into its thread. A bridge that is not running is no reason to fail.
             let bridge_note = match bridge::default_state_path() {
                 None => "the bridge state has no path (HOME is not set), so there is nothing to remove".to_string(),
-                Some(path) => match bridge::forget(&path, &name) {
+                Some(path) => match bridge::forget(&path, &session_id) {
                     Ok(true) => format!("removed from {}: the bridge stops checking its Codex thread at its next pass", path.display()),
                     Ok(false) => "not in the bridge state: no Codex thread was checked for it".to_string(),
                     Err(e) => {
@@ -1632,7 +1697,7 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 },
             };
             let v = c
-                .post(&format!("/api/sessions/{name}/deregister"), json!({"session_key": key}))
+                .post(&format!("/api/sessions/{session_id}/deregister"), json!({"session_key": key}))
                 .map_err(|e| from_client_for(e, "check the session with: drtasks sessions".to_string(), &name))?;
             let role = v["role"].as_str().unwrap_or("<role>").to_string();
             let project = v["project"].as_str().unwrap_or("<project>").to_string();
@@ -1806,7 +1871,8 @@ fn run(cmd: Cmd) -> CliResult<()> {
         Cmd::Approve { id, name, comment, override_review } => {
             check_id(&id)?;
             let fallback = format!("check the task with: drtasks show {id}");
-            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "override": override_review, "usage": if name.is_some() { usage::current_usage() } else { None }}))
+            let final_usage = usage::current_decision_usage(name.as_deref());
+            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "override": override_review, "usage": final_usage["usage"], "session_key": final_usage["session_key"]}))
                 .map_err(|e| review_decision_error(e, &id, fallback))?;
             outln!("{id} approved{}: done", if override_review { " (override)" } else { "" });
             match name {
@@ -1821,7 +1887,8 @@ fn run(cmd: Cmd) -> CliResult<()> {
         Cmd::Reject { id, name, comment, override_review } => {
             check_id(&id)?;
             let fallback = format!("check the task with: drtasks show {id}");
-            c.post(&format!("/api/tasks/{id}/reject"), json!({"comment": comment, "name": name, "override": override_review, "usage": if name.is_some() { usage::current_usage() } else { None }}))
+            let final_usage = usage::current_decision_usage(name.as_deref());
+            c.post(&format!("/api/tasks/{id}/reject"), json!({"comment": comment, "name": name, "override": override_review, "usage": final_usage["usage"], "session_key": final_usage["session_key"]}))
                 .map_err(|e| review_decision_error(e, &id, fallback))?;
             outln!("{id} rejected{}: back in the queue with your comment", if override_review { " (override)" } else { "" });
             match name {
@@ -2720,8 +2787,8 @@ fn run(cmd: Cmd) -> CliResult<()> {
             } else {
                 let width = render::display_width(&rows);
                 outln!(
-                    "{:<14} {:<width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} LAST SEEN",
-                    "NAME", "DISPLAY", "ROLE", "PROJECT", "STATE", "HELD", "MODEL", "EFFORT"
+                    "{:<14} {:<32} {:<width$} {:<10} {:<12} {:<10} {:<12} {:<24} {:<24} LAST SEEN",
+                    "NAME", "SESSION ID", "DISPLAY", "ROLE", "PROJECT", "STATE", "HELD", "MODEL", "EFFORT"
                 );
                 for r in &rows {
                     outln!("{}", render::session_row(r, width));

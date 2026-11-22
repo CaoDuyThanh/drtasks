@@ -186,7 +186,7 @@ function Agents({ agents, project }: { agents: DashboardData["agents"]; project:
       ) : (
         <ul aria-label="Agents" className="divide-y">
           {agents.map((a) => (
-            <li key={a.name} data-testid={`agent-${a.name}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+            <li key={a.id} data-testid={`agent-${a.name}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
               <span className="font-medium">{a.display_name || a.name}</span>
               <ProviderLogo provider={sessionProvider(a)} />
               <span className="text-muted-foreground">{a.role}</span>

@@ -16,6 +16,14 @@ use std::time::Duration;
 
 const TOKEN: &str = "test-token";
 
+fn state_home(url: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "drtasks-mcp-test-state-{}-{}",
+        std::process::id(),
+        url.rsplit(':').next().unwrap_or("server")
+    ))
+}
+
 fn start_server_with(token: &'static str) -> String {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -59,6 +67,7 @@ fn cli(url: &str, args: &[&str]) -> String {
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home(url))
         .env("DRTASKS_URL", url)
         .env("DRTASKS_TOKEN", TOKEN)
         .env("DRTASKS_WAIT_SECS", "1")
@@ -92,6 +101,7 @@ fn spawn_full(url: &str, token: &str, path: Option<&str>, extra_env: &[(&str, &s
     c.env_clear()
         .env("PATH", path.map(String::from).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default()))
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home(url))
         .env("DRTASKS_URL", url)
         .env("DRTASKS_TOKEN", token)
         .envs(extra_env.iter().copied())
@@ -189,7 +199,12 @@ impl Mcp {
 
     /// A tool call that must succeed and must end with a `next:` line.
     fn ok(&mut self, name: &str, args: Value) -> String {
-        let (is_error, text) = self.tool(name, args.clone());
+        let (is_error, text) = if name == "drtasks_register" {
+            let identity = args["name"].as_str().unwrap_or("agent");
+            self.tool_with_meta(name, args.clone(), json!({"threadId": format!("mcp-test-{identity}")}))
+        } else {
+            self.tool(name, args.clone())
+        };
         assert!(!is_error, "{name} {args} failed: {text}");
         assert!(last_line(&text).starts_with("next: "), "{name}: the last line is not next: {text}");
         text
@@ -354,7 +369,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
 
     let r = m.ok("drtasks_register", json!({"role": "dev", "project": "p1", "name": "dev-1"}));
     assert!(r.contains("registered as dev-1 (role dev, project p1)"), "{r}");
-    assert!(last_line(&r).contains("drtasks wait --name dev-1"), "the next line sends the agent to the background wait: {r}");
+    assert!(last_line(&r).contains("do not run drtasks wait"), "the Codex host bridge supplies the wait: {r}");
     m.ok("drtasks_register", json!({"role": "reviewer", "project": "p1", "name": "rev-1"}));
 
     let desc = "make it\nwith `code` and \"quotes\" ✓\n- a list";
@@ -371,7 +386,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
 
     let r = m.ok("drtasks_start", json!({"id": "T-1", "name": "dev-1", "branch": "feature-x", "folder": "/work/x"}));
     assert!(r.contains("started T-1 on branch feature-x in /work/x"), "{r}");
-    assert!(last_line(&r).contains("drtasks hold T-1 --name dev-1"), "{r}");
+    assert!(last_line(&r).contains("drtasks hold T-1 --name dev-1"), "the next line starts the hold: {r}");
     let r = m.ok("drtasks_progress", json!({"id": "T-1", "name": "dev-1", "note": "- reading\n- **half** done"}));
     assert_eq!(r.lines().next(), Some("ok"), "{r}");
     let r = m.ok("drtasks_complete", json!({"id": "T-1", "name": "dev-1", "feedback": "- did it\n- verified"}));
@@ -465,6 +480,24 @@ fn results_are_the_cli_output_word_for_word() {
         let from_cli = cli(&url, &cli_args);
         assert_eq!(from_tool.trim_end(), from_cli.trim_end(), "{tool}");
     }
+}
+
+#[test]
+fn claude_mcp_sessions_in_one_folder_get_distinct_pending_ids_and_report_them() {
+    let url = start_server();
+    let mut m = spawn_full(&url, TOKEN, None, &[("CLAUDE_CODE_SESSION_ID", "stale-startup-session")]);
+    m.initialize();
+    let (first_error, first) = m.tool_with_meta("drtasks_register", json!({"role":"dev", "project":"p1", "name":"claude-a"}), json!({}));
+    assert!(!first_error, "{first}");
+    let (second_error, second) = m.tool_with_meta("drtasks_register", json!({"role":"dev", "project":"p1", "name":"claude-b"}), json!({}));
+    assert!(!second_error, "{second}");
+    let first_id = first.lines().find_map(|line| line.strip_prefix("session id: ")).expect("MCP register prints its internal ID");
+    let second_id = second.lines().find_map(|line| line.strip_prefix("session id: ")).expect("MCP register prints its internal ID");
+    assert_ne!(first_id, second_id, "a stale MCP environment and a shared folder must not collapse two sessions; first={first}; second={second}");
+
+    let sessions = m.ok("drtasks_sessions", json!({}));
+    assert!(sessions.contains("SESSION ID"), "{sessions}");
+    assert!(sessions.contains(first_id) && sessions.contains(second_id), "{sessions}");
 }
 
 #[test]
@@ -977,6 +1010,7 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home(&url))
         .env("DRTASKS_URL", &url)
         .env("DRTASKS_TOKEN", TOKEN)
         .env("CLAUDE_CODE_SESSION_ID", "claude-key-1")
@@ -990,6 +1024,7 @@ fn show_prints_the_limit_markers_through_the_tool_like_the_cli() {
     let mut hook = Command::new(env!("CARGO_BIN_EXE_drtasks"))
         .env_clear()
         .env("HOME", "/nonexistent-home")
+        .env("XDG_STATE_HOME", state_home(&url))
         .env("DRTASKS_URL", &url)
         .env("DRTASKS_TOKEN", TOKEN)
         .args(["hook", "limit"])
@@ -1027,7 +1062,8 @@ fn drtasks_register_takes_the_thread_codex_sends_with_the_call() {
     let (err, text) = m.tool_with_meta("drtasks_register", json!({"role": "dev", "project": "p", "name": "codex-b", "codex_thread": "explicit-thread"}), meta);
     assert!(!err, "{text}");
     assert!(text.contains("codex thread explicit-thread stored"), "an explicit thread wins: {text}");
-    let text = m.ok("drtasks_register", json!({"role": "dev", "project": "p", "name": "claude-a"}));
+    let (err, text) = m.tool("drtasks_register", json!({"role": "dev", "project": "p", "name": "claude-a"}));
+    assert!(!err, "{text}");
     assert!(!text.contains("codex thread"), "no thread without Codex: {text}");
     let sessions = m.ok("drtasks_sessions", json!({}));
     assert!(sessions.contains("thread-from-codex") && sessions.contains("explicit-thread"), "{sessions}");

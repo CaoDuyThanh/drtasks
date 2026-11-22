@@ -13,6 +13,7 @@ const NOT_RUNNING = ["backlog", "todo", "blocked", "done", "cancelled"];
 
 /** An agent is working on these (the item is in progress, or the review is being carried out). A container is never confirmed: its status is only computed from its children. */
 const WORKING = ["in_progress", "reviewing"];
+const DELIVERED = ["in_progress", "reviewing", "stalled"];
 
 /** Items for which the latest progress note is still news. */
 const REPORTING = ["in_progress", "reviewing", "stalled"];
@@ -32,6 +33,8 @@ export interface CardView {
   showBlockedFlag: boolean;
   /** A picked item is in progress at once; this says the person has not confirmed branch and folder yet. */
   unconfirmed: boolean;
+  /** Delivery acknowledgement and the person's branch/folder confirmation. */
+  deliveryState: "queued" | "received" | "started" | null;
   /** The agent's latest `drtasks progress` note on one line of plain text, with when it was reported. */
   progress: { text: string; at: string } | null;
   /** In progress for long, pinged by the server, and no answer. */
@@ -68,6 +71,9 @@ export function cardView(t: Task): CardView {
     showBlockedFlag: t.blocked_by.length > 0 && !NOT_RUNNING.includes(t.status),
     // `confirmed` is absent on an older server: then nothing is claimed
     unconfirmed: isWorkItem(t) && WORKING.includes(t.status) && t.confirmed === false,
+    deliveryState: !isWorkItem(t) || !DELIVERED.includes(t.status) ? null : t.confirmed
+      ? "started"
+      : t.received_at ? "received" : "queued",
     progress: note && REPORTING.includes(t.status) && t.last_progress ? { text: note, at: t.last_progress.at } : null,
     stalled: t.status === "stalled",
     pausedUntil: WORKING.includes(t.status) ? (t.paused_until ?? null) : null,

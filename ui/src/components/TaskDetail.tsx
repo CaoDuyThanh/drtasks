@@ -10,10 +10,10 @@ import { PointsCell } from "@/components/PointsCell";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TaskLink } from "@/components/TaskLink";
 import { RelativeTime } from "@/components/RelativeTime";
-import { PausedMarker, StalledNote, UnconfirmedMarker, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
+import { DeliveryStateMarker, PausedMarker, StalledNote, WaitingForAnswerMarker, WaitingReasonMarker, BlockedQuestionMarker } from "@/components/WorkNotes";
 import { cardView } from "@/lib/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { fetchPings, fetchTaskDetail, fetchTasks, type Attachment, type Task, type TaskDetail as Detail, type TaskEvent } from "@/lib/api";
+import { fetchPings, fetchSessions, fetchTaskDetail, fetchTasks, type Attachment, type Session, type Task, type TaskDetail as Detail, type TaskEvent } from "@/lib/api";
 import { editValue, eventLabel, groupTimeline, parseEdit, type EditChange, type RoundOutcome } from "@/lib/events";
 import { formatBytes, pts } from "@/lib/format";
 import { formatAbsolute, relativeTime } from "@/lib/time";
@@ -285,10 +285,11 @@ function AttachmentItem({ a }: { a: Attachment }) {
   );
 }
 
-function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[] | undefined; pings: Record<string, string>; level: Heading }) {
+function DetailView({ detail, all, sessions, pings, level }: { detail: Detail; all: Task[] | undefined; sessions: Session[]; pings: Record<string, string>; level: Heading }) {
   const { task: t, events, children } = detail;
   const now = useNow();
   const byId = new Map((all ?? []).map((x) => [x.id, x]));
+  const allItems = [t, ...(all ?? [])];
   const chain = ancestorsOf(t, byId);
   const sectionLevel = level + 1;
   const cancelledDeps = t.blocked_by.filter((id) => byId.get(id)?.status === "cancelled");
@@ -296,9 +297,11 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
   const hasRouting = hasFacts([t.assignee_role, t.owner_role, t.created_by, t.agent, t.priority !== 0, t.reviewer_role, t.reviewer_agent]);
   const view = cardView(t);
   const attachments = t.attachments ?? [];
-  const working = t.status === "in_progress" || t.status === "reviewing";
-  const confirmation = working && t.confirmed !== undefined ? (t.confirmed ? "yes" : "no") : null;
-  const hasHolder = hasFacts([t.holder, t.worker, t.branch, t.folder, t.reviewer, t.review_branch, t.review_folder, confirmation, t.last_progress]);
+  const deliveryState = view.deliveryState;
+  const confirmation = deliveryState === "started" ? "started"
+    : deliveryState === "received" ? "received, waiting for your confirmation"
+      : deliveryState === "queued" ? "queued in the thread, not received yet" : null;
+  const hasHolder = hasFacts([t.holder, t.worker, t.branch, t.folder, t.reviewer, t.review_branch, t.review_folder, deliveryState, t.last_progress]);
 
   return (
     <article className="space-y-6">
@@ -325,7 +328,7 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
           <KindIcon kind={t.kind} />
           <StatusBadge status={t.status} />
           <PointsLabel item={t} />
-          {view.unconfirmed && <UnconfirmedMarker />}
+          {view.deliveryState && <DeliveryStateMarker state={view.deliveryState} />}
           {view.waitingForAnswer && <WaitingForAnswerMarker />}
           {view.blockedQuestion && <BlockedQuestionMarker />}
           {view.stalled && <StalledNote pingedAt={pings[t.id]} />}
@@ -393,7 +396,7 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
       )}
 
       <Section title="Cost" level={sectionLevel}>
-        <CostSection task={t} now={now} />
+        <CostSection task={t} now={now} sessions={sessions} allItems={allItems} />
       </Section>
 
       {hasRelations && (
@@ -453,7 +456,7 @@ function DetailView({ detail, all, pings, level }: { detail: Detail; all: Task[]
           <Facts
             rows={[
               ["Held by", t.holder],
-              ["Confirmed", confirmation],
+              ["Delivery", confirmation],
               ["Last heard", t.holder && t.holder_seen_at && relativeTime(t.holder_seen_at, now)],
               ["Worked by", t.worker && t.worker !== t.holder ? t.worker : null],
               [
@@ -501,6 +504,7 @@ export function TaskDetail({ id, headingLevel = 1 }: { id: string; headingLevel?
   // The full list gives the titles and statuses of the parents, children and dependencies; it is
   // the same query the backlog and the board use, so it is usually already there.
   const all = useQuery({ queryKey: ["tasks"], queryFn: ({ signal }) => fetchTasks(signal) });
+  const sessions = useQuery({ queryKey: ["sessions"], queryFn: ({ signal }) => fetchSessions(signal) });
   const pings = useQuery({ queryKey: ["pings"], queryFn: ({ signal }) => fetchPings(signal) });
 
   if (detail.isError) return <LoadError hasData={!!detail.data} onRetry={() => void detail.refetch()} />;
@@ -515,5 +519,5 @@ export function TaskDetail({ id, headingLevel = 1 }: { id: string; headingLevel?
       </div>
     );
   }
-  return <DetailView detail={detail.data} all={all.data} pings={pings.data ?? {}} level={headingLevel} />;
+  return <DetailView detail={detail.data} all={all.data} sessions={sessions.data ?? []} pings={pings.data ?? {}} level={headingLevel} />;
 }

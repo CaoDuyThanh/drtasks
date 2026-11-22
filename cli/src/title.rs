@@ -10,7 +10,7 @@
 
 use crate::client::Client;
 use crate::config::Config;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -32,7 +32,10 @@ pub fn find_transcript(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
         return None;
     }
-    for entry in std::fs::read_dir(config_dir.join("projects")).ok()?.flatten() {
+    for entry in std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+    {
         let candidate = entry.path().join(format!("{session_id}.jsonl"));
         if candidate.is_file() {
             return Some(candidate);
@@ -41,10 +44,60 @@ pub fn find_transcript(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
+fn fork_parent(record: &Value) -> Option<&str> {
+    if record["type"] == "derived-from" && record["via"] == "fork" {
+        return record["id"].as_str().filter(|id| !id.trim().is_empty());
+    }
+    for key in ["derived-from", "derived_from"] {
+        let Some(value) = record.get(key) else {
+            continue;
+        };
+        if value["via"] == "fork" {
+            if let Some(id) = value["id"].as_str().filter(|id| !id.trim().is_empty()) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(entries) = record["sessions"].as_array() {
+        if let Some(parent) = entries.iter().find_map(|entry| {
+            (entry["via"] == "fork")
+                .then(|| entry["id"].as_str())
+                .flatten()
+                .filter(|id| !id.trim().is_empty())
+        }) {
+            return Some(parent);
+        }
+    }
+    record.as_object()?.values().find_map(fork_parent)
+}
+
+/// The parent native session recorded in Claude's fork transcript, when this CLI runs inside a
+/// real child session. MCP server startup IDs are intentionally excluded by the caller.
+pub fn fork_parent_from_env() -> Option<String> {
+    let session_id = crate::config::session_key()?;
+    let config_dir = config_dir_from(
+        std::env::var("CLAUDE_CONFIG_DIR").ok(),
+        std::env::var("HOME").ok(),
+    )?;
+    let path = find_transcript(&config_dir, &session_id)?;
+    fork_parent_from_transcript(&path)
+}
+
+fn fork_parent_from_transcript(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().rev().find_map(|line| {
+        let record: Value = serde_json::from_str(line).ok()?;
+        fork_parent(&record).map(str::to_string)
+    })
+}
+
 /// Make a title fit for a display name: control characters become spaces, runs of white space
 /// one space, at most 80 characters. `None` when nothing is left.
 pub fn clean_title(raw: &str) -> Option<String> {
-    let spaced: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let spaced: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let one_line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let shortened: String = one_line.chars().take(MAX_TITLE_CHARS).collect();
     let shortened = shortened.trim().to_string();
@@ -86,7 +139,10 @@ impl TitleReader {
     }
 
     fn best(&self) -> Option<String> {
-        self.custom.clone().or_else(|| self.agent.clone()).or_else(|| self.ai.clone())
+        self.custom
+            .clone()
+            .or_else(|| self.agent.clone())
+            .or_else(|| self.ai.clone())
     }
 
     fn reset(&mut self) {
@@ -104,7 +160,9 @@ impl TitleReader {
         if self.path.is_none() {
             self.path = find_transcript(&self.config_dir, &self.session_id);
         }
-        let Some(path) = self.path.clone() else { return self.best() };
+        let Some(path) = self.path.clone() else {
+            return self.best();
+        };
         let Ok(meta) = std::fs::metadata(&path) else {
             self.path = None; // maybe moved: look again next time
             return self.best();
@@ -134,7 +192,9 @@ impl TitleReader {
         }
         file.seek(SeekFrom::Start(start)).map_err(|_| ())?;
         let mut buf = Vec::with_capacity((len - start.min(len)) as usize);
-        file.take(len - start.min(len)).read_to_end(&mut buf).map_err(|_| ())?;
+        file.take(len - start.min(len))
+            .read_to_end(&mut buf)
+            .map_err(|_| ())?;
         // only whole lines: a half-written last line is read again next time
         let complete = match buf.iter().rposition(|b| *b == b'\n') {
             Some(i) => i + 1,
@@ -153,10 +213,15 @@ impl TitleReader {
 
     fn take_line(&mut self, line: &[u8]) {
         let contains = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-        if !(contains(b"\"custom-title\"") || contains(b"\"agent-name\"") || contains(b"\"ai-title\"")) {
+        if !(contains(b"\"custom-title\"")
+            || contains(b"\"agent-name\"")
+            || contains(b"\"ai-title\""))
+        {
             return;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
         let title = |key: &str| v[key].as_str().and_then(clean_title);
         match v["type"].as_str() {
             Some("custom-title") => {
@@ -182,7 +247,10 @@ impl TitleReader {
 /// The reader for the session this process runs in (`CLAUDE_CODE_SESSION_ID`), if there is one.
 pub fn reader_from_env() -> Option<TitleReader> {
     let id = crate::config::session_key()?;
-    let dir = config_dir_from(std::env::var("CLAUDE_CONFIG_DIR").ok(), std::env::var("HOME").ok())?;
+    let dir = config_dir_from(
+        std::env::var("CLAUDE_CONFIG_DIR").ok(),
+        std::env::var("HOME").ok(),
+    )?;
     Some(TitleReader::new(dir, id))
 }
 
@@ -190,7 +258,9 @@ pub fn reader_from_env() -> Option<TitleReader> {
 pub fn encode_segment(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -201,7 +271,9 @@ pub fn encode_segment(s: &str) -> String {
 /// read is only the baseline (`register` already sent the title, and an explicit `drtasks rename`
 /// must not be undone by an unchanged title). Everything is silent.
 pub fn spawn_watcher(cfg: Config, name: String, session_key: String, poll: Duration) {
-    let Some(mut reader) = reader_from_env() else { return };
+    let Some(mut reader) = reader_from_env() else {
+        return;
+    };
     std::thread::spawn(move || {
         let client = Client::new(&cfg, Duration::from_secs(30));
         let mut last = reader.current();
@@ -230,8 +302,14 @@ mod tests {
     const ID: &str = "f5f4aa8f-ecef-4539-a877-951d0b840b58";
 
     fn scratch(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let p = std::env::temp_dir().join(format!("drtasks-title-{tag}-{}-{nanos}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "drtasks-title-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -242,7 +320,11 @@ mod tests {
         let dir = cfg.join("projects/-media-thanh-data-Projects-demo");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("{ID}.jsonl"));
-        std::fs::write(&file, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &file,
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
         (cfg, file)
     }
 
@@ -267,23 +349,60 @@ mod tests {
         let root = scratch("find");
         let (cfg, file) = transcript(&root, &[&custom("Dev")]);
         assert_eq!(find_transcript(&cfg, ID), Some(file));
-        assert_eq!(find_transcript(&cfg, "00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(
+            find_transcript(&cfg, "00000000-0000-0000-0000-000000000000"),
+            None
+        );
         assert_eq!(find_transcript(&root.join("nothing"), ID), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
+    fn reads_claude_fork_parent_from_derived_from_transcript_record() {
+        let root = scratch("fork-parent");
+        let (cfg, file) = transcript(
+            &root,
+            &[
+                r#"{"type":"derived-from","sessions":[{"type":"claude_code_session","id":"parent-native-id","via":"fork"},{"type":"claude_code_session","id":"child-native-id","via":"new"}]}"#,
+            ],
+        );
+        assert_eq!(find_transcript(&cfg, ID), Some(file.clone()));
+        assert_eq!(
+            fork_parent_from_transcript(&file).as_deref(),
+            Some("parent-native-id")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn the_config_dir_comes_from_claude_config_dir_else_home() {
-        assert_eq!(config_dir_from(Some("/x/cfg".into()), Some("/home/u".into())), Some(PathBuf::from("/x/cfg")));
-        assert_eq!(config_dir_from(None, Some("/home/u".into())), Some(PathBuf::from("/home/u/.claude")));
-        assert_eq!(config_dir_from(Some("".into()), Some("/home/u".into())), Some(PathBuf::from("/home/u/.claude")));
+        assert_eq!(
+            config_dir_from(Some("/x/cfg".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/x/cfg"))
+        );
+        assert_eq!(
+            config_dir_from(None, Some("/home/u".into())),
+            Some(PathBuf::from("/home/u/.claude"))
+        );
+        assert_eq!(
+            config_dir_from(Some("".into()), Some("/home/u".into())),
+            Some(PathBuf::from("/home/u/.claude"))
+        );
         assert_eq!(config_dir_from(None, None), None);
     }
 
     #[test]
     fn the_last_custom_title_wins() {
         let root = scratch("last");
-        let (cfg, _) = transcript(&root, &[&custom("First"), r#"{"type":"user","message":"hi"}"#, &custom("Second"), &custom("Second")]);
+        let (cfg, _) = transcript(
+            &root,
+            &[
+                &custom("First"),
+                r#"{"type":"user","message":"hi"}"#,
+                &custom("Second"),
+                &custom("Second"),
+            ],
+        );
         assert_eq!(reader(&cfg).current().as_deref(), Some("Second"));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -292,15 +411,28 @@ mod tests {
     fn without_a_custom_title_the_agent_name_then_the_ai_title_is_used() {
         let root = scratch("fallback");
         let ai = format!(r#"{{"type":"ai-title","aiTitle":"Auto title","sessionId":"{ID}"}}"#);
-        let agent = format!(r#"{{"type":"agent-name","agentName":"Agent Name","sessionId":"{ID}"}}"#);
+        let agent =
+            format!(r#"{{"type":"agent-name","agentName":"Agent Name","sessionId":"{ID}"}}"#);
         let (cfg, _) = transcript(&root, &[&ai]);
         assert_eq!(reader(&cfg).current().as_deref(), Some("Auto title"));
         let (cfg, _) = transcript(&root, &[&ai, &agent]);
-        assert_eq!(reader(&cfg).current().as_deref(), Some("Agent Name"), "agent-name beats ai-title");
+        assert_eq!(
+            reader(&cfg).current().as_deref(),
+            Some("Agent Name"),
+            "agent-name beats ai-title"
+        );
         let (cfg, _) = transcript(&root, &[&custom("Custom"), &ai, &agent]);
-        assert_eq!(reader(&cfg).current().as_deref(), Some("Custom"), "a custom title beats later lines of the others");
+        assert_eq!(
+            reader(&cfg).current().as_deref(),
+            Some("Custom"),
+            "a custom title beats later lines of the others"
+        );
         let (cfg, _) = transcript(&root, &[&custom(""), &agent]);
-        assert_eq!(reader(&cfg).current().as_deref(), Some("Agent Name"), "an empty custom title does not count");
+        assert_eq!(
+            reader(&cfg).current().as_deref(),
+            Some("Agent Name"),
+            "an empty custom title does not count"
+        );
         let (cfg, _) = transcript(&root, &[r#"{"type":"user"}"#]);
         assert_eq!(reader(&cfg).current(), None);
         let _ = std::fs::remove_dir_all(root);
@@ -310,7 +442,15 @@ mod tests {
     fn only_real_title_entries_count_not_text_that_mentions_them() {
         let root = scratch("lookalike");
         let tricky = r#"{"type":"assistant","message":{"content":"the line {\"type\":\"custom-title\",\"customTitle\":\"Fake\"} is stored"}}"#;
-        let (cfg, _) = transcript(&root, &[&custom("Real"), tricky, "not json at all custom-title", "{broken json custom-title"]);
+        let (cfg, _) = transcript(
+            &root,
+            &[
+                &custom("Real"),
+                tricky,
+                "not json at all custom-title",
+                "{broken json custom-title",
+            ],
+        );
         assert_eq!(reader(&cfg).current().as_deref(), Some("Real"));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -321,7 +461,11 @@ mod tests {
         let (cfg, file) = transcript(&root, &[&custom("Before")]);
         let mut r = reader(&cfg);
         assert_eq!(r.current().as_deref(), Some("Before"));
-        assert_eq!(r.current().as_deref(), Some("Before"), "unchanged file: same answer");
+        assert_eq!(
+            r.current().as_deref(),
+            Some("Before"),
+            "unchanged file: same answer"
+        );
         append(&file, &format!("{}\n", custom("After")));
         assert_eq!(r.current().as_deref(), Some("After"));
         append(&file, r#"{"type":"user","message":"more work"}"#);
@@ -348,12 +492,25 @@ mod tests {
     #[test]
     fn a_replaced_shorter_file_is_read_again_from_the_start() {
         let root = scratch("replaced");
-        let (cfg, file) = transcript(&root, &[&custom("A long first title that makes the file long"), r#"{"type":"user","message":"filler filler filler filler"}"#]);
+        let (cfg, file) = transcript(
+            &root,
+            &[
+                &custom("A long first title that makes the file long"),
+                r#"{"type":"user","message":"filler filler filler filler"}"#,
+            ],
+        );
         let mut r = reader(&cfg);
-        assert_eq!(r.current().as_deref(), Some("A long first title that makes the file long"));
+        assert_eq!(
+            r.current().as_deref(),
+            Some("A long first title that makes the file long")
+        );
         std::fs::write(&file, format!("{}\n", custom("Short"))).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-        let _ = std::fs::File::options().write(true).open(&file).unwrap().set_modified(later);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later);
         assert_eq!(r.current().as_deref(), Some("Short"));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -385,7 +542,10 @@ mod tests {
     #[test]
     fn titles_are_cleaned_and_shortened() {
         assert_eq!(clean_title("  Dev  ").as_deref(), Some("Dev"));
-        assert_eq!(clean_title("two\nlines\tand\u{7}bell").as_deref(), Some("two lines and bell"));
+        assert_eq!(
+            clean_title("two\nlines\tand\u{7}bell").as_deref(),
+            Some("two lines and bell")
+        );
         assert_eq!(clean_title("   "), None);
         assert_eq!(clean_title(""), None);
         let long = "é".repeat(200);

@@ -80,6 +80,23 @@ async fn ui_get(app: &Router, uri: &str) -> (StatusCode, Value) {
     json_of(app, Method::GET, uri, None, None).await
 }
 
+#[tokio::test]
+async fn dashboard_sessions_api_carries_stable_id_and_readable_name() {
+    let mut db = Db::open(":memory:").unwrap();
+    let session = db.register(Some("dev-live"), "p1", "dev").unwrap();
+    let app = router(AppState::new(db, TOKEN.into(), PathBuf::from("/nonexistent"), Duration::from_millis(100)));
+
+    let (api_status, api) = api_get(&app, "/api/sessions").await;
+    let (ui_status, ui) = ui_get(&app, "/ui/api/sessions").await;
+    assert_eq!(api_status, StatusCode::OK);
+    assert_eq!(ui_status, StatusCode::OK);
+    for payload in [api, ui] {
+        let row = payload.as_array().unwrap().iter().find(|row| row["name"] == "dev-live").unwrap();
+        assert_eq!(row["id"], session.id);
+        assert_eq!(row["name"], "dev-live");
+    }
+}
+
 async fn api_post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
     json_of(app, Method::POST, uri, Some(TOKEN), Some(body)).await
 }

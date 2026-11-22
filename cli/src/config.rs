@@ -57,6 +57,25 @@ pub fn session_key() -> Option<String> {
     non_empty(std::env::var("CLAUDE_CODE_SESSION_ID").ok())
 }
 
+/// Per-folder identity file for clients that have no provider-native session id. It lives under
+/// XDG state (or `~/.local/state`), never in the project tree or the CLI's real config directory.
+pub fn folder_session_id_path(folder: &std::path::Path, state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    let base = state_home.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+        .or_else(|| home.filter(|s| !s.trim().is_empty()).map(|s| PathBuf::from(s).join(".local/state")))?;
+    let canonical = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let encoded = canonical.as_os_str().to_string_lossy().as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Some(base.join("drtasks/session_ids").join(format!("{encoded}.id")))
+}
+
+pub fn read_folder_session_id(path: &std::path::Path) -> Option<String> {
+    non_empty(std::fs::read_to_string(path).ok())
+}
+
+pub fn write_folder_session_id(path: &std::path::Path, id: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?; }
+    std::fs::write(path, format!("{}\n", id.trim())).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn seconds(key: &str) -> Duration {
     Duration::from_secs_f64(crate::settings::global().float(key))
 }
@@ -116,6 +135,20 @@ mod tests {
             }
         }
         p
+    }
+
+    #[test]
+    fn no_native_session_ids_are_saved_under_per_folder_state_paths() {
+        let root = std::env::temp_dir().join(format!("drtasks-identity-folder-{}", std::process::id()));
+        let state = root.join("state-home");
+        std::fs::create_dir_all(&root).unwrap();
+        let first = folder_session_id_path(&root, Some(state.to_str().unwrap()), None).unwrap();
+        let second = folder_session_id_path(&root.join("other"), Some(state.to_str().unwrap()), None).unwrap();
+        assert_ne!(first, second);
+        write_folder_session_id(&first, "server-id").unwrap();
+        assert_eq!(read_folder_session_id(&first).as_deref(), Some("server-id"));
+        assert!(first.starts_with(state.join("drtasks/session_ids")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

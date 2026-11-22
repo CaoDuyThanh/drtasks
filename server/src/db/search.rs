@@ -249,7 +249,7 @@ impl Db {
 
     /// The numbers of the items that have an event of `kind` by `session`.
     fn items_with_event(&self, kind: &str, session: &str) -> Result<HashSet<i64>> {
-        let mut stmt = self.conn.prepare("SELECT DISTINCT task_num FROM task_events WHERE kind = ?1 AND session = ?2")?;
+        let mut stmt = self.conn.prepare("SELECT DISTINCT task_num FROM task_events WHERE kind = ?1 AND session_id = ?2")?;
         let rows = stmt.query_map(params![kind, session], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
         Ok(rows)
     }
@@ -263,8 +263,11 @@ impl Db {
     fn filtered(&self, f: &SearchFilters, p: &Prepared) -> Result<Vec<Task>> {
         let all = self.list_tasks_query(&TaskFilter::default())?;
         let parent_of: HashMap<&str, &str> = all.iter().filter_map(|t| t.parent.as_deref().map(|par| (t.id.as_str(), par))).collect();
-        let holders = f.holder.as_deref().map(|s| self.items_with_event("assigned", s)).transpose()?;
-        let reviewers = f.reviewer.as_deref().map(|s| self.items_with_event("review_assigned", s)).transpose()?;
+        let holder_id = f.holder.as_deref().map(|s| super::session_id_for_name(&self.conn, s)).transpose()?.flatten();
+        let reviewer_id = f.reviewer.as_deref().map(|s| super::session_id_for_name(&self.conn, s)).transpose()?.flatten();
+        let agent_id = f.agent.as_deref().map(|s| super::session_id_for_name(&self.conn, s)).transpose()?.flatten();
+        let holders = holder_id.as_deref().map(|s| self.items_with_event("assigned", s)).transpose()?;
+        let reviewers = reviewer_id.as_deref().map(|s| self.items_with_event("review_assigned", s)).transpose()?;
         let status = f.status.as_deref().map(status_alias);
         let wanted_cancelled = f.include_cancelled || status == Some("cancelled");
         let num = |t: &Task| super::parse_num(&t.id).unwrap_or(0);
@@ -276,9 +279,9 @@ impl Db {
             .filter(|t| f.kind.as_deref().map_or(true, |x| t.kind == x))
             .filter(|t| f.role.as_deref().map_or(true, |x| t.assignee_role == x))
             .filter(|t| f.owner_role.as_deref().map_or(true, |x| t.owner_role.as_deref() == Some(x)))
-            .filter(|t| f.agent.as_deref().map_or(true, |x| t.agent.as_deref() == Some(x)))
-            .filter(|t| holders.as_ref().map_or(true, |s| s.contains(&num(t))))
-            .filter(|t| reviewers.as_ref().map_or(true, |s| s.contains(&num(t)) || f.reviewer.as_deref() == t.reviewer.as_deref()))
+            .filter(|t| f.agent.is_none() || agent_id.as_deref().is_some_and(|id| t.agent_id.as_deref() == Some(id)))
+            .filter(|t| f.holder.is_none() || holders.as_ref().is_some_and(|s| s.contains(&num(t))))
+            .filter(|t| f.reviewer.is_none() || reviewers.as_ref().is_some_and(|s| s.contains(&num(t)) || t.reviewer_id == reviewer_id))
             .filter(|t| f.branch.as_deref().map_or(true, |b| t.branch.as_deref() == Some(b) || t.review_branch.as_deref() == Some(b)))
             .filter(|t| p.tags.iter().all(|tag| t.tags.contains(tag)))
             .filter(|t| f.priority_min.map_or(true, |m| t.priority >= m))

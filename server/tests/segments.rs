@@ -7,7 +7,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use drtasks_server::app::{router, AppState};
-use drtasks_server::db::{Db, DbError};
+use drtasks_server::db::{Db, DbError, RegisterOptions};
 use drtasks_types::{Cost, NewTask, Segment, Task, UsageReport};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -110,6 +110,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     }
     {
         let conn = Connection::open(&path).unwrap();
+        common::strip_identity_migration(&conn).unwrap();
         conn.execute_batch("DROP TABLE work_segments;").unwrap();
         for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
@@ -118,7 +119,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 21);
+    assert_eq!(version, 24);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str()), ("Old item", "in_progress"));
     assert_eq!(db.get_task("T-1").unwrap().1.iter().filter(|e| e.kind == "progress").count(), 1);
@@ -153,7 +154,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, "T-1");
     assert_eq!(cost(&db, "T-1").segments.len(), 1);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 22).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 25).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }
@@ -618,6 +619,24 @@ fn app() -> axum::Router {
     router(AppState::new(db, TOKEN.to_string(), PathBuf::from("/nonexistent"), Duration::from_millis(200)))
 }
 
+fn app_with_native_reviewer() -> axum::Router {
+    let mut db = Db::open(":memory:").unwrap();
+    db.register(Some("dev-1"), "p1", "dev").unwrap();
+    db.register_with(
+        Some("rev-1"),
+        "p1",
+        "reviewer",
+        &RegisterOptions {
+            session_key: Some("native-review-key".into()),
+            ..RegisterOptions::default()
+        },
+    )
+    .unwrap();
+    db.create_task(item("A")).unwrap();
+    db.create_task(item("B")).unwrap();
+    router(AppState::new(db, TOKEN.to_string(), PathBuf::from("/nonexistent"), Duration::from_millis(200)))
+}
+
 async fn call(app: &axum::Router, method: Method, uri: &str, token: bool, body: Option<Value>) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
     if token {
@@ -726,6 +745,42 @@ async fn complete_release_approve_and_reject_take_a_last_report_before_they_clos
     // a report that cannot be applied (no open segment any more) never stops the action itself
     let (s, _) = call(&app, Method::POST, "/api/tasks/T-1/segments/update", true, Some(json!({"name": "rev-1", "usage": {"output": 5000}}))).await;
     assert_eq!(s, StatusCode::CONFLICT, "a closed segment accepts no more updates");
+}
+
+#[tokio::test]
+async fn unnamed_mcp_review_decision_applies_final_usage_only_to_the_matching_native_session() {
+    let app = app_with_native_reviewer();
+    call(&app, Method::GET, "/api/wait?name=dev-1", true, None).await;
+    call(&app, Method::POST, "/api/tasks/T-1/start", true, Some(json!({"name": "dev-1", "branch": "m", "folder": "/w"}))).await;
+    call(&app, Method::POST, "/api/tasks/T-1/complete", true, Some(json!({"name": "dev-1", "feedback": "done"}))).await;
+    call(&app, Method::GET, "/api/wait?name=dev-1", true, None).await;
+    call(&app, Method::POST, "/api/tasks/T-2/start", true, Some(json!({"name": "dev-1", "branch": "m", "folder": "/w"}))).await;
+    call(&app, Method::POST, "/api/tasks/T-2/complete", true, Some(json!({"name": "dev-1", "feedback": "done"}))).await;
+    call(&app, Method::GET, "/api/wait?name=rev-1", true, None).await;
+    call(&app, Method::POST, "/api/tasks/T-1/segments/start", true, Some(json!({"name": "rev-1", "usage": {"output": 10, "input": 2, "cache_write": 3, "cache_read": 100}}))).await;
+    call(&app, Method::POST, "/api/tasks/T-1/review-start", true, Some(json!({"name": "rev-1", "branch": "b", "folder": "/f"}))).await;
+
+    // An MCP approval has no reviewer name. The native key lets the server safely find the
+    // segment owner; a key for any other session must not change this segment.
+    let (status, mismatch) = call(&app, Method::POST, "/api/tasks/T-1/approve", true, Some(json!({
+        "usage": {"output": 100, "input": 10, "cache_write": 20, "cache_read": 1000, "model": "claude-sonnet-test"},
+        "session_key": "some-other-session"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{mismatch}");
+    let (_, still_open) = call(&app, Method::GET, "/api/tasks/T-1/segments", true, None).await;
+    assert_eq!(still_open["segments"][1]["tokens"]["output"], 0, "mismatched identity did not alter the segment");
+
+    call(&app, Method::GET, "/api/wait?name=rev-1", true, None).await;
+    call(&app, Method::POST, "/api/tasks/T-2/segments/start", true, Some(json!({"name": "rev-1", "usage": {"output": 10, "input": 2, "cache_write": 3, "cache_read": 100}}))).await;
+    call(&app, Method::POST, "/api/tasks/T-2/review-start", true, Some(json!({"name": "rev-1", "branch": "b", "folder": "/f"}))).await;
+    let (status, success) = call(&app, Method::POST, "/api/tasks/T-2/approve", true, Some(json!({
+        "usage": {"output": 100, "input": 10, "cache_write": 20, "cache_read": 1000, "model": "claude-sonnet-test"},
+        "session_key": "native-review-key"
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{success}");
+    let (_, final_segments) = call(&app, Method::GET, "/api/tasks/T-2/segments", true, None).await;
+    assert_eq!(final_segments["segments"][1]["tokens"]["output"], 90, "matching native identity applies the final report before close");
+    assert_eq!(final_segments["segments"][1]["tokens"]["cache_read"], 900);
 }
 
 // ---------- partial is decided per pick (T-58) ----------

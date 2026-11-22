@@ -341,7 +341,7 @@ fn a_version_2_database_gets_the_tags_table_and_keeps_its_rows() {
         let t = db.update_tags("T-2", &s(&["old", "UI"]), &[]).unwrap();
         assert_eq!(t.tags, s(&["old", "ui"]));
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     let conn = Connection::open(&path).unwrap();
     let table: String = conn
         .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='task_tags'", [], |r| r.get(0))
@@ -359,7 +359,7 @@ fn a_version_2_database_gets_the_tags_table_and_keeps_its_rows() {
         assert_eq!(db.get_task("T-2").unwrap().0.tags, s(&["old", "ui"]));
         assert_eq!(db.list_tags().unwrap(), vec![("old".to_string(), 1), ("ui".to_string(), 1)]);
     }
-    assert_eq!(user_version(&path), 21);
+    assert_eq!(user_version(&path), 24);
     cleanup(&path);
 }
 

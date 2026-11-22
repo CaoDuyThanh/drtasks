@@ -78,7 +78,7 @@ export function SessionsPanel() {
           {shown && shown.length > 0 && (
             <ul aria-label="Registered sessions" className="space-y-2">
               {shown.map((s) => (
-                <SessionCard key={s.name} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} compact />
+                <SessionCard key={s.id} session={s} tasksById={tasksById} heldSince={heldSince.data ?? {}} pings={pings.data ?? {}} compact />
               ))}
             </ul>
           )}

@@ -17,6 +17,7 @@ export interface Task {
   tags: string[];
   /** The session this item is pinned to. */
   agent: string | null;
+  agent_id?: string | null;
   priority: number;
   depends_on: string[];
   blocked_by: string[];
@@ -29,14 +30,18 @@ export interface Task {
   status: string;
   /** The session that holds the item. */
   holder: string | null;
+  holder_id?: string | null;
   /** Whether the person confirmed branch and folder for the current hold. Older servers do not send it. */
   confirmed?: boolean;
+  /** When the holder first acknowledged receiving a queued delivery. */
+  received_at?: string | null;
   /** The latest note the holder reported with `drtasks progress` (markdown). */
   last_progress?: { note: string; at: string } | null;
   description?: string;
   acceptance?: string;
   /** The session that did the work, and where (confirmed with the person at `start`). */
   worker?: string | null;
+  worker_id?: string | null;
   branch?: string | null;
   folder?: string | null;
   /** The owner role: the item's own, else its nearest ancestor's (`owner_from` names it). */
@@ -45,10 +50,14 @@ export interface Task {
   owner_from?: string | null;
   /** The session that created the item; null for the person or for items made before this was recorded. */
   created_by?: string | null;
+  created_by_id?: string | null;
   reviewer_role?: string | null;
   reviewer_agent?: string | null;
+  reviewer_agent_id?: string | null;
   /** The session that holds the review. */
   reviewer?: string | null;
+  reviewer_id?: string | null;
+  return_to_id?: string | null;
   review_branch?: string | null;
   review_folder?: string | null;
   /** For a bug found in a review: the item it was found in. */
@@ -109,6 +118,8 @@ export interface Segment {
   id: number;
   round: number;
   kind: "work" | "review" | string;
+  /** Stable identity of the session; `session` is its historical label snapshot. */
+  session_id?: string | null;
   session: string;
   /** `ok`, `unknown` (a count is missing) or `shared` (the session had two open segments: the counts are split). */
   state: string;
@@ -141,9 +152,12 @@ export interface TaskEvent {
   at: string;
   kind: string;
   session: string | null;
+  /** Stable identity of the session; `session` remains its historical label snapshot. */
+  session_id?: string | null;
   text: string | null;
   /** Only on a `note` event: the session it was for, and what became of it. */
   to?: string | null;
+  to_id?: string | null;
   delivery?: "queued" | "delivered" | "dropped" | null;
   delivered_at?: string | null;
 }
@@ -199,6 +213,7 @@ export interface DashboardData {
     limited: { id: string; title: string; reason: string; agent: string | null; until: string | null }[];
   };
   agents: {
+    id?: string;
     name: string;
     display_name: string;
     role: string;
@@ -304,6 +319,8 @@ export interface Waiting {
 
 /** A registered session as `/ui/api/sessions` returns it. */
 export interface Session {
+  /** Stable server identity; the name is a mutable label. */
+  id: string;
   name: string;
   project: string;
   role: string;

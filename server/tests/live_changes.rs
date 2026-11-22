@@ -100,14 +100,14 @@ async fn opening_and_closing_a_wait_bumps_the_version() {
         tokio::spawn(common::within(async move { call(&app, Method::GET, "/api/wait?name=dev-1", None).await }))
     };
     let v1 = until(&s, "opening a wait", |v| v > v0).await;
-    assert!(s.live.waiting().contains("dev-1"));
+    assert_eq!(s.live.waiting().len(), 1);
 
     tokio::time::sleep(Duration::from_millis(300)).await; // outside the debounce window
     wait.abort();
     let _ = wait.await;
     let v2 = until(&s, "closing a wait", |v| v > v1).await;
     assert!(v2 > v1);
-    assert!(!s.live.waiting().contains("dev-1"), "the guard dropped with the connection");
+    assert!(s.live.waiting().is_empty(), "the guard dropped with the connection");
 }
 
 #[tokio::test]

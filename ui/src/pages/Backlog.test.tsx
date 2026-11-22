@@ -133,7 +133,7 @@ describe("Backlog table", () => {
     afterEach(() => vi.useRealTimers());
 
     const items = () => [
-      task("T-1", { title: "Unconfirmed", status: "in_progress", confirmed: false, holder: "dev-1" }),
+      task("T-1", { title: "Unconfirmed", status: "in_progress", confirmed: false, received_at: "2026-11-17T11:00:00.000Z", holder: "dev-1" }),
       task("T-2", { title: "Confirmed", status: "in_progress", confirmed: true, holder: "dev-2" }),
       task("T-3", { title: "Silent", status: "stalled", holder: "dev-3" }),
       task("T-4", { title: "Reviewing, unconfirmed", status: "reviewing", confirmed: false }),
@@ -145,12 +145,13 @@ describe("Backlog table", () => {
       mockBackend({ tasks: items() });
       renderWithApp(<Backlog />);
       await screen.findByRole("treegrid");
-      expect(within(row("T-1")).getByTestId("unconfirmed")).toHaveTextContent("Waiting for your confirmation");
-      expect(within(row("T-4")).getByTestId("unconfirmed")).toBeInTheDocument();
-      expect(within(row("T-2")).queryByTestId("unconfirmed")).not.toBeInTheDocument();
+      expect(within(row("T-1")).getByTestId("unconfirmed")).toHaveTextContent("Received, waiting for your confirmation");
+      expect(within(row("T-4")).getByTestId("unconfirmed")).toHaveTextContent("Queued in the thread, not received yet");
+      expect(within(row("T-2")).getByTestId("unconfirmed")).toHaveTextContent("Started");
+      expect(within(row("T-3")).getByTestId("unconfirmed")).toHaveTextContent("Started"); // stalled held item still shows its delivery state
       expect(within(row("T-5")).queryByTestId("unconfirmed")).not.toBeInTheDocument(); // todo: nobody holds it
       expect(within(row("T-6")).queryByTestId("unconfirmed")).not.toBeInTheDocument(); // a container: its status is computed
-      expect(screen.getAllByTestId("unconfirmed")).toHaveLength(2);
+      expect(screen.getAllByTestId("unconfirmed")).toHaveLength(4);
       expect(within(row("T-1")).getByText("In progress")).toBeInTheDocument(); // the status itself is plain in progress
     });
 

@@ -314,6 +314,7 @@ fn a_database_made_by_migration_9_is_indexed_by_migration_10_and_keeps_its_data(
              DROP TABLE task_search; ALTER TABLE tasks DROP COLUMN issue;",
         )
         .unwrap();
+        common::strip_identity_migration(&conn).unwrap();
         for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
@@ -321,7 +322,7 @@ fn a_database_made_by_migration_9_is_indexed_by_migration_10_and_keeps_its_data(
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 21, "migrations 10 to 20 ran");
+    assert_eq!(version, 24, "migrations 10 to 24 ran");
     for (word, id, field) in [("okapi", "T-1", "title"), ("capybara", "T-1", "description"), ("tapir", "T-1", "progress"), ("ocelot", "T-1", "feedback")] {
         assert_eq!(hit(&db.search(&text(word)).unwrap(), id).field.as_deref(), Some(field), "{word}");
     }

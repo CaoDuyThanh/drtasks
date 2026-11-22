@@ -9,11 +9,13 @@ import { useNow } from "@/lib/useNow";
  * A picked item is "in progress" at once, but the person may not have confirmed branch and folder
  * in the chat yet. This is a calm reminder, not a status: an icon and text, no alarm colour.
  */
-export function UnconfirmedMarker() {
+export function DeliveryStateMarker({ state }: { state: "queued" | "received" | "started" }) {
+  const label = state === "queued" ? "Queued in the thread, not received yet"
+    : state === "received" ? "Received, waiting for your confirmation" : "Started";
   return (
     <span data-testid="unconfirmed" className="inline-flex items-center gap-1 text-xs text-muted-foreground">
       <UserCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-      Waiting for your confirmation
+      {label}
     </span>
   );
 }
