@@ -4802,9 +4802,22 @@ impl Db {
             return Ok(Some(task));
         }
 
-        let candidates: Vec<(i64, Option<String>)> = {
+        let candidates: Vec<(i64, Option<String>, bool)> = {
             let mut stmt = tx.prepare(
-                "SELECT num, return_to_id FROM tasks \
+                "SELECT num, return_to_id, EXISTS( \
+                     SELECT 1 FROM sessions previous \
+                     WHERE previous.session_id = tasks.return_to_id \
+                       AND previous.retired_at IS NULL \
+                       AND previous.project = tasks.project \
+                       AND previous.role = tasks.assignee_role \
+                       AND (tasks.agent_id IS NULL OR tasks.agent_id = previous.session_id) \
+                       AND (previous.limited_until IS NULL OR previous.limited_until <= ?4) \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM tasks active \
+                           WHERE (active.holder_id = previous.session_id AND active.status = 'in_progress') \
+                              OR (active.reviewer_id = previous.session_id AND active.status = 'reviewing') \
+                       ) \
+                 ) FROM tasks \
                  WHERE status = 'todo' AND project = ?1 AND assignee_role = ?2 \
                    AND kind IN ('task', 'bug') AND ((agent IS NULL AND agent_id IS NULL) OR agent_id = ?3) \
                    AND NOT EXISTS (SELECT 1 FROM task_deps d \
@@ -4813,17 +4826,24 @@ impl Db {
                  ORDER BY priority DESC, num ASC",
             )?;
             let rows = stmt
-                .query_map(params![project, role, session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![project, role, session_id, now], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
         // a rejected item is offered first to the session that implemented it, while that
-        // session is waiting; otherwise to any idle session of the role
-        let next = candidates.into_iter().find(|(_, return_to)| match return_to {
-            Some(implementer) => implementer == &session_id || !listening.contains(implementer),
-            None => true,
+        // session is still an eligible, idle listener for this task; an ineligible, limited
+        // or busy implementer must not block an explicit pin or another worker of the role.
+        let next = candidates.into_iter().find(|(_, return_to, implementer_eligible)| {
+            match return_to {
+                Some(implementer) => {
+                    implementer == &session_id || !implementer_eligible || !listening.contains(implementer)
+                }
+                None => true,
+            }
         });
-        let Some((num, _)) = next else {
+        let Some((num, _, _)) = next else {
             tx.commit()?;
             return Ok(None);
         };

@@ -1,6 +1,6 @@
 //! Reviewer-role routing: a completed item with a reviewer role is handed to an idle reviewer.
 
-use drtasks_server::db::{AssignChange, Db, DbError};
+use drtasks_server::db::{AssignChange, Db, DbError, RegisterOptions};
 use drtasks_types::NewTask;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -339,6 +339,104 @@ fn a_rejected_item_goes_to_any_idle_session_when_the_implementer_is_not_listenin
     // and without any listening information the old behaviour holds
     db.release(&t, "dev-2").unwrap();
     assert_eq!(claim(&mut db, "dev-1"), Some(t));
+}
+
+#[test]
+fn a_rejected_item_does_not_wait_for_its_implementer_after_their_role_changes() {
+    let mut db = setup();
+    let t = db.create_task(work("A", None)).unwrap().id;
+    implement(&mut db, "dev-1", &t);
+    db.reject(&t, "fix").unwrap();
+    db.register(Some("dev-1"), "p1", "reviewer").unwrap();
+
+    let waiting = db.get_task(&t).unwrap().0.waiting.unwrap();
+    assert_eq!((waiting.reason.as_str(), waiting.role.as_str()), ("not_listening", "dev"));
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(t));
+}
+
+#[test]
+fn a_rejected_item_does_not_wait_for_its_implementer_after_they_change_projects() {
+    let mut db = setup();
+    let t = db.create_task(work("A", None)).unwrap().id;
+    implement(&mut db, "dev-1", &t);
+    db.reject(&t, "fix").unwrap();
+    db.register(Some("dev-1"), "p2", "dev").unwrap();
+
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(t));
+}
+
+#[test]
+fn a_rejected_item_can_be_reassigned_to_its_pin_while_the_old_worker_listens() {
+    let mut db = setup();
+    let t = db.create_task(work("A", None)).unwrap().id;
+    implement(&mut db, "dev-1", &t);
+    db.reject(&t, "fix").unwrap();
+    db.assign(&t, Some(Some("dev-2")), None).unwrap();
+
+    let waiting = db.get_task(&t).unwrap().0.waiting.unwrap();
+    assert_eq!((waiting.reason.as_str(), waiting.agent.as_deref()), ("pinned_not_listening", Some("dev-2")));
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(t));
+}
+
+#[test]
+fn a_limited_implementer_does_not_reserve_a_rejected_item() {
+    let mut db = setup();
+    db.register_with(
+        Some("dev-1"),
+        "p1",
+        "dev",
+        &RegisterOptions { session_key: Some("key-dev-1".into()), ..Default::default() },
+    )
+    .unwrap();
+    let t = db.create_task(work("A", None)).unwrap().id;
+    implement(&mut db, "dev-1", &t);
+    db.reject(&t, "fix").unwrap();
+    db.report_limit("key-dev-1", Some("2099-01-01T00:00:00.000Z")).unwrap();
+
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(t));
+}
+
+#[test]
+fn a_previous_worker_holding_work_does_not_reserve_a_rejected_item() {
+    let mut db = setup();
+    let rejected = db.create_task(work("Rejected", None)).unwrap().id;
+    implement(&mut db, "dev-1", &rejected);
+    db.reject(&rejected, "fix").unwrap();
+
+    let busy = db.create_task(work("Current work", None)).unwrap().id;
+    db.assign(&busy, None, Some(10)).unwrap();
+    assert_eq!(claim(&mut db, "dev-1"), Some(busy));
+
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(rejected));
+}
+
+#[test]
+fn a_previous_worker_reviewing_another_item_does_not_reserve_a_rejected_item() {
+    let mut db = setup();
+    let rejected = db.create_task(work("Rejected", None)).unwrap().id;
+    implement(&mut db, "dev-1", &rejected);
+
+    let mut review = work("Current review", Some("dev"));
+    review.agent = Some("dev-2".into());
+    review.priority = Some(10);
+    let review = db.create_task(review).unwrap().id;
+    implement(&mut db, "dev-2", &review);
+    assert_eq!(claim(&mut db, "dev-1"), Some(review));
+    db.reject(&rejected, "fix").unwrap();
+
+    let both = session_ids(&db, &["dev-1", "dev-2"]);
+    let dev2 = db.session_by_name("dev-2").unwrap().id;
+    assert_eq!(db.claim_for_listening(&dev2, &both).unwrap().map(|task| task.id), Some(rejected));
 }
 
 #[test]
