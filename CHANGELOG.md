@@ -1,0 +1,25 @@
+# CHANGELOG
+All notable changes to this project will be documented in this file.
+- **Added** - new features
+- **Changed** - updates to existing functionality
+- **Deprecated** - features soon to be removed
+- **Removed** - features removed in this release
+- **Fixed** - bug fixes
+
+
+## v1.0.1
+
+**Fixed**
+- Reassigned rejected tasks no longer wait for an ineligible previous worker.
+
+## v1.0.0
+
+**Added**
+- Task routing by project and role, with reviews and backlog management.
+- Task hierarchy, points, dependencies, tags, priorities, and assignee pins.
+- Blocked-work questions, notes, progress updates, and reviewer overrides.
+- Claude Code and Codex integrations through the CLI, MCP tools, and host bridge.
+- Session takeover, model settings, usage limits, and provider quotas.
+- Read-only dashboard, backlog, Kanban, Gantt, and session views.
+- Task search, attachments, issue links, and token cost tracking.
+- One-command deployment, database backups, and restore guidance.
