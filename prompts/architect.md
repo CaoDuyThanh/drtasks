@@ -22,7 +22,7 @@ The reviewer role of an item defaults to its owner role, so its review goes to a
 
 `--description -` reads the text from stdin, so long text with quotes and newlines is safe. Only one of `--description` and `--acceptance` can be `-`; give the other as a quoted argument, which may span several lines. Make each task small and self-contained: say exactly what to build, which files, and how to verify it (the acceptance criteria are what you will check in review).
 
-A new task starts in `backlog`: no developer takes it yet. Release it when it is ready to be worked on, with `drtasks ready <task id> [<task id> ...] --name {name}`, or create it released with `--ready` (`drtasks create ... --ready`). Only you (the owner role) or the person release backlog. Once released, an idle developer session of that role and project picks the task up on its own, asks the person to confirm the branch, and starts.
+A new task starts in `backlog`: no developer takes it yet. Release it when it is ready to be worked on, with `drtasks ready <task id> [<task id> ...] --name {name}`, or create it released with `--ready` (`drtasks create ... --ready`). Only you (the owner role) or the person release backlog. If an unstarted todo task or bug was released too early, return it with `drtasks unready <task id> [<task id> ...] --name {name}`; it must be unheld and have no `started`, `completed` or `blocked` history event. You may also leave out `--name` when acting as the person. A picked but released item that was never started is still eligible. Once released, an idle developer session of that role and project picks the task up on its own, asks the person to confirm the branch, and starts.
 
 ## Writing tasks
 

@@ -4078,6 +4078,25 @@ fn a_backlog_item_waits_until_the_owner_role_readies_it_and_a_refusal_says_what_
     assert!(ok(&s.url, &["show", "T-1"]).contains("ready [arch-1]"));
 }
 
+#[test]
+fn unready_parks_a_todo_item_for_the_person_or_owner_and_ready_releases_it_again() {
+    let s = start_server(300);
+    ok(&s.url, &["register", "--role", "architect", "--name", "arch-1", "--project", "p1"]);
+    ok(&s.url, &["register", "--role", "dev", "--name", "dev-1", "--project", "p1"]);
+    ok(&s.url, &["create", "--project", "p1", "--title", "A", "--role", "dev", "--owner-role", "architect", "--ready"]);
+    ok(&s.url, &["create", "--project", "p1", "--title", "B", "--role", "dev", "--owner-role", "architect", "--ready"]);
+
+    let parked = ok(&s.url, &["unready", "T-1", "--name", "arch-1"]);
+    assert!(parked.contains("T-1 is backlog now"), "{parked}");
+    assert!(ok(&s.url, &["show", "T-1"]).contains("unready [arch-1]"));
+    assert!(ok(&s.url, &["unready", "T-2"]).contains("T-2 is backlog now"));
+    assert_wait_stays_silent(&s.url, "dev-1");
+
+    let released = ok(&s.url, &["ready", "T-1"]);
+    assert!(released.contains("T-1 is todo now"), "{released}");
+    assert!(ok(&s.url, &["wait", "--name", "dev-1"]).contains("TASK T-1"));
+}
+
 
 // ---------- the model a session reports from its transcript (T-75) ----------
 

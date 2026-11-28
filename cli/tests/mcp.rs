@@ -238,7 +238,7 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 31] = [
+const ALL_TOOLS: [&str; 32] = [
     "drtasks_register",
     "drtasks_deregister",
     "drtasks_sessions_set",
@@ -268,6 +268,7 @@ const ALL_TOOLS: [&str; 31] = [
     "drtasks_tags",
     "drtasks_rename",
     "drtasks_ready",
+    "drtasks_unready",
     "drtasks_accounts",
     "drtasks_accounts_set",
 ];
@@ -442,6 +443,22 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     let (seen, stderr, _) = m.finish();
     assert!(seen.iter().all(|l| serde_json::from_str::<Value>(l).is_ok()), "stdout carries only JSON");
     assert!(stderr.is_empty() || !stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn unready_tool_parks_work_and_ready_makes_it_available_again() {
+    let url = start_server();
+    let mut m = spawn(&url);
+    m.initialize();
+    m.ok("drtasks_register", json!({"role":"architect", "project":"p1", "name":"arch-1"}));
+    m.ok("drtasks_register", json!({"role":"dev", "project":"p1", "name":"dev-1"}));
+    m.ok("drtasks_create", json!({"ready":true, "owner_role":"architect", "project":"p1", "title":"A", "role":"dev"}));
+
+    let parked = m.ok("drtasks_unready", json!({"ids":["T-1"], "name":"arch-1"}));
+    assert!(parked.contains("T-1 is backlog now"), "{parked}");
+    assert!(m.ok("drtasks_show", json!({"id":"T-1"})).contains("unready [arch-1]"));
+    m.ok("drtasks_ready", json!({"ids":["T-1"]}));
+    assert!(cli(&url, &["wait", "--name", "dev-1"]).contains("TASK T-1"));
 }
 
 #[test]

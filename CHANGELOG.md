@@ -7,6 +7,11 @@ All notable changes to this project will be documented in this file.
 - **Fixed** - bug fixes
 
 
+## v1.0.2
+
+**Fixed**
+- Unstarted todo tasks and bugs can be returned safely to backlog with `drtasks unready`.
+
 ## v1.0.1
 
 **Fixed**

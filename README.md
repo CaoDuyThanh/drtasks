@@ -155,7 +155,7 @@ drtasks sessions       # state: listening, busy, stalled or idle; what each hold
 
 | Status | Meaning |
 | --- | --- |
-| `backlog` | created, not released yet: no session takes it until `drtasks ready` (or `create --ready`); a container is in backlog while all of its work is |
+| `backlog` | created or returned, not released yet: no session takes it until `drtasks ready` (or `create --ready`); a container is in backlog while all of its work is |
 | `todo` | in the queue |
 | `blocked` | `todo` with dependencies that are not `done` yet (computed); it is not handed out |
 | `in_progress` | a session picked it up. **Picking means in progress**: the status changes the moment `wait` hands the task over |
@@ -262,6 +262,8 @@ drtasks wait --name dev-1
 ```
 
 Released when it is created: `drtasks create ... --ready` (the same item goes straight to `todo`, and an idle developer picks it up at once). Released by the person: `drtasks ready T-5` without `--name`. A session of another role is refused.
+
+If a task or bug was released too early, return it with `drtasks unready T-5 [T-6 ...] [--name architect-2]`. It goes back to `backlog`, where no session can pick it up; `drtasks ready` releases it again. Only the person or a same-project session of its owner role may do this. It is allowed only when nobody holds it and its history has no `started`, `completed` or `blocked` event; a task that was picked and released before it started is still eligible. A task with unfinished dependencies may show `blocked` before it is returned. Containers follow their children and cannot be returned directly. The command keeps the item's other fields and history and records a `Returned to backlog` event; the web UI remains read-only.
 
 ```bash
 drtasks create --title "Add the thing" --role dev --points 3 --acceptance "1. The thing works

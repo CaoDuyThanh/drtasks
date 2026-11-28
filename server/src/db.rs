@@ -5036,6 +5036,82 @@ impl Db {
         self.decorate(task)
     }
 
+    /// `todo` → `backlog`: return an unheld, never-started task or bug to the backlog. As the
+    /// owner role of the item (`session`, same project) or as the person (`None`). The state
+    /// check and update share an Immediate transaction so a concurrent pickup cannot be stolen.
+    pub fn unready(&mut self, id: &str, session: Option<&str>) -> Result<Task> {
+        let now = self.now()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = load_task(&tx, id)?;
+        if is_container(&task.kind) {
+            return Err(DbError::Invalid(format!(
+                "{id} is {}: return the tasks and bugs below it to the backlog; containers follow their work items",
+                with_article(&task.kind)
+            )));
+        }
+        if task.status == "cancelled" {
+            return Err(cancelled_error(&task));
+        }
+        if task.status == "done" {
+            return Err(DbError::Conflict(format!("{id} is done and cannot be returned to the backlog")));
+        }
+        if task.status == "backlog" {
+            return Err(DbError::Conflict(format!("{id} is already in backlog")));
+        }
+        if task.status == "in_progress" {
+            return Err(DbError::Conflict(format!(
+                "{id} is held by {}; release it before returning it to the backlog",
+                task.holder.as_deref().unwrap_or("an unknown session")
+            )));
+        }
+        if matches!(task.status.as_str(), "in_review" | "reviewing") {
+            return Err(DbError::Conflict(format!(
+                "{id} is {} and cannot be returned to the backlog",
+                if task.status == "reviewing" { "being reviewed" } else { "in review" }
+            )));
+        }
+        if !matches!(task.status.as_str(), "todo" | "blocked") {
+            return Err(DbError::Conflict(format!(
+                "{id} is {}; only an unstarted todo item can be returned to the backlog",
+                task.status
+            )));
+        }
+        let num = parse_num(id).expect("validated by load_task");
+        let started: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_num = ?1 AND kind IN ('started', 'completed', 'blocked'))",
+            params![num],
+            |row| row.get(0),
+        )?;
+        if started {
+            return Err(DbError::Conflict(format!(
+                "{id} was previously started and cannot be returned to the backlog"
+            )));
+        }
+        if let Some(name) = session {
+            let by = session_by_name(&tx, name)?;
+            if task.owner_role.is_none() || task.owner_role.as_deref() != Some(by.role.as_str()) || by.project != task.project {
+                return Err(DbError::Conflict(format!(
+                    "{name} is not the owner role ({}) of {id}: only the owner role returns its todo items to backlog (or the person, without --name)",
+                    task.owner_role.as_deref().unwrap_or("none")
+                )));
+            }
+        }
+        tx.execute(
+            &format!("UPDATE tasks SET status = 'backlog', pin_wait_since = NULL, updated_at = {NOW} WHERE num = ?1"),
+            params![num],
+        )?;
+        add_event(&tx, num, "unready", session, None)?;
+        if let Some(name) = session {
+            touch(&tx, name)?;
+            touch_agent(&tx, name, &now)?;
+        }
+        let task = load_task(&tx, id)?;
+        tx.commit()?;
+        self.decorate(task)
+    }
+
     /// Give a held task (`in_progress`, confirmed or not) back to the queue.
     pub fn release(&mut self, id: &str, session: &str) -> Result<Task> {
         let now = self.now()?;
@@ -6032,6 +6108,184 @@ mod tests {
         db.start(&t1.id, "dev-1", "master", "/w").unwrap();
         // in progress: nothing more, even though T-2 is waiting
         assert!(db.claim_for("dev-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn unready_moves_an_unstarted_blocked_item_back_without_losing_its_metadata() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register_with(Some("dev-1"), "p1", "dev", &RegisterOptions {
+            session_key: Some("key-dev-1".into()), ..Default::default()
+        }).unwrap();
+        db.register(Some("rev-1"), "p1", "reviewer").unwrap();
+        let epic = db.create_task(NewTask {
+            project: "p1".into(), title: "epic".into(), kind: Some("epic".into()),
+            owner_role: Some("architect".into()), ..Default::default()
+        }).unwrap();
+        let feature = db.create_task(NewTask {
+            project: "p1".into(), title: "feature".into(), kind: Some("feature".into()),
+            parent: Some(epic.id.clone()), ..Default::default()
+        }).unwrap();
+        let story = db.create_task(NewTask {
+            project: "p1".into(), title: "story".into(), kind: Some("story".into()),
+            parent: Some(feature.id.clone()), ..Default::default()
+        }).unwrap();
+        let dep = db.create_task(NewTask { ready: false, ..nt("p1", "dependency", "dev") }).unwrap();
+        let item = db.create_task(NewTask {
+            parent: Some(story.id.clone()), depends_on: Some(vec![dep.id.clone()]),
+            tags: Some(vec!["backend".into()]), agent: Some("dev-1".into()),
+            priority: Some(7), reviewer_role: Some("reviewer".into()),
+            reviewer_agent: Some("rev-1".into()), ..nt("p1", "park me", "dev")
+        }).unwrap();
+        let num = parse_num(&item.id).unwrap();
+        db.report_limit("key-dev-1", Some("2099-01-01T00:00:00.000Z")).unwrap();
+        let pin_wait_since: Option<String> = db.conn.query_row("SELECT pin_wait_since FROM tasks WHERE num = ?1", [num], |row| row.get(0)).unwrap();
+        assert!(pin_wait_since.is_some(), "a pinned limited agent starts the wait clock");
+        assert_eq!(db.get_task(&item.id).unwrap().0.status, "blocked");
+        assert!(db.claim_for("dev-1").unwrap().is_none());
+        let original_history: Vec<_> = db.get_task(&item.id).unwrap().1.into_iter()
+            .map(|event| (event.kind, event.session, event.text)).collect();
+
+        let parked = db.unready(&item.id, Some("arch-1")).unwrap();
+
+        assert_eq!(parked.status, "backlog");
+        assert_eq!(parked.title, item.title);
+        assert_eq!(parked.parent, item.parent);
+        assert_eq!(parked.depends_on, item.depends_on);
+        assert_eq!(parked.tags, item.tags);
+        assert_eq!(parked.agent, item.agent);
+        assert_eq!(parked.priority, item.priority);
+        assert_eq!(parked.reviewer_role, item.reviewer_role);
+        assert_eq!(parked.reviewer_agent, item.reviewer_agent);
+        assert_eq!(db.get_task(&story.id).unwrap().0.status, "backlog");
+        let pin_wait_since: Option<String> = db.conn.query_row("SELECT pin_wait_since FROM tasks WHERE num = ?1", [num], |row| row.get(0)).unwrap();
+        assert_eq!(pin_wait_since, None);
+        let (_, events) = db.get_task(&item.id).unwrap();
+        let preserved_history: Vec<_> = events.iter().take(original_history.len())
+            .map(|event| (event.kind.clone(), event.session.clone(), event.text.clone())).collect();
+        assert_eq!(preserved_history, original_history);
+        let event = events.iter().rev().find(|event| event.kind == "unready").unwrap();
+        assert_eq!(event.session.as_deref(), Some("arch-1"));
+        assert!(db.claim_for("dev-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn unready_accepts_a_picked_then_released_item_before_start() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let item = db.create_task(nt("p1", "picked then returned", "dev")).unwrap();
+        assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, item.id);
+        db.release(&item.id, "dev-1").unwrap();
+
+        assert_eq!(db.unready(&item.id, None).unwrap().status, "backlog");
+        assert!(db.claim_for("dev-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn unready_does_not_hand_a_pinned_item_to_its_eligible_agent_until_ready() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let item = db.create_task(NewTask { agent: Some("dev-1".into()), ..nt("p1", "pinned", "dev") }).unwrap();
+
+        assert_eq!(db.unready(&item.id, None).unwrap().status, "backlog");
+        assert!(db.claim_for("dev-1").unwrap().is_none(), "the pinned eligible agent cannot take backlog work");
+        db.ready(&item.id, None).unwrap();
+        assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, item.id);
+    }
+
+    #[test]
+    fn unready_refuses_a_picked_item_and_keeps_its_holder() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let item = db.create_task(nt("p1", "picked", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap();
+
+        let error = db.unready(&item.id, None).unwrap_err();
+
+        assert!(format!("{error}").contains("dev-1"));
+        let held = db.get_task(&item.id).unwrap().0;
+        assert_eq!(held.status, "in_progress");
+        assert_eq!(held.holder.as_deref(), Some("dev-1"));
+    }
+
+    #[test]
+    fn unready_accepts_a_bug_as_the_person_and_refuses_wrong_owner_sessions() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("arch-p2"), "p2", "architect").unwrap();
+        let bug = db.create_task(NewTask { kind: Some("bug".into()), ..nt("p1", "bug", "dev") }).unwrap();
+        let before = db.get_task(&bug.id).unwrap().1.len();
+
+        let wrong_role = db.unready(&bug.id, Some("dev-1")).unwrap_err();
+        assert!(format!("{wrong_role}").contains("not the owner role"));
+        let wrong_project = db.unready(&bug.id, Some("arch-p2")).unwrap_err();
+        assert!(format!("{wrong_project}").contains("not the owner role"));
+        assert_eq!(db.get_task(&bug.id).unwrap().1.len(), before, "refusals write no history");
+        assert_eq!(db.unready(&bug.id, None).unwrap().status, "backlog");
+    }
+
+    #[test]
+    fn unready_refuses_backlog_cancelled_containers_done_and_reviews_with_clear_reasons() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register(Some("rev-1"), "p1", "reviewer").unwrap();
+
+        let backlog = db.create_task(NewTask { ready: false, ..nt("p1", "backlog", "dev") }).unwrap();
+        assert!(format!("{}", db.unready(&backlog.id, None).unwrap_err()).contains("already in backlog"));
+        let cancelled = db.create_task(nt("p1", "cancelled", "dev")).unwrap();
+        db.cancel(&cancelled.id, None, "drop").unwrap();
+        assert!(format!("{}", db.unready(&cancelled.id, None).unwrap_err()).contains("cancelled"));
+        let epic = db.create_task(NewTask { kind: Some("epic".into()), project: "p1".into(), title: "epic".into(), owner_role: Some("architect".into()), ..Default::default() }).unwrap();
+        assert!(format!("{}", db.unready(&epic.id, None).unwrap_err()).contains("containers follow their work items"));
+
+        let done = db.create_task(nt("p1", "done", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&done.id, "dev-1", "main", "/w").unwrap();
+        db.complete(&done.id, "dev-1", "done").unwrap();
+        db.approve(&done.id, None).unwrap();
+        assert!(format!("{}", db.unready(&done.id, None).unwrap_err()).contains("done"));
+
+        let review = db.create_task(NewTask { reviewer_role: Some("reviewer".into()), ..nt("p1", "review", "dev") }).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&review.id, "dev-1", "main", "/w").unwrap();
+        db.complete(&review.id, "dev-1", "done").unwrap();
+        assert!(format!("{}", db.unready(&review.id, None).unwrap_err()).contains("in review"));
+
+        db.claim_for("rev-1").unwrap();
+        assert_eq!(db.get_task(&review.id).unwrap().0.status, "reviewing");
+        assert!(format!("{}", db.unready(&review.id, None).unwrap_err()).contains("being reviewed"));
+    }
+
+    #[test]
+    fn unready_refuses_started_rejected_and_answered_items() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        let started = db.create_task(nt("p1", "started then released", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&started.id, "dev-1", "main", "/w").unwrap();
+        db.release(&started.id, "dev-1").unwrap();
+        assert!(format!("{}", db.unready(&started.id, None).unwrap_err()).contains("previously started"));
+        db.conn.execute("UPDATE tasks SET status = 'backlog' WHERE num = ?1", [parse_num(&started.id).unwrap()]).unwrap();
+
+        let rejected = db.create_task(nt("p1", "rejected", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&rejected.id, "dev-1", "main", "/w").unwrap();
+        db.complete(&rejected.id, "dev-1", "done").unwrap();
+        db.reject(&rejected.id, "fix").unwrap();
+        assert!(format!("{}", db.unready(&rejected.id, None).unwrap_err()).contains("previously started"));
+        db.conn.execute("UPDATE tasks SET status = 'backlog' WHERE num = ?1", [parse_num(&rejected.id).unwrap()]).unwrap();
+
+        let answered = db.create_task(nt("p1", "answered", "dev")).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&answered.id, "dev-1", "main", "/w").unwrap();
+        db.complete_with(&answered.id, "dev-1", "question", true).unwrap();
+        db.reject(&answered.id, "answer").unwrap();
+        assert!(format!("{}", db.unready(&answered.id, None).unwrap_err()).contains("previously started"));
     }
 
     #[test]
