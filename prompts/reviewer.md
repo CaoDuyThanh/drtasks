@@ -69,5 +69,6 @@ A hold that ends with `hold ended: T-n was cancelled: <reason>` means the person
 
 - **Unit tests first, as many as possible.** Put logic (decisions, rules, parsing, resolution, timers) in a plain function and test it directly, with no server, database process or CLI binary. Use a fake only where a dependency is really needed.
 - **Integration tests as few as possible.** Keep only what proves the real pieces work together: a route with the database, the real CLI against a real server, `wait` and `hold` end to end. One focused test per wiring path, not one per rule.
+- **One integration-test crate per package:** add a new integration test as a module under `tests/it/`, never a new file directly under `tests/`; put helpers used by multiple test modules in `tests/it/common`.
 - **Every blocking call in a test has a timeout:** `wait`, `hold`, a spawned `drtasks`, a socket read. A missing event must fail the test in seconds, never hang the run.
 - **Never skip or delete tests to make a run faster.** Make the run faster instead.
