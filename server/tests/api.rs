@@ -115,6 +115,33 @@ async fn rating_route_and_approve_rating_return_rating_fields() {
 }
 
 #[tokio::test]
+async fn reopen_route_requires_reason_and_returns_reopened_task_and_dependents() {
+    let app = app(1);
+    register(&app, "dev-1", "dev").await;
+    let (status, created) = post(
+        &app,
+        "/api/tasks",
+        json!({"ready":true,"owner_role":"architect","project":"p1","title":"A","assignee_role":"dev","points":2.0}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(get(&app, "/api/wait?name=dev-1").await.0, StatusCode::OK);
+    assert_eq!(post(&app, &format!("/api/tasks/{id}/start"), json!({"name":"dev-1","branch":"b","folder":"/f"})).await.0, StatusCode::OK);
+    assert_eq!(post(&app, &format!("/api/tasks/{id}/complete"), json!({"name":"dev-1","feedback":"implemented"})).await.0, StatusCode::OK);
+    assert_eq!(post(&app, &format!("/api/tasks/{id}/approve"), json!({})).await.0, StatusCode::OK);
+
+    let (status, response) = post(&app, &format!("/api/tasks/{id}/reopen"), json!({"reason":"bug remains"})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["task"]["status"], "todo");
+    assert!(response["unchanged_dependents"].as_array().unwrap().is_empty());
+    let (_, shown) = get(&app, &format!("/api/tasks/{id}" )).await;
+    assert_eq!(shown["task"]["finished_at"], Value::Null);
+    assert_eq!(shown["events"].as_array().unwrap().last().unwrap()["kind"], "reopened");
+    let (status, _) = post(&app, &format!("/api/tasks/{id}/reopen"), json!({"reason":"  "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn health_is_open_and_api_needs_token() {
     let app = app(300);
     let (s, v) = call(&app, Method::GET, "/health", None, None).await;

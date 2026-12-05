@@ -15,6 +15,7 @@ const LABELS: Record<string, string> = {
   approved: "Approved",
   released: "Released",
   cancelled: "Cancelled",
+  reopened: "Reopened",
   note: "Note",
   issue: "Issue changed",
   edited: "Edited",

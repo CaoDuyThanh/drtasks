@@ -391,6 +391,7 @@ fn a_database_made_by_migration_10_gets_the_column_and_keeps_its_data_and_its_se
     {
         // what migration 10 left: no `issue` column, the search table without an issue column
         let conn = Connection::open(&path).unwrap();
+        common::strip_identity_migration(&conn).unwrap();
         conn.execute_batch(
             "DROP TABLE IF EXISTS work_segments; DROP TABLE IF EXISTS attachments; DROP TABLE IF EXISTS attachment_blobs;
              DROP TRIGGER IF EXISTS task_search_insert; DROP TRIGGER IF EXISTS task_search_update;
@@ -406,7 +407,6 @@ fn a_database_made_by_migration_10_gets_the_column_and_keeps_its_data_and_its_se
              INSERT INTO task_search (rowid, title, description, acceptance) SELECT num, title, description, acceptance FROM tasks WHERE num = 2;",
         )
         .unwrap();
-        common::strip_identity_migration(&conn).unwrap();
         for sql in ["ALTER TABLE tasks DROP COLUMN owner_role", "ALTER TABLE tasks DROP COLUMN created_by", "ALTER TABLE sessions DROP COLUMN limited_until", "ALTER TABLE sessions DROP COLUMN limit_reported_at", "ALTER TABLE sessions DROP COLUMN codex_thread", "ALTER TABLE sessions DROP COLUMN codex_seen_at", "ALTER TABLE sessions DROP COLUMN account_id", "ALTER TABLE tasks DROP COLUMN acked_at", "ALTER TABLE tasks DROP COLUMN pin_wait_since", "ALTER TABLE tasks DROP COLUMN reviewer_required", "ALTER TABLE tasks DROP COLUMN reviewer_defaulted", "ALTER TABLE sessions DROP COLUMN model", "ALTER TABLE sessions DROP COLUMN model_updated_at", "ALTER TABLE sessions DROP COLUMN effort", "ALTER TABLE sessions DROP COLUMN effort_updated_at", "ALTER TABLE tasks DROP COLUMN blocked"] {
             let _ = conn.execute(sql, []); // migration 14 will add them again
         }
@@ -414,7 +414,7 @@ fn a_database_made_by_migration_10_gets_the_column_and_keeps_its_data_and_its_se
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.issue.clone(), t.issue_label.clone()), ("Old item about an okapi", None, None));
     for (word, field) in [("okapi", "title"), ("tapir", "progress"), ("ocelot", "feedback")] {

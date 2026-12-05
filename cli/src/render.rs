@@ -779,7 +779,7 @@ pub fn task_detail(
 fn field_label(field: &str) -> &str {
     match field {
         "acceptance" => "acceptance criteria",
-        "review" => "review comment",
+        "review" => "review comment or reopen reason",
         "cancel" => "cancel reason",
         "progress" => "progress note",
         "issue" => "issue link",

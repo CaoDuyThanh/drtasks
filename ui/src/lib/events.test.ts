@@ -15,6 +15,7 @@ describe("eventLabel", () => {
     expect(eventLabel("blocked")).toBe("Blocked: question");
     expect(eventLabel("answered")).toBe("Answered");
     expect(eventLabel("approved")).toBe("Approved");
+    expect(eventLabel("reopened")).toBe("Reopened");
     expect(eventLabel("released")).toBe("Released");
     expect(eventLabel("tagged")).toBe("Tag added");
     expect(eventLabel("untagged")).toBe("Tag removed");

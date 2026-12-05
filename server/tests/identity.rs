@@ -432,7 +432,7 @@ fn a_version_6_database_gets_the_identity_columns_and_old_sessions_keep_working(
     }
     let conn = Connection::open(&path).unwrap();
     let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(ver, 25);
+    assert_eq!(ver, 26);
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('sessions')")
         .unwrap()

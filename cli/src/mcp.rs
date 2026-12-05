@@ -727,6 +727,18 @@ fn tools() -> Vec<Tool> {
             ],
         },
         Tool {
+            name: "drtasks_reopen",
+            sub: "reopen",
+            read_only: false,
+            desc: "Reopen a done task or bug with a required reason. The item goes to todo unless backlog=true; cancelled items remain final. Only the owner-role session or the person may reopen it.",
+            args: vec![
+                id_arg(),
+                arg("reason", "--reason", Kind::Str, true, true, "Why corrective work is needed."),
+                arg("backlog", "--backlog", Kind::Bool, false, false, "Return it to backlog instead of making it eligible now."),
+                optional_name_arg("Your session name when you are the owner role; leave it out for the person."),
+            ],
+        },
+        Tool {
             name: "drtasks_ready",
             sub: "ready",
             read_only: false,

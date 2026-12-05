@@ -60,7 +60,7 @@ const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 25] = [
+const MIGRATIONS: [&str; 26] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -447,6 +447,12 @@ const MIGRATIONS: [&str; 25] = [
     // 25: one optional quality rating for a completed work item, never per worker.
     "ALTER TABLE tasks ADD COLUMN rating INTEGER CHECK (rating BETWEEN 1 AND 10);
      ALTER TABLE tasks ADD COLUMN rating_comment TEXT;",
+    // 26: index the reason on a reopened item using the existing review search field.
+    "CREATE TRIGGER task_search_reopened AFTER INSERT ON task_events
+     WHEN new.kind = 'reopened' AND new.text IS NOT NULL BEGIN
+         UPDATE task_search SET review = CASE WHEN COALESCE(review, '') = '' THEN new.text ELSE review || char(10) || new.text END
+         WHERE rowid = new.task_num;
+     END;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -1017,6 +1023,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             )));
         }
         if version == latest {
+            drop(tx);
             return Ok(());
         }
         tx.execute_batch(MIGRATIONS[version as usize])?;
@@ -1054,7 +1061,7 @@ struct Rollup {
 }
 
 impl Rollup {
-    fn add_work_item(&mut self, points: Option<f64>, status: &str, rating: Option<i64>, line: Option<&Timeline>) {
+    fn add_work_item(&mut self, points: Option<f64>, status: &str, rating: Option<i64>, reopened: bool, line: Option<&Timeline>) {
         if let Some(l) = line {
             self.first_start = earlier(self.first_start.take(), l.first.clone());
             if status == "done" {
@@ -1083,6 +1090,7 @@ impl Rollup {
                 self.done_points += points.unwrap_or(0.0);
             }
             "in_progress" | "in_review" | "reviewing" => self.active += 1,
+            "todo" if reopened => self.active += 1,
             "backlog" => self.backlog += 1,
             _ => {}
         }
@@ -1231,7 +1239,9 @@ fn apply_timeline(task: &mut Task, line: Option<&Timeline>) {
 /// newest to the oldest sees every child before its parent and can add it up the chain.
 fn rollups(conn: &Connection) -> Result<HashMap<i64, Rollup>> {
     let mut stmt = conn.prepare(
-        "SELECT num, parent_num, kind, points, status, rating FROM tasks ORDER BY num DESC",
+        "SELECT t.num, t.parent_num, t.kind, t.points, t.status, t.rating,
+                COALESCE((SELECT e.kind FROM task_events e WHERE e.task_num = t.num AND e.kind IN ('reopened', 'approved') ORDER BY e.id DESC LIMIT 1), '') = 'reopened'
+         FROM tasks t ORDER BY t.num DESC",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -1242,16 +1252,17 @@ fn rollups(conn: &Connection) -> Result<HashMap<i64, Rollup>> {
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<i64>>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let lines = timelines(conn, None)?;
     let mut pending: HashMap<i64, Rollup> = HashMap::new();
     let mut containers: HashMap<i64, Rollup> = HashMap::new();
-    for (num, parent, kind, points, status, rating) in rows {
+    for (num, parent, kind, points, status, rating, reopened) in rows {
         let mut own = pending.remove(&num).unwrap_or_default();
         if !is_container(&kind) {
-            own.add_work_item(points, &status, rating, lines.get(&num));
+            own.add_work_item(points, &status, rating, reopened, lines.get(&num));
         }
         if let Some(p) = parent {
             pending.entry(p).or_default().merge(&own);
@@ -1367,6 +1378,19 @@ pub struct Edited {
 pub struct Cancelled {
     pub task: Task,
     pub cancelled: Vec<String>,
+}
+
+/// What `reopen` did: the reopened item and dependents that remain active and unchanged.
+#[derive(Debug, Clone)]
+pub struct Reopened {
+    pub task: Task,
+    pub unchanged_dependents: Vec<UnchangedDependent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnchangedDependent {
+    pub id: String,
+    pub status: String,
 }
 
 /// A ping the server has just recorded: `holder` is asked whether it still works on `task`.
@@ -5169,6 +5193,61 @@ impl Db {
         self.decorate(task)
     }
 
+    /// Reopen a completed task or bug. The owner role in the same project (or the person)
+    /// may return it to `todo` or `backlog`. The transition and event are atomic.
+    pub fn reopen(&mut self, id: &str, reason: &str, to_backlog: bool, session: Option<&str>) -> Result<Reopened> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(DbError::Invalid("a reopen reason is required: say what corrective work is needed".into()));
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = load_task(&tx, id)?;
+        if is_container(&task.kind) {
+            return Err(DbError::Invalid(format!("{id} is a container; reopen its done tasks or bugs; containers follow their work items")));
+        }
+        if !matches!(task.kind.as_str(), "task" | "bug") {
+            return Err(DbError::Invalid(format!("{id} is {}; only a done task or bug can be reopened", task.kind)));
+        }
+        if task.status == "cancelled" {
+            return Err(DbError::Conflict(format!("{id} is cancelled and cancellation is final")));
+        }
+        if task.status != "done" {
+            return Err(DbError::Conflict(format!("{id} is {}; only a done task or bug can be reopened", task.status)));
+        }
+        if let Some(name) = session {
+            let by = session_by_name(&tx, name)?;
+            if task.owner_role.as_deref() != Some(by.role.as_str()) || by.project != task.project {
+                return Err(DbError::Conflict(format!(
+                    "{name} is not the owner role ({}) of {id}: only the owner role reopens done items (or the person, without --name)",
+                    task.owner_role.as_deref().unwrap_or("none")
+                )));
+            }
+        }
+
+        let num = parse_num(id).expect("validated by load_task");
+        let mut stmt = tx.prepare(
+            "SELECT num, status FROM tasks WHERE num IN \
+             (SELECT task_num FROM task_deps WHERE depends_on_num = ?1) \
+             AND status IN ('in_progress', 'in_review', 'reviewing', 'done') ORDER BY num",
+        )?;
+        let unchanged_dependents = stmt.query_map(params![num], |r| {
+            let dependent_num: i64 = r.get(0)?;
+            Ok(UnchangedDependent { id: format!("T-{dependent_num}"), status: r.get(1)? })
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let status = if to_backlog { "backlog" } else { "todo" };
+        tx.execute(
+            &format!("UPDATE tasks SET status = ?2, return_to = worker, return_to_id = worker_id, blocked = 0, \
+                      review_branch = NULL, review_folder = NULL, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
+            params![num, status],
+        )?;
+        let event_text = format!("{reason}\n\n{} active dependents left unchanged.", unchanged_dependents.len());
+        add_event(&tx, num, "reopened", session, Some(&event_text))?;
+        tx.commit()?;
+        Ok(Reopened { task: load_task(&self.conn, id)?, unchanged_dependents })
+    }
+
     /// Set the one overall rating of a completed task or bug. As with `ready` and `unready`,
     /// the person may act without a session, otherwise the same-project owner role is required.
     pub fn rate(&mut self, id: &str, rating: i64, comment: Option<&str>, session: Option<&str>) -> Result<Task> {
@@ -6290,7 +6369,7 @@ mod tests {
         let path = temp_db_path("rating-migration");
         let mut db = Db::open(&path).unwrap();
         let item = db.create_task(nt("p1", "Legacy row", "dev")).unwrap();
-        db.conn.execute_batch("ALTER TABLE tasks DROP COLUMN rating_comment; ALTER TABLE tasks DROP COLUMN rating; PRAGMA user_version=24;").unwrap();
+        db.conn.execute_batch("ALTER TABLE tasks DROP COLUMN rating_comment; ALTER TABLE tasks DROP COLUMN rating; DROP TRIGGER task_search_reopened; PRAGMA user_version=24;").unwrap();
         drop(db);
 
         let migrated = Db::open(&path).unwrap();
@@ -6298,6 +6377,27 @@ mod tests {
         assert_eq!(task.title, "Legacy row");
         assert_eq!(task.rating, None);
         assert_eq!(task.rating_comment, None);
+        drop(migrated);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_26_installs_reopened_reason_search_trigger() {
+        let path = temp_db_path("reopen-search-migration");
+        let mut db = Db::open(&path).unwrap();
+        let item = db.create_task(nt("p1", "Legacy completed item", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&item.id).unwrap()]).unwrap();
+        db.conn.execute_batch("DROP TRIGGER task_search_reopened; PRAGMA user_version=25;").unwrap();
+        drop(db);
+
+        let mut migrated = Db::open(&path).unwrap();
+        assert_eq!(migrated.reopen(&item.id, "searchable corrective reason", false, None).unwrap().task.status, "todo");
+        let indexed: bool = migrated.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_search WHERE rowid = ?1 AND review MATCH 'corrective')",
+            [parse_num(&item.id).unwrap()],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(indexed, "migration 26 installed the reopen search trigger");
         drop(migrated);
         let _ = std::fs::remove_file(path);
     }
@@ -6903,6 +7003,30 @@ mod tests {
 mod rule_tests {
     use super::*;
 
+    fn nt(project: &str, title: &str, role: &str) -> NewTask {
+        NewTask {
+            ready: true,
+            project: project.into(),
+            title: title.into(),
+            description: format!("desc of {title}"),
+            acceptance: format!("accept {title}"),
+            assignee_role: role.into(),
+            points: Some(3.0),
+            kind: None,
+            parent: None,
+            tags: None,
+            agent: None,
+            priority: None,
+            depends_on: None,
+            reviewer_role: None,
+            reviewer_agent: None,
+            found_in: None,
+            issue: None,
+            owner_role: Some("architect".into()),
+            name: None,
+        }
+    }
+
     fn digest_item(num: i64, id: &str, section: &'static str, since: f64, reason: &str) -> AttentionDigestItem {
         AttentionDigestItem {
             num,
@@ -7055,5 +7179,223 @@ mod rule_tests {
         assert_eq!(reviewer_for_new(Some("qa"), Some("lead")), (Some("qa".into()), false));
         assert_eq!(reviewer_for_new(None, Some("lead")), (Some("lead".into()), true));
         assert_eq!(reviewer_for_new(None, None), (None, false));
+    }
+
+    #[test]
+    fn reopen_preserves_history_rating_and_metadata_and_routes_back_to_last_worker() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        let mut item = nt("p1", "Fix regression", "dev");
+        item.tags = Some(vec!["urgent".into()]);
+        item.agent = Some("dev-1".into());
+        item.reviewer_role = Some("architect".into());
+        item.reviewer_agent = Some("arch-1".into());
+        let item = db.create_task(item).unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&item.id, "dev-1", "main", "/work").unwrap();
+        db.complete(&item.id, "dev-1", "first implementation").unwrap();
+        db.reject(&item.id, "needs one more correction").unwrap();
+        db.claim_for("dev-1").unwrap();
+        db.start(&item.id, "dev-1", "main", "/work").unwrap();
+        db.complete(&item.id, "dev-1", "corrected implementation").unwrap();
+        db.approve_as_with_rating(&item.id, None, Some("approved"), false, Some(8), Some("good" )).unwrap();
+        let segments_before_reopen = db.get_task(&item.id).unwrap().0.cost.as_ref().unwrap().segments.len();
+
+        let reopened = db.reopen(&item.id, "regression remains", false, Some("arch-1")).unwrap();
+        assert_eq!(reopened.task.status, "todo");
+        assert_eq!(reopened.task.title, item.title);
+        assert_eq!(reopened.task.description, item.description);
+        assert_eq!(reopened.task.acceptance, item.acceptance);
+        assert_eq!(reopened.task.points, item.points);
+        assert_eq!(reopened.task.assignee_role, item.assignee_role);
+        assert_eq!(reopened.task.tags, item.tags);
+        assert_eq!(reopened.task.agent_id, item.agent_id);
+        assert_eq!(reopened.task.reviewer_agent_id, item.reviewer_agent_id);
+        assert!(reopened.task.return_to_id.is_some());
+        assert_eq!(reopened.task.rating, Some(8.0));
+        assert_eq!(reopened.task.review_rounds, 1);
+        assert_eq!(reopened.task.cost.as_ref().unwrap().segments.len(), segments_before_reopen);
+        assert!(reopened.task.finished_at.is_none());
+        let (_, events) = db.get_task(&item.id).unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "reopened").count(), 1);
+        assert!(events.iter().any(|e| e.kind == "completed" && e.text.as_deref() == Some("first implementation")));
+        assert!(events.last().unwrap().text.as_deref().unwrap().starts_with("regression remains"));
+        let indexed: bool = db.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_search WHERE task_search MATCH 'regression' AND rowid = ?1)",
+            [parse_num(&item.id).unwrap()],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(indexed, "reopen reasons remain searchable");
+        db.claim_for("dev-1").unwrap();
+        db.start(&item.id, "dev-1", "main", "/work").unwrap();
+        db.complete(&item.id, "dev-1", "corrected implementation").unwrap();
+        let approved_again = db.approve_as_with_rating(&item.id, None, Some("approved again"), false, None, None).unwrap();
+        assert_eq!(approved_again.status, "done");
+        assert_eq!(approved_again.rating, Some(8.0));
+        assert_eq!(approved_again.review_rounds, 1);
+        assert!(approved_again.finished_at.is_some());
+    }
+
+    #[test]
+    fn reopen_to_backlog_requires_a_reason_and_refuses_ineligible_items() {
+        let mut db = Db::open(":memory:").unwrap();
+        let done = db.create_task(nt("p1", "Done", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&done.id).unwrap()]).unwrap();
+        let reopened = db.reopen(&done.id, "", true, None).unwrap_err();
+        assert!(reopened.to_string().contains("reason"));
+        assert_eq!(db.reopen(&done.id, "needs more work", true, None).unwrap().task.status, "backlog");
+
+        let cancelled = db.create_task(nt("p1", "Cancelled", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'cancelled' WHERE num = ?1", [parse_num(&cancelled.id).unwrap()]).unwrap();
+        assert!(db.reopen(&cancelled.id, "again", false, None).unwrap_err().to_string().contains("final"));
+        for status in ["todo", "backlog", "blocked", "in_progress", "in_review", "reviewing", "stalled"] {
+            let item = db.create_task(nt("p1", status, "dev")).unwrap();
+            db.conn.execute("UPDATE tasks SET status = ?2 WHERE num = ?1", params![parse_num(&item.id).unwrap(), status]).unwrap();
+            let error = db.reopen(&item.id, "again", false, None).unwrap_err().to_string();
+            assert!(error.contains(status) && error.contains("done"), "{status}: {error}");
+        }
+
+        for kind in ["epic", "feature", "story"] {
+            let mut container = nt("p1", kind, "dev");
+            container.kind = Some(kind.into());
+            container.points = None;
+            let container = db.create_task(container).unwrap();
+            db.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&container.id).unwrap()]).unwrap();
+            assert!(db.reopen(&container.id, "again", false, None).unwrap_err().to_string().contains("container"));
+        }
+    }
+
+    #[test]
+    fn reopen_authorizes_person_or_same_project_owner_role_and_lists_active_dependents() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("arch-1"), "p1", "architect").unwrap();
+        db.register(Some("arch-p2"), "p2", "architect").unwrap();
+        db.register(Some("reviewer-1"), "p1", "reviewer").unwrap();
+        let done = db.create_task(nt("p1", "Done", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&done.id).unwrap()]).unwrap();
+        let mut waiting = nt("p1", "Waiting", "dev");
+        waiting.depends_on = Some(vec![done.id.clone()]);
+        let waiting = db.create_task(waiting).unwrap();
+        let mut active = Vec::new();
+        for (index, status) in ["in_progress", "in_review", "reviewing", "done"].into_iter().enumerate() {
+            let mut dependent = nt("p1", &format!("Already {status} {index}"), "dev");
+            dependent.depends_on = Some(vec![done.id.clone()]);
+            let dependent = db.create_task(dependent).unwrap();
+            db.conn
+                .execute(
+                    "UPDATE tasks SET status = ?2, holder = 'dev-1', worker = 'dev-1' WHERE num = ?1",
+                    params![parse_num(&dependent.id).unwrap(), status],
+                )
+                .unwrap();
+            active.push((dependent.id, status));
+        }
+
+        assert!(db.reopen(&done.id, "reason", false, Some("reviewer-1")).unwrap_err().to_string().contains("owner role"));
+        assert!(db.reopen(&done.id, "reason", false, Some("arch-p2")).unwrap_err().to_string().contains("owner role"));
+        let reopened = db.reopen(&done.id, "reason", false, Some("arch-1")).unwrap();
+        assert_eq!(reopened.task.status, "todo");
+        assert_eq!(reopened.unchanged_dependents.len(), active.len());
+        for (id, status) in &active {
+            assert!(reopened.unchanged_dependents.iter().any(|d| &d.id == id && d.status == *status));
+        }
+        assert_eq!(db.get_task(&waiting.id).unwrap().0.status, "blocked");
+        let (_, events) = db.get_task(&done.id).unwrap();
+        assert!(events.last().unwrap().text.as_deref().unwrap().contains("4 active dependents"));
+    }
+
+    #[test]
+    fn reopening_a_child_recomputes_container_rollup_until_it_is_approved_again() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        let mut story = nt("p1", "Story", "dev");
+        story.kind = Some("story".into());
+        story.points = None;
+        let story = db.create_task(story).unwrap();
+        let mut child = nt("p1", "Child", "dev");
+        child.parent = Some(story.id.clone());
+        let child = db.create_task(child).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&child.id).unwrap()]).unwrap();
+        assert_eq!(db.get_task(&story.id).unwrap().0.status, "done");
+
+        db.reopen(&child.id, "corrective work", false, None).unwrap();
+        assert_eq!(db.get_task(&story.id).unwrap().0.status, "in_progress");
+        db.claim_for("dev-1").unwrap();
+        db.start(&child.id, "dev-1", "main", "/work").unwrap();
+        db.complete(&child.id, "dev-1", "fixed").unwrap();
+        assert_eq!(db.approve(&child.id, None).unwrap().status, "done");
+        assert_eq!(db.get_task(&story.id).unwrap().0.status, "done");
+    }
+
+    #[test]
+    fn reopened_work_prefers_its_last_worker_and_falls_back_when_they_are_busy() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("dev-2"), "p1", "dev").unwrap();
+        let item = db.create_task(nt("p1", "Done", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done', worker = 'dev-1' WHERE num = ?1", [parse_num(&item.id).unwrap()]).unwrap();
+        let reopened = db.reopen(&item.id, "again", false, None).unwrap();
+        let picked = db.claim_for("dev-1").unwrap().unwrap();
+        assert_eq!(picked.id, reopened.task.id);
+
+        let mut db = Db::open(":memory:").unwrap();
+        db.register(Some("dev-1"), "p1", "dev").unwrap();
+        db.register(Some("dev-2"), "p1", "dev").unwrap();
+        let item = db.create_task(nt("p1", "Done", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'done', worker = 'dev-1' WHERE num = ?1", [parse_num(&item.id).unwrap()]).unwrap();
+        db.reopen(&item.id, "again", false, None).unwrap();
+        let busy = db.create_task(nt("p1", "Busy", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status = 'in_progress', holder = 'dev-1' WHERE num = ?1", [parse_num(&busy.id).unwrap()]).unwrap();
+        let picked = db.claim_for("dev-2").unwrap().unwrap();
+        assert_eq!(picked.id, item.id);
+    }
+
+    #[test]
+    fn concurrent_reopen_and_rating_leave_one_consistent_state() {
+        let path = std::env::temp_dir().join(format!(
+            "drtasks-reopen-race-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = path.to_string_lossy().into_owned();
+        let mut seed = Db::open(&path).unwrap();
+        let item = seed.create_task(nt("p1", "Done", "dev")).unwrap();
+        seed.conn.execute("UPDATE tasks SET status = 'done' WHERE num = ?1", [parse_num(&item.id).unwrap()]).unwrap();
+        drop(seed);
+
+        let mut left = Db::open(&path).unwrap();
+        let mut right = Db::open(&path).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reopen_barrier = barrier.clone();
+        let reopen_tx = tx.clone();
+        let id = item.id.clone();
+        let rate_id = item.id.clone();
+        let reopen_thread = std::thread::spawn(move || {
+            reopen_barrier.wait();
+            reopen_tx.send(("reopen", left.reopen(&id, "corrective work", false, None).map(|r| r.task.status).map_err(|e| e.to_string()))).unwrap();
+        });
+        let rate_barrier = barrier.clone();
+        let rate_thread = std::thread::spawn(move || {
+            rate_barrier.wait();
+            tx.send(("rate", right.rate(&rate_id, 8, None, None).map(|t| t.rating.map(|r| r.to_string()).unwrap_or_else(|| "None".into())).map_err(|e| e.to_string()))).unwrap();
+        });
+        barrier.wait();
+        let mut outcomes = Vec::new();
+        outcomes.push(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reopen/rate operation timed out"));
+        outcomes.push(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("reopen/rate operation timed out"));
+        reopen_thread.join().unwrap();
+        rate_thread.join().unwrap();
+        assert!(outcomes.iter().any(|(operation, result)| *operation == "reopen" && result.as_deref() == Ok("todo")), "{outcomes:?}");
+        let check = Db::open(&path).unwrap();
+        let task = check.get_task(&item.id).unwrap().0;
+        assert_eq!(task.status, "todo");
+        let rating_succeeded = outcomes.iter().any(|(operation, result)| *operation == "rate" && result.as_deref() == Ok("8"));
+        assert_eq!(task.rating == Some(8.0), rating_succeeded);
+        drop(check);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 }

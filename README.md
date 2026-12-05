@@ -163,7 +163,7 @@ drtasks sessions       # state: listening, busy, stalled or idle; what each hold
 | `in_review` | the dev completed it; waiting for a reviewer (or for the architect) |
 | `reviewing` | a reviewer picked it up |
 | `done` | approved |
-| `cancelled` | dropped with `drtasks cancel` and a reason. **Final**: there is no reopen (create a new task instead). It counts for nothing: not in the points, not as done, never handed out |
+| `cancelled` | dropped with `drtasks cancel` and a reason. **Final**: cancelled items cannot be reopened. They count for nothing: not in the points, not as done, never handed out |
 
 Epics, features and stories are containers: their status (`todo`, `in_progress`, `done`, or `cancelled`) and points progress are computed from the tasks and bugs below them. Cancelled work items are left out of that: a container whose remaining children are all done is `done`, and one whose children were all cancelled shows `cancelled`.
 
@@ -385,7 +385,7 @@ drtasks search --tag ui --points-min 3          # no text: only the filters
 drtasks search database --limit 100 --json      # the raw result
 ```
 
-- **Where it looks:** the title, the description, the acceptance criteria, the implementer's feedback, the review comments, the cancel reasons, the notes and the progress notes. All the words must be there (in any of the fields). Case and accents do not matter. Anything that is not a quoted phrase or a trailing `*` is plain text: quotes, `-`, `:`, `AND`, `OR` are searched literally and never cause a syntax error.
+- **Where it looks:** the title, the description, the acceptance criteria, the implementer's feedback, the review comments and reopen reasons, the cancel reasons, the notes and the progress notes. All the words must be there (in any of the fields). Case and accents do not matter. Anything that is not a quoted phrase or a trailing `*` is plain text: quotes, `-`, `:`, `AND`, `OR` are searched literally and never cause a syntax error.
 - **The result:** one hit per item, best match first, with the id, the status, the title, the field that matched and an excerpt (about 80 characters either side, the match in `[brackets]`), then a `next:` line. Cancelled items are left out unless `--include-cancelled` (or `--status cancelled`). At most `--limit` hits are shown (default 20, up to 200), and the last line says `showing 20 of 87, narrow it with --status or --tag, or raise --limit`.
 - **`--regex`** uses the Rust `regex` crate (no backtracking, so no pattern can run for exponential time; a pattern that compiles to something huge is refused), is evaluated in the server over at most 16 MiB of text per request (the result says when it stopped early), and an invalid pattern is refused with the parse message. Use text or a regex, not both.
 - **Filters,** alone or with either: `--project`, `--status`, `--kind`, `--tag` (repeat for all), `--role`, `--agent` (pinned), `--holder` (a session that worked on it, from the history), `--reviewer`, `--branch` (exact), `--priority-min`, `--points-min`, `--points-max`, `--created-after`, `--created-before`, `--updated-after`, `--finished-after`, `--finished-before` (a date, `2026-11-01`, or an RFC 3339 time), `--found-in T-n`, `--parent T-n` (everything below it). `drtasks list` takes the same filters (it still lists cancelled items).
@@ -436,11 +436,24 @@ drtasks cancel T-7 --reason "Replaced by T-12: the **design** changed."
 
 `drtasks cancel` drops an item that is no longer wanted. The reason (markdown) is required and is kept in the history with who cancelled; `drtasks show` prints it. Any item that is not done (`todo`, `blocked`, `in_progress`, `stalled`, `in_review`, `reviewing`) becomes `cancelled`; a `done` or an already cancelled item is refused. Cancelling a container (epic, feature, story) cancels it and every work item below it that is not done, with the same reason, in one transaction.
 
-- **Final.** There is no reopen command; create a new task instead.
+- **Final.** A cancelled item cannot be reopened; create a new task instead.
 - **The holder is told.** A session that holds the item (or its review) loses the hold: its `drtasks hold` ends with `hold ended: T-7 was cancelled: <reason>` and a `next:` line that says to stop and run `drtasks wait` again. A cancelled item is never handed out, also not to a session it is pinned to, and calls on it (`start`, `progress`, `complete`) are refused with `was cancelled`.
 - **No points.** Cancelled items are left out of total points, done points, container progress and the unpointed count, and never count as done.
 - **Dependents are not unblocked.** An item that depends on a cancelled one stays `blocked`, and `drtasks show` says `dependency T-7 was cancelled`; remove the dependency yourself with `drtasks depend T-9 -T-7` (or cancel the dependent too). `drtasks cancel` lists the dependents that stay blocked. A new dependency on a cancelled item is refused, and nothing can be added under a cancelled container.
 - **No migration.** The status is plain text in the same column; a database from before keeps working unchanged. MCP: the tool `drtasks_cancel` (`id`, `reason`, optional `name`) prints what the command prints.
+
+### Reopen completed work
+
+When a done task or bug needs corrective work, reopen the same item with a required markdown reason:
+
+```bash
+drtasks reopen T-7 --reason "The regression still occurs on the latest release."
+drtasks reopen T-8 --reason "Needs a follow-up pass." --backlog
+```
+
+By default it returns to `todo` and is eligible for work immediately. `--backlog` parks it until the owner role or the person runs `drtasks ready`. The title, text, points, tags, hierarchy, dependencies, role, pins and reviewer settings stay the same; the last worker is preferred while listening, cost segments and review rounds keep accumulating, and the rating remains until a later approval changes it. Each reopen records its reason and actor. Dependents still in `todo` become computed `blocked`; dependents already in progress, in review or done are left alone and listed in the output. Containers follow their children. Only the person or a same-project session of the item's owner role may reopen it. Cancelled items remain final, and containers or items in any status other than done are refused.
+
+Token API: `POST /api/tasks/:id/reopen` with `{"reason":"...","backlog":false,"name":"owner-session"}` (`name` is optional for the person). It returns `{task, unchanged_dependents}`. MCP: `drtasks_reopen` accepts `id`, `reason`, optional `backlog` and optional `name`; its output matches the command. The server wakes waiting sessions after the change. Migration 26 adds a search trigger for reopen reasons; no database column was added.
 
 ### Hierarchy and points
 
@@ -801,6 +814,6 @@ The test policy (also in the role prompts): unit tests first, as many as possibl
 
 - **Planned** start and due dates for the Gantt view (it shows actual dates only).
 - Writing from the UI: it only reads. Creating, approving and releasing happen in the CLI or the MCP tools.
-- Editing or deleting an item after it was created (title, text, points, kind, parent), and reopening a `done` or `cancelled` item: there is no command for it (a cancel is final on purpose).
+- Deleting an item after it was created: items keep their identity and history. Reopen a done task or bug with `drtasks reopen`; cancellation remains final.
 - Authentication or TLS for the UI, and a token per session instead of one shared token.
 - Automatic reassignment of a `stalled` item: it stays with its holder until the person releases it.
