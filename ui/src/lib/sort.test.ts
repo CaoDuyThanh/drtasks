@@ -64,6 +64,12 @@ describe("the order of each column", () => {
     expect(ids(t, "points", "desc")).toEqual(["T-1", "T-5", "T-2", "T-4", "T-3"]);
   });
 
+  it("Rating sorts numerically, with unrated tasks last in either direction", () => {
+    const rated = [task("T-1", { rating: 9 }), task("T-2", { rating: 8.5 }), task("T-3", { rating: null })];
+    expect(ids(rated, "rating", "asc")).toEqual(["T-2", "T-1", "T-3"]);
+    expect(ids(rated, "rating", "desc")).toEqual(["T-1", "T-2", "T-3"]);
+  });
+
   it("Priority is numeric, negative included; a container has none and goes last", () => {
     const t = [task("T-1", { priority: 5 }), task("T-2", { priority: -1 }), task("T-3", { priority: 0 }), task("T-4", { kind: "epic" })];
     expect(ids(t, "priority", "asc")).toEqual(["T-2", "T-3", "T-1", "T-4"]);

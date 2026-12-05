@@ -659,7 +659,7 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str(), t.holder.as_deref()), ("Old item", "in_progress", Some("dev-1")));
     assert!(db.list_sessions().unwrap()[0].limited_until.is_none());
@@ -670,7 +670,7 @@ fn a_database_made_by_migration_13_gets_the_columns_and_keeps_its_data() {
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('limited_until', 'limit_reported_at')"), 2);
     assert_eq!(raw_count(&path, "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('acked_at', 'pin_wait_since')"), 2);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 25).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 26).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }

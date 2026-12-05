@@ -287,13 +287,17 @@ fn full_flow_through_the_cli() {
     assert!(w.contains("TASK T-1"), "{w}");
     ok(&s.url, &["start", "T-1", "--name", "dev-1"]);
     ok(&s.url, &["complete", "T-1", "--name", "dev-1", "--feedback", "again"]);
-    ok(&s.url, &["approve", "T-1", "--comment", "good"]);
+    ok(&s.url, &["approve", "T-1", "--comment", "good", "--rating", "9", "--rating-comment", "first pass"]);
+    ok(&s.url, &["rate", "T-1", "--rating", "8", "--comment", "revised"]);
 
     let shown = ok(&s.url, &["show", "T-1"]);
     assert!(shown.contains("done"), "{shown}");
     assert!(shown.contains("redo"), "{shown}");
+    assert!(shown.contains("rating: 8/10"), "{shown}");
+    assert!(shown.contains("rating comment: revised"), "{shown}");
     let listed = ok(&s.url, &["list", "--status", "done"]);
     assert!(listed.contains("T-1"), "{listed}");
+    assert!(listed.contains("8"), "{listed}");
     let sessions = ok(&s.url, &["sessions"]);
     assert!(sessions.contains("dev-1"), "{sessions}");
 

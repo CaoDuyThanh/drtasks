@@ -72,6 +72,22 @@ function rich() {
 }
 
 describe("TaskDetail header", () => {
+  it("shows a task rating and comment", async () => {
+    const item = task("T-5", { status: "done", rating: 8, rating_comment: "Well tested" });
+    mockBackend({ tasks: [item], details: { "T-5": detail(item) } });
+    page("T-5");
+    expect(await screen.findByText("8/10")).toBeInTheDocument();
+    expect(screen.getByText("Well tested")).toBeInTheDocument();
+  });
+
+  it("shows a container average and its rated descendant count", async () => {
+    const item = task("T-1", { kind: "epic", rating: 8.5, rating_count: 2, progress: { done_points: 3, total_points: 3, unpointed: 0 } });
+    mockBackend({ tasks: [item], details: { "T-1": detail(item) } });
+    page("T-1");
+    expect(await screen.findByText("8.5/10")).toBeInTheDocument();
+    expect(screen.getByText("Based on 2 rated tasks and bugs")).toBeInTheDocument();
+  });
+
   it("shows id, kind, title, status, points, tags and project", async () => {
     const { item, tasks, events } = rich();
     mockBackend({ tasks, details: { "T-5": detail(item, events) } });

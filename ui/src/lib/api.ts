@@ -25,6 +25,11 @@ export interface Task {
   title: string;
   assignee_role: string;
   points: number | null;
+  /** Overall quality rating for a done task or bug, or computed average for a container. */
+  rating?: number | null;
+  rating_comment?: string | null;
+  /** Rated descendant work items used for a container average; zero when none are rated. */
+  rating_count?: number | null;
   /** backlog, todo, blocked, in_progress, stalled, in_review, reviewing, done; a container's status is
    *  computed from its children. A picked item is in_progress (a picked review reviewing) at once. */
   status: string;
@@ -169,6 +174,9 @@ export interface SearchHit {
   status: string;
   title: string;
   project: string;
+  rating?: number | null;
+  rating_comment?: string | null;
+  rating_count?: number | null;
   field: string | null;
   excerpt: string | null;
   score: number | null;

@@ -238,7 +238,7 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 32] = [
+const ALL_TOOLS: [&str; 33] = [
     "drtasks_register",
     "drtasks_deregister",
     "drtasks_sessions_set",
@@ -249,6 +249,7 @@ const ALL_TOOLS: [&str; 32] = [
     "drtasks_review_start",
     "drtasks_release_review",
     "drtasks_approve",
+    "drtasks_rate",
     "drtasks_reject",
     "drtasks_cancel",
     "drtasks_note",
@@ -340,6 +341,9 @@ fn tools_list_has_every_tool_with_a_schema_and_no_wait_or_hold() {
     assert_eq!(required("drtasks_register"), ["role"]);
     assert!(required("drtasks_complete").contains(&"feedback".to_string()));
     assert!(required("drtasks_reject").contains(&"comment".to_string()));
+    assert_eq!(required("drtasks_rate"), ["id", "rating"]);
+    assert!(schema("drtasks_approve")["properties"]["rating"].is_object());
+    assert!(schema("drtasks_approve")["properties"]["rating_comment"].is_object());
     assert_eq!(required("drtasks_create"), ["title"]);
     // create carries every option of the CLI
     let create = schema("drtasks_create");
@@ -376,7 +380,7 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     let desc = "make it\nwith `code` and \"quotes\" ✓\n- a list";
     let r = m.ok(
         "drtasks_create",
-        json!({"ready": true, "owner_role": "architect", "project": "p1", "title": "Build it", "role": "dev", "points": 3, "description": desc,
+        json!({"ready": true, "owner_role": "reviewer", "project": "p1", "title": "Build it", "role": "dev", "points": 3, "description": desc,
                "acceptance": "1. it works", "reviewer_role": "reviewer", "tags": ["backend", "area:x"], "priority": 2}),
     );
     assert!(r.contains("created T-1 (role dev, project p1): Build it"), "{r}");
@@ -397,11 +401,14 @@ fn a_full_flow_runs_through_tools_and_every_result_ends_with_next() {
     assert!(w.contains("REVIEW T-1"), "{w}");
     let r = m.ok("drtasks_review_start", json!({"id": "T-1", "name": "rev-1", "branch": "review-b", "folder": "/work/r"}));
     assert!(r.contains("review of T-1 started on branch review-b in /work/r"), "{r}");
-    let r = m.ok("drtasks_approve", json!({"id": "T-1", "name": "rev-1", "comment": "verified every criterion"}));
+    let r = m.ok("drtasks_approve", json!({"id": "T-1", "name": "rev-1", "comment": "verified every criterion", "rating": 9, "rating_comment": "strong"}));
     assert!(r.contains("T-1 approved: done"), "{r}");
+    let r = m.ok("drtasks_rate", json!({"id": "T-1", "rating": 8, "comment": "revised"}));
+    assert!(r.contains("T-1 rated 8/10"), "{r}");
 
     // reading
     let list = m.ok("drtasks_list", json!({"project": "p1", "status": "done"}));
+    assert!(list.contains("8"), "{list}");
     assert!(list.contains("T-1") && list.contains("done"), "{list}");
     let shown = m.ok("drtasks_show", json!({"id": "T-1"}));
     assert!(shown.contains("\nstatus: done\n"), "{shown}");

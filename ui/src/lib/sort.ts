@@ -52,6 +52,8 @@ function keyOf(column: string, t: Task): number | string | null {
       return orderOf(STATUS_ORDER, t.status);
     case "points":
       return t.points ?? t.progress?.total_points ?? null; // a container: the points below it, as its cell shows
+    case "rating":
+      return t.rating ?? null; // a container: the rated descendants' average, as its cell shows
     case "priority":
       return isContainer(t) ? null : t.priority;
     case "role":

@@ -315,7 +315,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         due.sort();
         assert_eq!(due, ["T-1", "T-2", "T-3", "T-4"]);
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     let conn = Connection::open(&path).unwrap();
     let old: i64 = conn
         .query_row(
@@ -332,7 +332,7 @@ fn a_version_7_file_with_awaiting_rows_is_migrated() {
         assert_eq!(db.get_task("T-1").unwrap().0.status, "in_progress");
         assert!(db.get_task("T-2").unwrap().0.confirmed);
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     cleanup(&path);
 }
 

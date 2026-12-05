@@ -17,6 +17,7 @@ export const COLUMN_OPTIONS: ColumnOption[] = [
   { id: "title", label: "Title" },
   { id: "status", label: "Status" },
   { id: "points", label: "Points" },
+  { id: "rating", label: "Rating" },
   { id: "role", label: "Role" },
   { id: "agent", label: "Agent" },
   { id: "holder", label: "Holder" },

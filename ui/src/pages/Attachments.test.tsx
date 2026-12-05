@@ -328,7 +328,7 @@ describe("the paperclip", () => {
     expect(within(row("No files")).queryByTestId("attachment-count")).not.toBeInTheDocument();
     // it is not a column: the chooser still has its columns
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    expect(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /^Columns \d+ of 23$/ })).toBeInTheDocument();
   });
 
   it("shows on the board card too", async () => {

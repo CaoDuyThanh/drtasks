@@ -168,6 +168,17 @@ const columns: ColumnDef<TreeNode>[] = [
     cell: ({ row }) => <PointsCell item={row.original.item} />,
   },
   {
+    id: "rating",
+    header: "Rating",
+    meta: { label: "Rating", prefix: true, empty: (i) => i.rating == null, cell: "order-6 text-xs md:text-sm tabular-nums" } satisfies ColumnMeta,
+    cell: ({ row }) => {
+      const { item } = row.original;
+      if (item.rating == null) return null;
+      const score = Number.isInteger(item.rating) ? item.rating.toFixed(0) : item.rating.toFixed(1);
+      return <span>{`${score}/10`}</span>;
+    },
+  },
+  {
     id: "role",
     header: "Role",
     meta: { label: "Role", prefix: true, empty: (i) => !i.assignee_role, cell: "order-7 text-xs md:text-sm" } satisfies ColumnMeta,

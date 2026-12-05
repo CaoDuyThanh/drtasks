@@ -457,7 +457,7 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         let t = db.assign("T-2", Some(Some("dev-1")), Some(8)).unwrap();
         assert_eq!((t.agent.as_deref(), t.priority), (Some("dev-1"), 8));
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -474,6 +474,6 @@ fn a_version_3_database_gets_agent_and_priority_and_old_rows_keep_working() {
         assert_eq!(db.get_task("T-2").unwrap().0.agent.as_deref(), Some("dev-1"));
         assert_eq!(db.get_task("T-3").unwrap().0.priority, 0);
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     cleanup(&path);
 }

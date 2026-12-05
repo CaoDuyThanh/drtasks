@@ -473,6 +473,25 @@ enum Cmd {
         /// Optional note, in markdown
         #[arg(long, allow_hyphen_values = true)]
         comment: Option<String>,
+        /// Optional overall quality rating (1 to 10)
+        #[arg(long)]
+        rating: Option<String>,
+        /// Short explanation for the rating
+        #[arg(long, allow_hyphen_values = true)]
+        rating_comment: Option<String>,
+    },
+    /// Set or change the overall quality rating of a done task or bug
+    Rate {
+        id: String,
+        /// Whole number from 1 to 10
+        #[arg(long)]
+        rating: String,
+        /// Optional short explanation
+        #[arg(long, allow_hyphen_values = true)]
+        comment: Option<String>,
+        /// Same-project owner-role session; omit for the person
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Reject a task that is in review; it returns to the queue with your comment
     Reject {
@@ -879,6 +898,25 @@ mod register_next_tests {
     }
 }
 
+#[cfg(test)]
+mod rating_argument_tests {
+    use super::parse_rating;
+
+    #[test]
+    fn accepts_only_whole_ratings_from_one_to_ten_with_next_on_refusal() {
+        assert!(matches!(parse_rating("1", "T-1", "rate"), Ok(1)));
+        assert!(matches!(parse_rating("10", "T-1", "rate"), Ok(10)));
+        for invalid in ["0", "11", "8.5", "x"] {
+            let error = match parse_rating(invalid, "T-1", "rate") {
+                Ok(_) => panic!("{invalid} was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.message.contains("whole number from 1 to 10"));
+            assert!(error.next.starts_with("drtasks rate T-1 --rating"));
+        }
+    }
+}
+
 fn from_client(e: Error, fallback: String) -> CliError {
     let next = match &e {
         Error::Unreachable(_) => SERVER_HINT.to_string(),
@@ -949,6 +987,14 @@ fn check_id(id: &str) -> CliResult<()> {
             next: "find the id with: drtasks list".to_string(),
         })
     }
+}
+
+fn parse_rating(value: &str, id: &str, command: &str) -> CliResult<i64> {
+    let rating = value.parse::<i64>().ok().filter(|rating| (1..=10).contains(rating));
+    rating.ok_or_else(|| CliError {
+        message: format!("rating must be a whole number from 1 to 10, got '{value}'"),
+        next: format!("drtasks {command} {id} --rating <1-10>"),
+    })
 }
 
 fn to_task(v: &Value) -> CliResult<Task> {
@@ -1878,11 +1924,12 @@ fn run(cmd: Cmd) -> CliResult<()> {
             };
             outln!("{}", next(&advice));
         }
-        Cmd::Approve { id, name, comment, override_review } => {
+        Cmd::Approve { id, name, comment, override_review, rating, rating_comment } => {
             check_id(&id)?;
             let fallback = format!("check the task with: drtasks show {id}");
             let final_usage = usage::current_decision_usage(name.as_deref());
-            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "override": override_review, "usage": final_usage["usage"], "session_key": final_usage["session_key"]}))
+            let rating = rating.as_deref().map(|value| parse_rating(value, &id, "approve")).transpose()?;
+            c.post(&format!("/api/tasks/{id}/approve"), json!({"comment": comment, "name": name, "override": override_review, "rating": rating, "rating_comment": rating_comment, "usage": final_usage["usage"], "session_key": final_usage["session_key"]}))
                 .map_err(|e| review_decision_error(e, &id, fallback))?;
             outln!("{id} approved{}: done", if override_review { " (override)" } else { "" });
             match name {
@@ -2209,6 +2256,15 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 (None, _) => "free the blocked items listed above with drtasks depend (or leave them blocked); see what is left with: drtasks list".to_string(),
             };
             outln!("{}", next(&advice));
+        }
+        Cmd::Rate { id, rating, comment, name } => {
+            check_id(&id)?;
+            let rating = parse_rating(&rating, &id, "rate")?;
+            let fallback = format!("check the rating with: drtasks show {id}");
+            c.post(&format!("/api/tasks/{id}/rate"), json!({"rating": rating, "comment": comment, "name": name}))
+                .map_err(|e| from_client(e, fallback))?;
+            outln!("{id} rated {rating}/10");
+            outln!("{}", next(&format!("verify the rating with: drtasks show {id}")));
         }
         Cmd::Hold { id, name } => {
             check_id(&id)?;

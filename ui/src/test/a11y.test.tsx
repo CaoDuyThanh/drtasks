@@ -182,9 +182,9 @@ describe("accessibility (axe-core)", () => {
     await screen.findByText(/points done/);
     if (everything) {
       await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-      const menu = screen.getByRole("group", { name: /^Columns \d+ of 22$/ });
+      const menu = screen.getByRole("group", { name: /^Columns \d+ of 23$/ });
       for (const box of within(menu).getAllByRole("checkbox")) if (!(box as HTMLInputElement).checked) await userEvent.click(box);
-      expect(within(menu).getByText("Columns 22 of 22")).toBeInTheDocument();
+      expect(within(menu).getByText("Columns 23 of 23")).toBeInTheDocument();
     }
     expect(summary(await violations(container))).toEqual([]);
   });

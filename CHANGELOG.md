@@ -7,6 +7,11 @@ All notable changes to this project will be documented in this file.
 - **Fixed** - bug fixes
 
 
+## v1.1.0
+
+**Added**
+- Optional overall quality ratings for completed tasks and bugs, with computed container averages.
+
 ## v1.0.2
 
 **Fixed**
