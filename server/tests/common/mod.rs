@@ -18,7 +18,7 @@ pub fn strip_identity_migration(conn: &rusqlite::Connection) -> rusqlite::Result
         ("tasks", "reviewer_agent_id"), ("tasks", "return_to_id"), ("tasks", "created_by_id"),
         ("task_events", "session_id"), ("work_segments", "session_id"), ("task_notes", "recipient_id"),
         ("sessions", "retired_at"), ("sessions", "derived_from"), ("sessions", "session_id"),
-        ("tasks", "received_at"),
+        ("tasks", "received_at"), ("tasks", "rating_comment"), ("tasks", "rating"),
     ] {
         let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0))?;
         if exists { conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])?; }

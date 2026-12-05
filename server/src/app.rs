@@ -228,6 +228,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/:id/complete", post(complete_task))
         .route("/tasks/:id/release", post(release_task))
         .route("/tasks/:id/approve", post(approve_task))
+        .route("/tasks/:id/rate", post(rate_task))
         .route("/tasks/:id/reject", post(reject_task))
         .route("/tasks/:id/tags", post(change_tags))
         .route("/tasks/:id/assign", post(assign_task))
@@ -1113,6 +1114,10 @@ struct ApproveReq {
     /// segment owner; arbitrary keys cannot change another session's segment.
     #[serde(default)]
     session_key: Option<String>,
+    #[serde(default)]
+    rating: Option<i64>,
+    #[serde(default)]
+    rating_comment: Option<String>,
 }
 
 async fn approve_task(
@@ -1128,8 +1133,26 @@ async fn approve_task(
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
     apply_usage(&s, &id, req.name.as_deref(), req.session_key.as_deref(), req.usage.as_ref());
-    let task = s.db().approve_as_with(&id, req.name.as_deref(), req.comment.as_deref(), req.override_review)?;
+    let task = s.db().approve_as_with_rating(&id, req.name.as_deref(), req.comment.as_deref(), req.override_review, req.rating, req.rating_comment.as_deref())?;
     s.wake_waiters();
+    Ok(Json(json!(task)))
+}
+
+#[derive(Deserialize)]
+struct RateReq {
+    rating: i64,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn rate_task(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RateReq>,
+) -> ApiResult<Json<Value>> {
+    let task = s.db().rate(&id, req.rating, req.comment.as_deref(), req.name.as_deref())?;
     Ok(Json(json!(task)))
 }
 

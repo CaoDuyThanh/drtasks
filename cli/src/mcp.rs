@@ -426,6 +426,20 @@ fn tools() -> Vec<Tool> {
                     false,
                     "The owner role decides a review it does not hold: needs the name of an owner-role session and a comment (not for the reviewer that holds it).",
                 ),
+                arg("rating", "--rating", Kind::Int, false, false, "Optional overall quality rating, a whole number from 1 to 10."),
+                arg("rating_comment", "--rating-comment", Kind::Str, false, true, "Optional short explanation for the quality rating."),
+            ],
+        },
+        Tool {
+            name: "drtasks_rate",
+            sub: "rate",
+            read_only: false,
+            desc: "Set or change the overall quality rating of a done task or bug.",
+            args: vec![
+                id_arg(),
+                arg("rating", "--rating", Kind::Int, true, false, "Whole number from 1 to 10."),
+                arg("comment", "--comment", Kind::Str, false, true, "Optional short explanation."),
+                optional_name_arg("Same-project session of the task's owner role; omit for the person."),
             ],
         },
         Tool {

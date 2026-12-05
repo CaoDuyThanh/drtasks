@@ -19,7 +19,7 @@ fn points(p: Option<f64>) -> String {
 pub fn task_block(t: &Task) -> String {
     // containers have no role: show their kind instead
     let who = if t.assignee_role.is_empty() { &t.kind } else { &t.assignee_role };
-    format!(
+    let mut output = format!(
         "TASK {} ({}, {}): {}\npoints: {}\ndescription:\n{}\nacceptance:\n{}",
         t.id,
         who,
@@ -28,7 +28,21 @@ pub fn task_block(t: &Task) -> String {
         points(t.points),
         t.description,
         t.acceptance
-    )
+    );
+    if let Some(rating) = t.rating {
+        output.push_str(&format!("\nrating: {}/10", rating_text(rating)));
+        if let Some(count) = t.rating_count {
+            output.push_str(&format!(" (based on {count} rated tasks and bugs)"));
+        }
+        if let Some(comment) = t.rating_comment.as_deref() {
+            output.push_str(&format!("\nrating comment: {comment}"));
+        }
+    }
+    output
+}
+
+fn rating_text(rating: f64) -> String {
+    if rating.fract() == 0.0 { format!("{rating:.0}") } else { format!("{rating:.1}") }
 }
 
 /// `3`, `2.5`: points without a trailing `.0`.
@@ -244,8 +258,8 @@ pub fn status_width(cells: &[String]) -> usize {
 /// The header line of `list` for a STATUS column of `status_width`.
 pub fn list_header(status_width: usize) -> String {
     format!(
-        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} TITLE",
-        "ID", "KIND", "STATUS", "POINTS", "ROLE", "OWNER", "PROJECT", "HOLDER", "AGENT", "PRIO", "TAGS"
+        "{:<6} {:<8} {:<status_width$} {:<12} {:<8} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} TITLE",
+        "ID", "KIND", "STATUS", "POINTS", "RATING", "ROLE", "OWNER", "PROJECT", "HOLDER", "AGENT", "PRIO", "TAGS"
     )
 }
 
@@ -284,11 +298,12 @@ pub fn review_block(t: &Task, feedback: &str) -> String {
 pub fn task_row_with(t: &Task, waiting: bool, status_width: usize) -> String {
     let status = status_cell(t, waiting);
     format!(
-        "{:<6} {:<8} {:<status_width$} {:<12} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} {}",
+        "{:<6} {:<8} {:<status_width$} {:<12} {:<8} {:<10} {:<10} {:<12} {:<8} {:<10} {:<5} {:<18} {}",
         t.id,
         t.kind,
         status,
         points_cell(t),
+        t.rating.map(rating_text).unwrap_or_else(|| "-".to_string()),
         if t.assignee_role.is_empty() { "-" } else { &t.assignee_role },
         t.owner_role.as_deref().unwrap_or("-"),
         t.project,
@@ -993,6 +1008,9 @@ mod tests {
             folder: None,
             created_at: "2026-11-17T00:00:00.000Z".into(),
             updated_at: "2026-11-17T00:00:00.000Z".into(),
+            rating: None,
+            rating_comment: None,
+            rating_count: None,
         }
     }
 

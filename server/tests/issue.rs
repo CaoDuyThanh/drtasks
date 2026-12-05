@@ -414,7 +414,7 @@ fn a_database_made_by_migration_10_gets_the_column_and_keeps_its_data_and_its_se
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.issue.clone(), t.issue_label.clone()), ("Old item about an okapi", None, None));
     for (word, field) in [("okapi", "title"), ("tapir", "progress"), ("ocelot", "feedback")] {

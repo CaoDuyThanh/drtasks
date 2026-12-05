@@ -717,7 +717,7 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let n = db.create_task(work("new reviewed", Some("reviewer"))).unwrap();
         assert_eq!(n.id, "T-4");
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     let conn = Connection::open(&path).unwrap();
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('tasks')")
@@ -734,6 +734,6 @@ fn a_version_5_database_gets_the_review_columns_and_old_items_keep_no_reviewer_r
         let db = Db::open(&p).unwrap(); // a second open changes nothing
         assert_eq!(db.get_task("T-4").unwrap().0.reviewer_role.as_deref(), Some("reviewer"));
     }
-    assert_eq!(user_version(&path), 24);
+    assert_eq!(user_version(&path), 25);
     cleanup(&path);
 }

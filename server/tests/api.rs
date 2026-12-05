@@ -82,6 +82,39 @@ async fn create(app: &Router, title: &str) -> Value {
 }
 
 #[tokio::test]
+async fn rating_route_and_approve_rating_return_rating_fields() {
+    let app = app(1000);
+    register(&app, "dev-1", "dev").await;
+    let created = create(&app, "Rated over HTTP").await;
+    let id = created["id"].as_str().unwrap();
+    let (status, _) = get(&app, "/api/wait?name=dev-1").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(&app, &format!("/api/tasks/{id}/start"), json!({"name":"dev-1","branch":"b","folder":"/f"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(&app, &format!("/api/tasks/{id}/complete"), json!({"name":"dev-1","feedback":"done"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, approved) = post(&app, &format!("/api/tasks/{id}/approve"), json!({"rating":9,"rating_comment":"good"})).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["rating"], json!(9.0));
+    assert_eq!(approved["rating_comment"], "good");
+    let (status, rated) = post(&app, &format!("/api/tasks/{id}/rate"), json!({"rating":8,"comment":"revised"})).await;
+    assert_eq!(status, StatusCode::OK, "{rated}");
+    assert_eq!(rated["rating"], json!(8.0));
+    assert_eq!(rated["rating_comment"], "revised");
+    let (status, shown) = get(&app, &format!("/api/tasks/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["task"]["rating"], json!(8.0));
+    assert_eq!(shown["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "rated").count(), 2);
+    let (status, listed) = get(&app, "/api/tasks?status=done").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed[0]["rating_comment"], "revised");
+    let (status, searched) = get(&app, "/api/search?q=Rated%20over%20HTTP").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(searched["hits"][0]["rating"], json!(8.0));
+    assert_eq!(searched["hits"][0]["rating_comment"], "revised");
+}
+
+#[tokio::test]
 async fn health_is_open_and_api_needs_token() {
     let app = app(300);
     let (s, v) = call(&app, Method::GET, "/health", None, None).await;

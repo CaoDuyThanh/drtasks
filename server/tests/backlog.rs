@@ -214,7 +214,7 @@ fn a_database_from_schema_version_17_keeps_its_items_and_their_statuses() {
     }
     let db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 24, "migration 18 onward ran");
+    assert_eq!(version, 25, "migration 18 onward ran");
     assert_eq!(status(&db, "T-1"), "todo", "existing rows keep their status");
     assert_eq!(status(&db, "T-2"), "todo");
     assert_eq!(status(&db, "T-3"), "cancelled");

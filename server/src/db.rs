@@ -56,11 +56,11 @@ const TASK_COLS: &str = "num, project, title, description, acceptance, assignee_
                          kind, parent_num, agent, priority, reviewer_role, reviewer_agent, reviewer, \
                          review_branch, review_folder, found_in, confirmed_at, issue, owner_role, created_by, \
                          reviewer_defaulted, (blocked = 1 AND status IN ('in_review', 'reviewing')) AS blocked, \
-                         holder_id, worker_id, reviewer_id, agent_id, reviewer_agent_id, created_by_id, return_to_id, received_at";
+                         holder_id, worker_id, reviewer_id, agent_id, reviewer_agent_id, created_by_id, return_to_id, received_at, rating, rating_comment";
 
 /// Schema migrations. Entry `i` upgrades the database from `PRAGMA user_version` = `i` to `i + 1`.
 /// Never edit an entry that has shipped; append a new one.
-const MIGRATIONS: [&str; 24] = [
+const MIGRATIONS: [&str; 25] = [
     // 1: the schema of the first slice (a database created back then has user_version 0 but
     //    already holds these tables, hence IF NOT EXISTS)
     "CREATE TABLE IF NOT EXISTS sessions (
@@ -444,6 +444,9 @@ const MIGRATIONS: [&str; 24] = [
     // 24: when a holder first responds to a queued delivery. This is separate from branch/folder
     // confirmation (`confirmed_at`) so the UI can distinguish an undelivered item from one received.
     "ALTER TABLE tasks ADD COLUMN received_at TEXT;",
+    // 25: one optional quality rating for a completed work item, never per worker.
+    "ALTER TABLE tasks ADD COLUMN rating INTEGER CHECK (rating BETWEEN 1 AND 10);
+     ALTER TABLE tasks ADD COLUMN rating_comment TEXT;",
 ];
 
 const MAX_DISPLAY_LEN: usize = 80;
@@ -465,6 +468,43 @@ fn normalize_display(raw: &str) -> Result<String> {
         ));
     }
     Ok(d.to_string())
+}
+
+const MAX_RATING_COMMENT: usize = 500;
+
+fn normalize_rating_comment(comment: Option<&str>) -> Result<Option<String>> {
+    let Some(comment) = comment.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if comment.chars().count() > MAX_RATING_COMMENT {
+        return Err(DbError::Invalid(format!("a rating comment is at most {MAX_RATING_COMMENT} characters")));
+    }
+    Ok(Some(comment.to_string()))
+}
+
+fn check_rating(rating: i64) -> Result<()> {
+    if !(1..=10).contains(&rating) {
+        return Err(DbError::Invalid("a rating must be a whole number from 1 to 10".into()));
+    }
+    Ok(())
+}
+
+fn check_rating_authority(conn: &Connection, task: &Task, session: Option<&str>) -> Result<()> {
+    let Some(name) = session else { return Ok(()); };
+    let by = session_by_name(conn, name)?;
+    if by.project != task.project {
+        return Err(DbError::Conflict(format!(
+            "{name} is in project {}, not {}; only a same-project owner-role session may rate {} (or the person, without --name)",
+            by.project, task.project, task.id
+        )));
+    }
+    if task.owner_role.as_deref() != Some(by.role.as_str()) {
+        return Err(DbError::Conflict(format!(
+            "{name} is not the owner role ({}) of {}: only the owner role may rate it (or the person, without --name)",
+            task.owner_role.as_deref().unwrap_or("none"), task.id
+        )));
+    }
+    Ok(())
 }
 
 /// What `deregister` gave back (T-112): the items and reviews the session held (now in the queue), its Codex
@@ -1009,10 +1049,12 @@ struct Rollup {
     /// the earliest first pick, and the latest finish of a done item, among the work items
     first_start: Option<String>,
     last_finish: Option<String>,
+    rating_sum: u32,
+    rating_count: u32,
 }
 
 impl Rollup {
-    fn add_work_item(&mut self, points: Option<f64>, status: &str, line: Option<&Timeline>) {
+    fn add_work_item(&mut self, points: Option<f64>, status: &str, rating: Option<i64>, line: Option<&Timeline>) {
         if let Some(l) = line {
             self.first_start = earlier(self.first_start.take(), l.first.clone());
             if status == "done" {
@@ -1025,6 +1067,10 @@ impl Rollup {
         if status == "cancelled" {
             self.cancelled += 1;
             return;
+        }
+        if let Some(rating) = rating {
+            self.rating_sum += rating as u32;
+            self.rating_count += 1;
         }
         self.work += 1;
         self.total_points += points.unwrap_or(0.0);
@@ -1054,6 +1100,8 @@ impl Rollup {
         self.last_cancel = later(self.last_cancel.take(), other.last_cancel.clone());
         self.first_start = earlier(self.first_start.take(), other.first_start.clone());
         self.last_finish = later(self.last_finish.take(), other.last_finish.clone());
+        self.rating_sum += other.rating_sum;
+        self.rating_count += other.rating_count;
     }
 
     /// The span of the container: it ends once there is at least one work item and all are done,
@@ -1183,7 +1231,7 @@ fn apply_timeline(task: &mut Task, line: Option<&Timeline>) {
 /// newest to the oldest sees every child before its parent and can add it up the chain.
 fn rollups(conn: &Connection) -> Result<HashMap<i64, Rollup>> {
     let mut stmt = conn.prepare(
-        "SELECT num, parent_num, kind, points, status FROM tasks ORDER BY num DESC",
+        "SELECT num, parent_num, kind, points, status, rating FROM tasks ORDER BY num DESC",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -1193,16 +1241,17 @@ fn rollups(conn: &Connection) -> Result<HashMap<i64, Rollup>> {
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<f64>>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let lines = timelines(conn, None)?;
     let mut pending: HashMap<i64, Rollup> = HashMap::new();
     let mut containers: HashMap<i64, Rollup> = HashMap::new();
-    for (num, parent, kind, points, status) in rows {
+    for (num, parent, kind, points, status, rating) in rows {
         let mut own = pending.remove(&num).unwrap_or_default();
         if !is_container(&kind) {
-            own.add_work_item(points, &status, lines.get(&num));
+            own.add_work_item(points, &status, rating, lines.get(&num));
         }
         if let Some(p) = parent {
             pending.entry(p).or_default().merge(&own);
@@ -1230,6 +1279,11 @@ fn apply_rollup(task: &mut Task, rollup: Option<&Rollup>) {
         total_points: r.total_points,
         unpointed: r.unpointed,
     });
+    task.rating_count = Some(r.rating_count);
+    task.rating = (r.rating_count > 0).then(|| {
+        ((r.rating_sum as f64 / r.rating_count as f64) * 10.0).round() / 10.0
+    });
+    task.rating_comment = None;
 }
 
 /// The kind a parent must have, per kind; `None` means the kind cannot have a parent.
@@ -1710,6 +1764,9 @@ fn task_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         acceptance: r.get(4)?,
         assignee_role: r.get(5)?,
         points: r.get(6)?,
+        rating: r.get(38)?,
+        rating_comment: r.get(39)?,
+        rating_count: None,
         status: r.get(7)?,
         holder: r.get(8)?,
         worker: r.get(9)?,
@@ -5112,6 +5169,41 @@ impl Db {
         self.decorate(task)
     }
 
+    /// Set the one overall rating of a completed task or bug. As with `ready` and `unready`,
+    /// the person may act without a session, otherwise the same-project owner role is required.
+    pub fn rate(&mut self, id: &str, rating: i64, comment: Option<&str>, session: Option<&str>) -> Result<Task> {
+        check_rating(rating)?;
+        let comment = normalize_rating_comment(comment)?;
+        let now = self.now()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = load_task(&tx, id)?;
+        if is_container(&task.kind) {
+            return Err(DbError::Invalid(format!("{id} is a container; its rating is computed from rated tasks and bugs below it")));
+        }
+        if task.status == "cancelled" {
+            return Err(DbError::Conflict(format!("{id} is cancelled and cannot be rated")));
+        }
+        if task.status != "done" {
+            return Err(DbError::Conflict(format!("{id} is {}; only a done task or bug can be rated", task.status)));
+        }
+        check_rating_authority(&tx, &task, session)?;
+        let num = parse_num(id).expect("validated by load_task");
+        let old: Option<i64> = tx.query_row("SELECT rating FROM tasks WHERE num = ?1", params![num], |r| r.get(0))?;
+        tx.execute(
+            "UPDATE tasks SET rating = ?2, rating_comment = ?3, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE num = ?1",
+            params![num, rating, comment],
+        )?;
+        let event = serde_json::json!({ "old": old, "new": rating, "by": session.unwrap_or("person") }).to_string();
+        add_event(&tx, num, "rated", session, Some(&event))?;
+        if let Some(name) = session {
+            touch(&tx, name)?;
+            touch_agent(&tx, name, &now)?;
+        }
+        let task = load_task(&tx, id)?;
+        tx.commit()?;
+        self.decorate(task)
+    }
+
     /// Give a held task (`in_progress`, confirmed or not) back to the queue.
     pub fn release(&mut self, id: &str, session: &str) -> Result<Task> {
         let now = self.now()?;
@@ -5220,6 +5312,29 @@ impl Db {
     /// `approve` as `session` or the architect; with `override_review` the owner role of the item may
     /// approve a review it does not hold (see `decide_by`). The history says it was an override.
     pub fn approve_as_with(&mut self, id: &str, session: Option<&str>, comment: Option<&str>, override_review: bool) -> Result<Task> {
+        self.approve_as_with_rating(id, session, comment, override_review, None, None)
+    }
+
+    /// Approve and optionally set the task's quality rating in the same transaction.
+    pub fn approve_as_with_rating(
+        &mut self,
+        id: &str,
+        session: Option<&str>,
+        comment: Option<&str>,
+        override_review: bool,
+        rating: Option<i64>,
+        rating_comment: Option<&str>,
+    ) -> Result<Task> {
+        let rating_comment = match rating {
+            Some(value) => {
+                check_rating(value)?;
+                normalize_rating_comment(rating_comment)?
+            }
+            None if rating_comment.map(str::trim).filter(|value| !value.is_empty()).is_some() => {
+                return Err(DbError::Invalid("a rating comment needs a rating".into()));
+            }
+            None => None,
+        };
         let now = self.now()?;
         let allowed = self.review.override_allowed;
         let tx = self
@@ -5227,6 +5342,9 @@ impl Db {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = load_task(&tx, id)?;
         let by_override = decide_by(&tx, allowed, &task, session, comment, override_review, "approve it")?;
+        if rating.is_some() {
+            check_rating_authority(&tx, &task, session)?;
+        }
         let num = parse_num(id).expect("validated by load_task");
         tx.execute(
             &format!("UPDATE tasks SET status = 'done', blocked = 0, {CLEAR_HOLD}, updated_at = {NOW} WHERE num = ?1"),
@@ -5234,6 +5352,14 @@ impl Db {
         )?;
         let text = override_text(by_override, comment);
         add_event(&tx, num, "approved", session, text.as_deref())?;
+        if let Some(rating) = rating {
+            tx.execute(
+                "UPDATE tasks SET rating = ?2, rating_comment = ?3 WHERE num = ?1",
+                params![num, rating, rating_comment],
+            )?;
+            let event = serde_json::json!({ "old": null, "new": rating, "by": session.unwrap_or("person") }).to_string();
+            add_event(&tx, num, "rated", session, Some(&event))?;
+        }
         close_segments(&tx, num, Some("review"), "completed")?;
         if let Some(name) = session {
             touch(&tx, name)?;
@@ -6017,6 +6143,7 @@ impl Db {
 mod tests {
     use super::*;
     use drtasks_types::NewTask;
+    use serde_json::Value;
 
     fn nt(project: &str, title: &str, role: &str) -> NewTask {
         NewTask {
@@ -6051,6 +6178,128 @@ mod tests {
             .join(format!("drtasks-test-{tag}-{}-{nanos}.db", std::process::id()))
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn rating_is_done_only_authorized_and_records_each_change() {
+        let mut db = Db::open(":memory:").unwrap();
+        let item = db.create_task(nt("p1", "Done item", "dev")).unwrap();
+        let mut bug_input = nt("p1", "Done bug", "dev");
+        bug_input.kind = Some("bug".into());
+        let bug = db.create_task(bug_input).unwrap();
+        db.conn.execute("UPDATE tasks SET status='done' WHERE num=1", []).unwrap();
+        db.conn.execute("UPDATE tasks SET status='done' WHERE num=2", []).unwrap();
+        db.register(Some("architect-1"), "p1", "architect").unwrap();
+        db.register(Some("reviewer-1"), "p1", "reviewer").unwrap();
+        db.register(Some("architect-other"), "p2", "architect").unwrap();
+
+        assert_eq!(db.rate(&item.id, 8, Some("solid"), None).unwrap().rating, Some(8.0));
+        assert_eq!(db.rate(&bug.id, 6, None, None).unwrap().rating, Some(6.0));
+        assert_eq!(db.rate(&item.id, 9, Some("excellent"), Some("architect-1")).unwrap().rating, Some(9.0));
+        for session in ["reviewer-1", "architect-other"] {
+            assert!(matches!(db.rate(&item.id, 7, None, Some(session)), Err(DbError::Conflict(_))));
+        }
+        assert!(matches!(db.rate(&item.id, 11, None, None), Err(DbError::Invalid(_))));
+        let (_, events) = db.get_task(&item.id).unwrap();
+        let ratings: Vec<_> = events.iter().filter(|event| event.kind == "rated").collect();
+        assert_eq!(ratings.len(), 2);
+        assert_eq!(serde_json::from_str::<Value>(ratings[0].text.as_deref().unwrap()).unwrap()["old"], Value::Null);
+        assert_eq!(serde_json::from_str::<Value>(ratings[1].text.as_deref().unwrap()).unwrap()["old"], 8);
+        assert_eq!(ratings[1].session.as_deref(), Some("architect-1"));
+    }
+
+    #[test]
+    fn rating_refuses_open_cancelled_and_container_items_without_writes() {
+        let mut db = Db::open(":memory:").unwrap();
+        let open = db.create_task(nt("p1", "Open", "dev")).unwrap();
+        let cancelled = db.create_task(nt("p1", "Cancelled", "dev")).unwrap();
+        let mut container = nt("p1", "Epic", "dev");
+        container.kind = Some("epic".into());
+        container.points = None;
+        let container = db.create_task(container).unwrap();
+        db.conn.execute("UPDATE tasks SET status='cancelled' WHERE num=2", []).unwrap();
+        for id in [&open.id, &cancelled.id, &container.id] {
+            assert!(db.rate(id, 8, None, None).is_err());
+            assert_eq!(db.get_task(id).unwrap().0.rating, None);
+        }
+        assert!(matches!(db.rate(&open.id, 8, Some(&"x".repeat(MAX_RATING_COMMENT + 1)), None), Err(DbError::Invalid(_))));
+    }
+
+    #[test]
+    fn nested_container_rating_averages_only_rated_non_cancelled_work() {
+        let mut db = Db::open(":memory:").unwrap();
+        let mut epic = nt("p1", "Epic", "dev");
+        epic.kind = Some("epic".into());
+        epic.points = None;
+        let epic = db.create_task(epic).unwrap();
+        let mut feature = nt("p1", "Feature", "dev");
+        feature.kind = Some("feature".into());
+        feature.points = None;
+        feature.parent = Some(epic.id.clone());
+        let feature = db.create_task(feature).unwrap();
+        let mut story = nt("p1", "Story", "dev");
+        story.kind = Some("story".into());
+        story.points = None;
+        story.parent = Some(feature.id.clone());
+        let story = db.create_task(story).unwrap();
+        let mut first = nt("p1", "First", "dev");
+        first.parent = Some(story.id.clone());
+        let first = db.create_task(first).unwrap();
+        let mut second = nt("p1", "Second", "dev");
+        second.parent = Some(story.id.clone());
+        let second = db.create_task(second).unwrap();
+        let mut cancelled = nt("p1", "Cancelled", "dev");
+        cancelled.parent = Some(story.id.clone());
+        let cancelled = db.create_task(cancelled).unwrap();
+        let mut unrated = nt("p1", "Unrated", "dev");
+        unrated.parent = Some(story.id.clone());
+        let unrated = db.create_task(unrated).unwrap();
+        db.conn.execute("UPDATE tasks SET status='done', rating=8 WHERE num=?1", params![parse_num(&first.id).unwrap()]).unwrap();
+        db.conn.execute("UPDATE tasks SET status='done', rating=9 WHERE num=?1", params![parse_num(&second.id).unwrap()]).unwrap();
+        db.conn.execute("UPDATE tasks SET status='cancelled', rating=10 WHERE num=?1", params![parse_num(&cancelled.id).unwrap()]).unwrap();
+        db.conn.execute("UPDATE tasks SET status='done' WHERE num=?1", params![parse_num(&unrated.id).unwrap()]).unwrap();
+
+        let (rolled_up, _) = db.get_task(&epic.id).unwrap();
+        assert_eq!(rolled_up.rating, Some(8.5));
+        assert_eq!(rolled_up.rating_count, Some(2));
+        assert_eq!(rolled_up.rating_comment, None);
+        let stored: Option<i64> = db.conn.query_row("SELECT rating FROM tasks WHERE num=?1", params![parse_num(&epic.id).unwrap()], |row| row.get(0)).unwrap();
+        assert_eq!(stored, None, "container averages are never persisted");
+    }
+
+    #[test]
+    fn approve_rating_is_atomic_when_validation_fails_and_records_when_valid() {
+        let mut db = Db::open(":memory:").unwrap();
+        let item = db.create_task(nt("p1", "Review me", "dev")).unwrap();
+        db.conn.execute("UPDATE tasks SET status='in_review' WHERE num=1", []).unwrap();
+        assert!(matches!(db.approve_as_with_rating(&item.id, None, None, false, Some(0), None), Err(DbError::Invalid(_))));
+        let (still_review, _) = db.get_task(&item.id).unwrap();
+        assert_eq!(still_review.status, "in_review");
+        assert_eq!(still_review.rating, None);
+
+        let approved = db.approve_as_with_rating(&item.id, None, None, false, Some(9), Some("verified" )).unwrap();
+        assert_eq!(approved.status, "done");
+        assert_eq!(approved.rating, Some(9.0));
+        assert_eq!(approved.rating_comment.as_deref(), Some("verified"));
+        let (_, events) = db.get_task(&item.id).unwrap();
+        assert_eq!(events.iter().filter(|event| event.kind == "rated").count(), 1);
+    }
+
+    #[test]
+    fn migration_25_preserves_existing_tasks_as_unrated() {
+        let path = temp_db_path("rating-migration");
+        let mut db = Db::open(&path).unwrap();
+        let item = db.create_task(nt("p1", "Legacy row", "dev")).unwrap();
+        db.conn.execute_batch("ALTER TABLE tasks DROP COLUMN rating_comment; ALTER TABLE tasks DROP COLUMN rating; PRAGMA user_version=24;").unwrap();
+        drop(db);
+
+        let migrated = Db::open(&path).unwrap();
+        let (task, _) = migrated.get_task(&item.id).unwrap();
+        assert_eq!(task.title, "Legacy row");
+        assert_eq!(task.rating, None);
+        assert_eq!(task.rating_comment, None);
+        drop(migrated);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

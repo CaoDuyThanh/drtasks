@@ -34,10 +34,22 @@ const LABELS: Record<string, string> = {
   reviewer_agent: "Review pin changed",
   owner_role: "Owner role changed",
   unready: "Returned to backlog",
+  rated: "Rated",
 };
 
 /** A readable name for an event kind; a kind this UI does not know becomes "Waiting for legal". */
-export function eventLabel(kind: string): string {
+export function eventLabel(kind: string, text?: string | null): string {
+  if (kind === "rated" && text) {
+    try {
+      const value: unknown = JSON.parse(text);
+      const rating = value && typeof value === "object" && "new" in value ? (value as { new?: unknown }).new : null;
+      if (typeof rating === "number" && Number.isInteger(rating)) {
+        return `Rated ${rating}/10`;
+      }
+    } catch {
+      // Keep a readable generic label for older or malformed event text.
+    }
+  }
   if (LABELS[kind]) return LABELS[kind];
   const words = kind.replace(/_/g, " ").trim();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : "Event";

@@ -188,6 +188,15 @@ pub struct Task {
     pub acceptance: String,
     pub assignee_role: String,
     pub points: Option<f64>,
+    /// Whole-number rating on a completed task or bug; containers carry a computed average.
+    #[serde(default)]
+    pub rating: Option<f64>,
+    /// Optional comment stored with a work item's rating; never inherited by containers.
+    #[serde(default)]
+    pub rating_comment: Option<String>,
+    /// Number of rated descendant tasks and bugs used for a container average.
+    #[serde(default)]
+    pub rating_count: Option<u32>,
     pub status: String,
     pub holder: Option<String>,
     #[serde(default)]
@@ -565,6 +574,15 @@ pub struct SearchHit {
     pub status: String,
     pub title: String,
     pub project: String,
+    /// The task's quality rating, or a computed average for a container.
+    #[serde(default)]
+    pub rating: Option<f64>,
+    /// Comment stored with an item rating; containers have none.
+    #[serde(default)]
+    pub rating_comment: Option<String>,
+    /// Rated descendant task and bug count for a container.
+    #[serde(default)]
+    pub rating_count: Option<u32>,
     /// `title`, `description`, `acceptance`, `feedback`, `review`, `cancel`, `note` or `progress`;
     /// `null` for a search without text.
     #[serde(default)]

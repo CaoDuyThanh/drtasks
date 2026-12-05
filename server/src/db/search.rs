@@ -449,7 +449,10 @@ impl Db {
                 },
                 (None, f) => (f, excerpt),
             };
-            hits.push(SearchHit { id: t.id.clone(), kind: t.kind.clone(), status: t.status.clone(), title: t.title.clone(), project: t.project.clone(), field, excerpt, score });
+            hits.push(SearchHit {
+                id: t.id.clone(), kind: t.kind.clone(), status: t.status.clone(), title: t.title.clone(), project: t.project.clone(),
+                rating: t.rating, rating_comment: t.rating_comment.clone(), rating_count: t.rating_count, field, excerpt, score,
+            });
         }
         Ok(SearchResult { total, shown: hits.len(), limit, partial, hits })
     }

@@ -74,7 +74,7 @@ describe("the headers", () => {
   it("the columns the chooser can add are sortable too", async () => {
     await backlog();
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    const menu = screen.getByRole("group", { name: /^Columns \d+ of 22$/ });
+    const menu = screen.getByRole("group", { name: /^Columns \d+ of 23$/ });
     for (const label of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) await userEvent.click(within(menu).getByRole("checkbox", { name: label }));
     for (const name of ["Branch", "Reviewer", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished"]) {
       await click(name);
@@ -328,7 +328,7 @@ describe("the column chooser and the clear button", () => {
   it("hiding the sorted column clears the sort", async () => {
     await backlog("/backlog?sort=points");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).getByRole("checkbox", { name: "Points" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 23$/ })).getByRole("checkbox", { name: "Points" }));
     await waitFor(() => expect(url()).toBe("/backlog"));
     expect(rowIds()[0]).toBe("T-1");
   });
@@ -343,7 +343,7 @@ describe("the column chooser and the clear button", () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ visible: ["id", "title", "points", "branch"] }));
     await backlog("/backlog?sort=points&dir=desc");
     await userEvent.click(screen.getByRole("button", { name: /^Columns/ }));
-    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 22$/ })).getByRole("button", { name: "Reset to default" }));
+    await userEvent.click(within(screen.getByRole("group", { name: /^Columns \d+ of 23$/ })).getByRole("button", { name: "Reset to default" }));
     expect(header("Points")).toHaveAttribute("aria-sort", "descending");
     expect(url()).toBe("/backlog?sort=points&dir=desc");
   });

@@ -278,7 +278,7 @@ fn a_database_made_by_migration_8_gets_the_notes_table_and_keeps_its_data() {
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 24, "migrations 9 to 24 all ran");
+    assert_eq!(version, 25, "migrations 9 to 25 all ran");
     let (task, ev) = db.get_task("T-1").unwrap();
     assert_eq!(task.title, "old item");
     assert!(ev.iter().all(|e| e.kind != "note" && e.delivery.is_none()), "old events are untouched");

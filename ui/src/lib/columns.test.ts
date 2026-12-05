@@ -11,11 +11,11 @@ const ids = (set: ReadonlySet<string>) => [...set].sort();
 describe("the columns", () => {
   it("lists Project after ID, followed by the existing columns in their previous order", () => {
     expect(COLUMN_OPTIONS.map((c) => c.id)).toEqual([
-      "id", "project", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags",
+      "id", "project", "kind", "title", "status", "points", "rating", "role", "agent", "holder", "priority", "tags",
       "branch", "reviewer", "owner", "dependencies", "review_rounds", "created", "updated", "first_started", "finished", "issue", "tokens",
     ]);
     expect(COLUMN_OPTIONS.map((c) => c.label)).toEqual([
-      "ID", "Project", "Kind", "Title", "Status", "Points", "Role", "Agent", "Holder", "Priority", "Tags",
+      "ID", "Project", "Kind", "Title", "Status", "Points", "Rating", "Role", "Agent", "Holder", "Priority", "Tags",
       "Branch", "Reviewer", "Owner", "Dependencies", "Review rounds", "Created", "Updated", "First started", "Finished", "Issue", "Tokens",
     ]);
   });
@@ -23,6 +23,7 @@ describe("the columns", () => {
   it("show exactly what is shown today by default", () => {
     expect([...DEFAULT_COLUMNS]).toEqual(["id", "kind", "title", "status", "points", "role", "agent", "holder", "priority", "tags"]);
     expect(visibleCount(DEFAULT_COLUMNS)).toBe(10);
+    expect(DEFAULT_COLUMNS.has("rating")).toBe(false);
   });
 
   it("cannot lose the Title", () => {

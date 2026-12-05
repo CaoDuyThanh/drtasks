@@ -166,7 +166,7 @@ function EventRow({ event, now, attachments }: { event: TaskEvent; now: number; 
     return (
       <li data-kind="edited" className="space-y-1 border-l-2 pl-3">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm">
-          <span className="font-medium">{eventLabel(event.kind)}</span>
+          <span className="font-medium">{eventLabel(event.kind, event.text)}</span>
           <span className="text-muted-foreground">{`by ${event.session ?? "the person"}`}</span>
           <time dateTime={event.at} className="flex gap-2 text-xs text-muted-foreground">
             <span>{relativeTime(event.at, now)}</span>
@@ -196,14 +196,14 @@ function EventRow({ event, now, attachments }: { event: TaskEvent; now: number; 
   return (
     <li data-kind={event.kind} className="space-y-1 border-l-2 pl-3">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm">
-        <span className="font-medium">{eventLabel(event.kind)}</span>
+        <span className="font-medium">{eventLabel(event.kind, event.text)}</span>
         {event.session && <span className="text-muted-foreground">{event.session}</span>}
         <time dateTime={event.at} className="flex gap-2 text-xs text-muted-foreground">
           <span>{relativeTime(event.at, now)}</span>
           <span className="tabular-nums">{formatAbsolute(event.at)}</span>
         </time>
       </div>
-      {event.text && event.kind !== "attached" && event.kind !== "removed" && <Markdown attachments={attachments}>{event.text}</Markdown>}
+      {event.text && event.kind !== "attached" && event.kind !== "removed" && event.kind !== "rated" && <Markdown attachments={attachments}>{event.text}</Markdown>}
       {event.text && (event.kind === "attached" || event.kind === "removed") && <p className="break-words text-sm">{event.text}</p>}
     </li>
   );
@@ -387,6 +387,15 @@ function DetailView({ detail, all, sessions, pings, level }: { detail: Detail; a
       {t.acceptance?.trim() && (
         <Section title="Acceptance criteria" level={sectionLevel}>
           <Markdown attachments={attachments}>{t.acceptance}</Markdown>
+        </Section>
+      )}
+      {(t.rating != null || (isContainer(t) && t.rating_count != null)) && (
+        <Section title="Rating" level={sectionLevel}>
+          <p className="text-sm font-medium tabular-nums">
+            {t.rating == null ? "No rated tasks or bugs yet" : `${Number.isInteger(t.rating) ? t.rating.toFixed(0) : t.rating.toFixed(1)}/10`}
+          </p>
+          {isContainer(t) && <p className="text-sm text-muted-foreground">{`Based on ${t.rating_count ?? 0} rated tasks and bugs`}</p>}
+          {t.rating_comment && <p className="whitespace-pre-wrap break-words text-sm">{t.rating_comment}</p>}
         </Section>
       )}
       {attachments.length > 0 && (
