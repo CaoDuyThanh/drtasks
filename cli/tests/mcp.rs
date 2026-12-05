@@ -238,7 +238,7 @@ impl Drop for Mcp {
     }
 }
 
-const ALL_TOOLS: [&str; 33] = [
+const ALL_TOOLS: [&str; 34] = [
     "drtasks_register",
     "drtasks_deregister",
     "drtasks_sessions_set",
@@ -269,6 +269,7 @@ const ALL_TOOLS: [&str; 33] = [
     "drtasks_tags",
     "drtasks_rename",
     "drtasks_ready",
+    "drtasks_reopen",
     "drtasks_unready",
     "drtasks_accounts",
     "drtasks_accounts_set",
@@ -779,6 +780,48 @@ fn cancel_is_a_tool_with_a_required_reason_and_prints_what_the_cli_prints() {
     assert_eq!(via_tool.replace("T-2", "T-n").trim_end(), via_cli.replace("T-3", "T-n").trim_end());
     let e = m.fails("drtasks_cancel", json!({"id": "T-1", "reason": "again"}));
     assert!(e.contains("already cancelled"), "{e}");
+}
+
+#[test]
+fn reopen_is_an_owner_tool_with_a_required_reason() {
+    let url = start_server();
+    let mut m = spawn(&url);
+    m.initialize();
+    m.ok("drtasks_register", json!({"role":"architect", "project":"p1", "name":"arch-1"}));
+    m.ok("drtasks_register", json!({"role":"dev", "project":"p1", "name":"dev-1"}));
+    let tools = m.request("tools/list", json!({}))["result"]["tools"].clone();
+    let reopen = tools.as_array().unwrap().iter().find(|t| t["name"] == "drtasks_reopen").expect("drtasks_reopen");
+    let required: Vec<&str> = reopen["inputSchema"]["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(required.contains(&"id") && required.contains(&"reason"), "{required:?}");
+
+    m.ok("drtasks_create", json!({"ready":true, "owner_role":"architect", "project":"p1", "title":"A", "role":"dev"}));
+    assert!(cli(&url, &["wait", "--name", "dev-1"]).contains("TASK T-1"));
+    cli(&url, &["start", "T-1", "--name", "dev-1", "--branch", "b", "--folder", "/f"]);
+    cli(&url, &["complete", "T-1", "--name", "dev-1", "--feedback", "implemented"]);
+    cli(&url, &["approve", "T-1", "--comment", "approved"]);
+    let reopened = m.ok("drtasks_reopen", json!({"id":"T-1", "reason":"regression remains", "name":"arch-1"}));
+    assert!(reopened.contains("T-1 reopened to todo"), "{reopened}");
+    assert!(m.ok("drtasks_show", json!({"id":"T-1"})).contains("regression remains"));
+    let empty = m.fails("drtasks_reopen", json!({"id":"T-1", "reason":"  "}));
+    assert!(empty.contains("reason") && empty.contains("must not be empty"), "{empty}");
+}
+
+#[test]
+fn reopen_cli_command_runs_against_the_server() {
+    let url = start_server();
+    let mut m = spawn(&url);
+    m.initialize();
+    m.ok("drtasks_register", json!({"role":"architect", "project":"p1", "name":"arch-1"}));
+    m.ok("drtasks_register", json!({"role":"dev", "project":"p1", "name":"dev-1"}));
+    m.ok("drtasks_create", json!({"ready":true, "owner_role":"architect", "project":"p1", "title":"A", "role":"dev"}));
+    assert!(cli(&url, &["wait", "--name", "dev-1"]).contains("TASK T-1"));
+    cli(&url, &["start", "T-1", "--name", "dev-1", "--branch", "b", "--folder", "/f"]);
+    cli(&url, &["complete", "T-1", "--name", "dev-1", "--feedback", "implemented"]);
+    cli(&url, &["approve", "T-1", "--comment", "approved"]);
+    let output = cli(&url, &["reopen", "T-1", "--reason", "correction needed", "--name", "arch-1"]);
+    assert!(output.contains("T-1 reopened to todo"), "{output}");
+    assert!(last_line(&output).starts_with("next: "), "{output}");
+    assert!(cli(&url, &["show", "T-1"]).contains("correction needed"));
 }
 
 #[test]

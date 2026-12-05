@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 - **Fixed** - bug fixes
 
 
+## v1.2.0
+
+**Added**
+- Reopen a done task or bug with a required reason, preserving identity and history.
+
+
 ## v1.1.0
 
 **Added**

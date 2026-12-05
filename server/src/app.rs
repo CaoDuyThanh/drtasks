@@ -238,6 +238,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/:id/cancel", post(cancel_task))
         .route("/tasks/:id/ready", post(ready_task))
         .route("/tasks/:id/unready", post(unready_task))
+        .route("/tasks/:id/reopen", post(reopen_task))
         .route("/tasks/:id/note", post(note_task))
         .route("/tasks/:id/owner-note", post(owner_note_task))
         .route("/tasks/:id/issue", post(issue_task))
@@ -1542,6 +1543,25 @@ struct ReadyReq {
     /// The owner-role session that releases the item; absent = the person.
     #[serde(default)]
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReopenReq {
+    reason: String,
+    #[serde(default)]
+    backlog: bool,
+    name: Option<String>,
+}
+
+/// `done` → `todo` (or `backlog`): reopen corrective work, preserving the item history.
+async fn reopen_task(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReopenReq>,
+) -> ApiResult<Json<Value>> {
+    let reopened = s.db().reopen(&id, &req.reason, req.backlog, req.name.as_deref())?;
+    s.wake_waiters();
+    Ok(Json(json!({ "task": reopened.task, "unchanged_dependents": reopened.unchanged_dependents })))
 }
 
 /// `backlog` → `todo`: release an item to the sessions of its role (see `Db::ready`).

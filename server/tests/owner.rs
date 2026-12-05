@@ -223,7 +223,7 @@ fn a_database_from_schema_version_14_gets_the_owner_columns_and_keeps_its_items_
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 25, "migrations 15 to 25 ran");
+    assert_eq!(version, 26, "migrations 15 to 26 ran");
 
     let (old, _) = db.get_task("T-1").unwrap();
     assert_eq!(old.title, "old item", "the data is kept");

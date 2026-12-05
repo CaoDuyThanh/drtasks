@@ -1161,6 +1161,49 @@ fn review_fixture(s: &Server) {
 }
 
 #[test]
+fn reopen_runs_through_real_cli_review_and_reports_unchanged_dependents() {
+    let s = start_server(300);
+    for (name, role) in [("dev-1", "dev"), ("dev-2", "dev"), ("rev-1", "reviewer")] {
+        ok(&s.url, &["register", "--role", role, "--project", "p1", "--name", name]);
+    }
+    ok(&s.url, &["create", "--project", "p1", "--kind", "story", "--title", "Parent story"]);
+    ok(&s.url, &["create", "--project", "p1", "--parent", "T-1", "--title", "Reopened item", "--role", "dev", "--reviewer-role", "reviewer"]);
+
+    ok(&s.url, &["wait", "--name", "dev-1"]);
+    ok(&s.url, &["start", "T-2", "--name", "dev-1"]);
+    ok(&s.url, &["complete", "T-2", "--name", "dev-1", "--feedback", "first hand-in"]);
+    ok(&s.url, &["wait", "--name", "rev-1"]);
+    ok(&s.url, &["review-start", "T-2", "--name", "rev-1"]);
+    ok(&s.url, &["approve", "T-2", "--name", "rev-1", "--comment", "first approval"]);
+    let first_finish = ok(&s.url, &["show", "T-2"]);
+    assert!(first_finish.contains("\nstatus: done\n"), "{first_finish}");
+    let finished_line = first_finish.lines().find(|line| line.starts_with("finished: ")).unwrap_or_else(|| panic!("missing finished time: {first_finish}"));
+    assert_ne!(finished_line, "finished: -", "{first_finish}");
+    assert!(ok(&s.url, &["show", "T-1"]).contains("\nstatus: done\n"));
+
+    ok(&s.url, &["create", "--project", "p1", "--title", "Active dependent", "--role", "dev", "--depends-on", "T-2"]);
+    ok(&s.url, &["wait", "--name", "dev-1"]);
+    ok(&s.url, &["start", "T-3", "--name", "dev-1"]);
+    let reopened = ok(&s.url, &["reopen", "T-2", "--reason", "corrective work remains"]);
+    assert!(reopened.contains("T-3 is in_progress and depends on T-2"), "{reopened}");
+    let reopened_item = ok(&s.url, &["show", "T-2"]);
+    assert!(reopened_item.contains("\nstatus: todo\n") && reopened_item.contains("\nfinished: -\n"), "{reopened_item}");
+    assert!(ok(&s.url, &["show", "T-1"]).contains("\nstatus: in_progress\n"));
+
+    ok(&s.url, &["wait", "--name", "dev-2"]);
+    ok(&s.url, &["start", "T-2", "--name", "dev-2"]);
+    ok(&s.url, &["complete", "T-2", "--name", "dev-2", "--feedback", "corrected and tested"]);
+    ok(&s.url, &["wait", "--name", "rev-1"]);
+    ok(&s.url, &["review-start", "T-2", "--name", "rev-1"]);
+    ok(&s.url, &["approve", "T-2", "--name", "rev-1", "--comment", "corrective work approved"]);
+    let final_item = ok(&s.url, &["show", "T-2"]);
+    assert!(final_item.contains("\nstatus: done\n"), "{final_item}");
+    let finished_line = final_item.lines().find(|line| line.starts_with("finished: ")).unwrap_or_else(|| panic!("missing final finished time: {final_item}"));
+    assert_ne!(finished_line, "finished: -", "{final_item}");
+    assert!(ok(&s.url, &["show", "T-1"]).contains("\nstatus: done\n"));
+}
+
+#[test]
 fn a_reviewer_gets_the_review_and_decides_with_its_name() {
     let s = start_server(300);
     review_fixture(&s);
@@ -2274,7 +2317,7 @@ fn search_finds_what_is_in_the_history_and_filters_by_holder_and_branch() {
     ok(&s.url, &["progress", "T-1", "--name", "dev-1", "--note", "reading about the quokka"]);
     ok(&s.url, &["complete", "T-1", "--name", "dev-1", "--feedback", "fixed the wallaby bug"]);
     ok(&s.url, &["reject", "T-1", "--comment", "add a dingo test"]);
-    for (word, field) in [("quokka", "progress note"), ("wallaby", "feedback"), ("dingo", "review comment")] {
+    for (word, field) in [("quokka", "progress note"), ("wallaby", "feedback"), ("dingo", "review comment or reopen reason")] {
         let out = ok(&s.url, &["search", word]);
         assert!(out.contains(&format!("{field}: ")) && out.contains("T-1"), "{word}: {out}");
     }

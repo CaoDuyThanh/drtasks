@@ -117,7 +117,7 @@ fn an_unregistered_server_gets_the_official_command_once_and_no_agents_note() {
         assert!(config.contains(&format!("[mcp_servers.drtasks.tools.{tool}]\napproval_mode = \"approve\"")), "missing approval for {tool}: {config}");
     }
     assert!(std::fs::read_dir(dir.join("codex-home")).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("config.toml.drtasks-backup-")));
-    for tool in ["drtasks_cancel", "drtasks_edit", "drtasks_assign", "drtasks_create", "drtasks_ready", "drtasks_unready", "drtasks_approve", "drtasks_reject", "drtasks_review_start", "drtasks_release_review", "drtasks_deregister", "drtasks_rename", "drtasks_depend", "drtasks_tag", "drtasks_attach", "drtasks_detach", "drtasks_issue"] {
+    for tool in ["drtasks_cancel", "drtasks_edit", "drtasks_assign", "drtasks_create", "drtasks_ready", "drtasks_unready", "drtasks_reopen", "drtasks_approve", "drtasks_reject", "drtasks_review_start", "drtasks_release_review", "drtasks_deregister", "drtasks_rename", "drtasks_depend", "drtasks_tag", "drtasks_attach", "drtasks_detach", "drtasks_issue"] {
         assert!(!config.contains(&format!("[mcp_servers.drtasks.tools.{tool}]")), "destructive tool {tool} must not be pre-approved");
     }
     // the second run finds it registered: no second add

@@ -525,6 +525,19 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Reopen a done task or bug for corrective work; cancellation remains final.
+    Reopen {
+        id: String,
+        /// Why the completed work needs to be reopened
+        #[arg(long, required = true)]
+        reason: String,
+        /// Return it to backlog instead of making it eligible now
+        #[arg(long)]
+        backlog: bool,
+        /// The owner-role session; leave it out for the person
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Set, change or clear the link to the issue an item tracks in an outside system (GitHub, Jira,
     /// GitLab, ...), or print the current one. It is only a label with a link: drtasks never calls
     /// that system and never syncs a status. It can be set on an item in any status
@@ -1980,6 +1993,28 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 outln!("{} is {} now", task.id, task.status);
             }
             outln!("{}", next("it will not be handed out while in backlog; release it again when ready with: drtasks ready <task id>"));
+        }
+        Cmd::Reopen { id, reason, backlog, name } => {
+            check_id(&id)?;
+            let response = c
+                .post(&format!("/api/tasks/{id}/reopen"), json!({"reason": reason, "backlog": backlog, "name": name}))
+                .map_err(|e| from_client(e, format!("check the item with: drtasks show {id}")))?;
+            let task = to_task(&response["task"])?;
+            outln!("{} reopened to {}", task.id, task.status);
+            if let Some(dependents) = response["unchanged_dependents"].as_array() {
+                for dependent in dependents {
+                    if let (Some(id), Some(status)) = (dependent["id"].as_str(), dependent["status"].as_str()) {
+                        outln!("{id} is {status} and depends on {}", task.id);
+                    }
+                }
+            }
+            if backlog {
+                outln!("{}", next(&format!("release it when ready with: drtasks ready {}", task.id)));
+            } else if let Some(name) = name {
+                outln!("{}", next(&format!("run in the background: drtasks wait --name {name}")));
+            } else {
+                outln!("{}", next(&format!("see the reopened item with: drtasks show {}", task.id)));
+            }
         }
         Cmd::Issue { id, url, clear } => {
             check_id(&id)?;

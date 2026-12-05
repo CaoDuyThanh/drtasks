@@ -119,7 +119,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     }
     let mut db = Db::open(&path.to_string_lossy()).unwrap();
     let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     let t = get(&db, "T-1");
     assert_eq!((t.title.as_str(), t.status.as_str()), ("Old item", "in_progress"));
     assert_eq!(db.get_task("T-1").unwrap().1.iter().filter(|e| e.kind == "progress").count(), 1);
@@ -154,7 +154,7 @@ fn a_database_made_by_migration_12_gets_the_table_and_keeps_its_data() {
     assert_eq!(db.claim_for("dev-1").unwrap().unwrap().id, "T-1");
     assert_eq!(cost(&db, "T-1").segments.len(), 1);
     drop(db);
-    Connection::open(&path).unwrap().pragma_update(None, "user_version", 26).unwrap();
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 27).unwrap();
     assert!(Db::open(&path.to_string_lossy()).is_err(), "a newer database is still refused");
     cleanup(&path);
 }
