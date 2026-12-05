@@ -6,9 +6,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$ROOT/.cargo-home"
-exec docker run --rm --init \
+DOCKER_ARGS=(--rm --init \
   --user "$(id -u):$(id -g)" \
   -v "$ROOT":/work \
   -w /work \
-  -e CARGO_HOME=/work/.cargo-home \
-  rust:1-bookworm cargo "$@"
+  -e CARGO_HOME=/work/.cargo-home)
+if [[ "${1:-}" == "test" ]]; then
+  DOCKER_ARGS+=(-e CARGO_INCREMENTAL=0)
+fi
+exec docker run "${DOCKER_ARGS[@]}" rust:1-bookworm cargo "$@"
