@@ -25,6 +25,7 @@ describe("eventLabel", () => {
     expect(eventLabel("undepends")).toBe("Dependency removed");
     expect(eventLabel("review_assigned")).toBe("Review assigned");
     expect(eventLabel("review_released")).toBe("Review released");
+    expect(eventLabel("unready")).toBe("Returned to backlog");
     expect(eventLabel("progress")).toBe("Progress note");
     expect(eventLabel("ping")).toBe("Ping sent");
   });

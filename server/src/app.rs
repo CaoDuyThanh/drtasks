@@ -236,6 +236,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/:id/release-review", post(release_review_task))
         .route("/tasks/:id/cancel", post(cancel_task))
         .route("/tasks/:id/ready", post(ready_task))
+        .route("/tasks/:id/unready", post(unready_task))
         .route("/tasks/:id/note", post(note_task))
         .route("/tasks/:id/owner-note", post(owner_note_task))
         .route("/tasks/:id/issue", post(issue_task))
@@ -1527,6 +1528,17 @@ async fn ready_task(
     Json(req): Json<ReadyReq>,
 ) -> ApiResult<Json<Value>> {
     let task = s.db().ready(&id, req.name.as_deref())?;
+    s.wake_waiters();
+    Ok(Json(json!(task)))
+}
+
+/// `todo` → `backlog`: return an unstarted item to the backlog (see `Db::unready`).
+async fn unready_task(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReadyReq>,
+) -> ApiResult<Json<Value>> {
+    let task = s.db().unready(&id, req.name.as_deref())?;
     s.wake_waiters();
     Ok(Json(json!(task)))
 }

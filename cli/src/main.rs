@@ -497,6 +497,15 @@ enum Cmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Return unstarted todo tasks or bugs to the backlog. As the owner role of an item (with --name) or as the person.
+    Unready {
+        /// The items to return (T-n), one or more
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// The owner-role session that returns them; leave it out for the person
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Set, change or clear the link to the issue an item tracks in an outside system (GitHub, Jira,
     /// GitLab, ...), or print the current one. It is only a label with a link: drtasks never calls
     /// that system and never syncs a status. It can be set on an item in any status
@@ -1910,6 +1919,20 @@ fn run(cmd: Cmd) -> CliResult<()> {
                 outln!("{} is {} now", task.id, task.status);
             }
             outln!("{}", next("the sessions of its role take it from the queue; see it with: drtasks list --status todo"));
+        }
+        Cmd::Unready { ids, name } => {
+            for id in &ids {
+                check_id(id)?;
+            }
+            for id in &ids {
+                let fallback = format!("check the item with: drtasks show {id}");
+                let v = c
+                    .post(&format!("/api/tasks/{id}/unready"), json!({"name": name}))
+                    .map_err(|e| from_client(e, fallback))?;
+                let task = to_task(&v)?;
+                outln!("{} is {} now", task.id, task.status);
+            }
+            outln!("{}", next("it will not be handed out while in backlog; release it again when ready with: drtasks ready <task id>"));
         }
         Cmd::Issue { id, url, clear } => {
             check_id(&id)?;

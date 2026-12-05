@@ -4,10 +4,14 @@
 
 mod common;
 
+use axum::{body::Body, http::{Method, Request, StatusCode}};
+use drtasks_server::app::{router, AppState};
 use drtasks_server::db::{Db, DbError, SearchFilters};
 use drtasks_types::NewTask;
 use rusqlite::Connection;
 use std::path::PathBuf;
+use std::time::Duration;
+use tower::ServiceExt;
 
 fn setup() -> Db {
     let mut db = Db::open(":memory:").unwrap();
@@ -218,4 +222,34 @@ fn a_database_from_schema_version_17_keeps_its_items_and_their_statuses() {
     let mut db = db;
     assert_eq!(db.create_task(task("new", false)).unwrap().status, "backlog");
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn post_unready_returns_the_item_to_backlog_and_records_the_event() {
+    let mut db = setup();
+    let item = db.create_task(task("A", true)).unwrap();
+    let app = router(AppState::new(db, "test-token".into(), PathBuf::from("/nonexistent"), Duration::from_secs(1)));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/tasks/{}/unready", item.id))
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"arch-1"}"#))
+        .unwrap();
+    let response = common::within(app.clone().oneshot(request)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let item: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(item["status"], "backlog");
+    let request = Request::builder()
+        .uri(format!("/api/tasks/{}", item["id"].as_str().unwrap()))
+        .header("authorization", "Bearer test-token")
+        .body(Body::empty())
+        .unwrap();
+    let response = common::within(app.oneshot(request)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let event = detail["events"].as_array().unwrap().iter().find(|event| event["kind"] == "unready").unwrap();
+    assert_eq!(event["session"], "arch-1");
 }

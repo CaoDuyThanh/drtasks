@@ -33,6 +33,7 @@ const LABELS: Record<string, string> = {
   reviewer_role: "Reviewer role changed",
   reviewer_agent: "Review pin changed",
   owner_role: "Owner role changed",
+  unready: "Returned to backlog",
 };
 
 /** A readable name for an event kind; a kind this UI does not know becomes "Waiting for legal". */

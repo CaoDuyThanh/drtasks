@@ -732,6 +732,25 @@ fn tools() -> Vec<Tool> {
             ],
         },
         Tool {
+            name: "drtasks_unready",
+            sub: "unready",
+            read_only: false,
+            desc: "Return an unstarted todo task or bug to the backlog so it will not be handed out. Only the owner role of the item (give its same-project session name) or the person may do this. Held, reviewing, completed, cancelled, previously started, and container items are refused.",
+            args: vec![
+                arg(
+                    "ids",
+                    "",
+                    Kind::StrList,
+                    true,
+                    true,
+                    "The items to return (T-n), for example [\"T-5\", \"T-6\"].",
+                ),
+                optional_name_arg(
+                    "Your session name when you are the owner role of the items; leave it out for the person.",
+                ),
+            ],
+        },
+        Tool {
             name: "drtasks_edit",
             sub: "edit",
             read_only: false,
