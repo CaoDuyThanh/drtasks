@@ -12,6 +12,11 @@ All notable changes to this project will be documented in this file.
 **Added**
 - Reopen a done task or bug with a required reason, preserving identity and history.
 
+## v1.3.0
+
+**Changed**
+- The Backlog, Kanban and Gantt tag filter shows a ranked row of up to ten tags and a searchable list for the rest.
+
 
 ## v1.1.0
 

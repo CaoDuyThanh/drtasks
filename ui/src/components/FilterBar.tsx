@@ -6,8 +6,8 @@ import { EMPTY_FILTERS, hasFilters, type Filters } from "@/lib/filters";
 import { KINDS } from "@/lib/kinds";
 import { STATUSES } from "@/lib/status";
 import { cn } from "@/lib/utils";
-import { MultiChoiceFilter } from "@/components/MultiChoiceFilter";
 import { MultiSelectDropdown } from "@/components/MultiSelectDropdown";
+import { TagFilter } from "@/components/TagFilter";
 
 interface Option {
   value: string;
@@ -67,8 +67,6 @@ export function FilterBar({
     { key: "role", label: "Role", options: unique(tasks.map((t) => t.assignee_role)).map((v) => ({ value: v, label: v })) },
     { key: "agent", label: "Agent", options: unique(tasks.map((t) => t.agent)).map((v) => ({ value: v, label: v })) },
   ];
-  const tags = unique([...tasks.flatMap((t) => t.tags), ...filters.tags]);
-
   return (
     <form role="search" aria-label="Filter the backlog" className="space-y-3" onSubmit={(e) => e.preventDefault()}>
       <div className="flex flex-wrap items-end gap-3">
@@ -120,15 +118,7 @@ export function FilterBar({
         )}
       </div>
 
-      {tags.length > 0 && (
-        <MultiChoiceFilter
-          name="Tags"
-          label="Tags (all must match)"
-          options={tags.map((tag) => ({ value: tag, label: tag }))}
-          selected={filters.tags}
-          onChange={(next) => set("tags", next)}
-        />
-      )}
+      <TagFilter tasks={tasks} project={filters.project} selected={filters.tags} onChange={(next) => set("tags", next)} />
     </form>
   );
 }

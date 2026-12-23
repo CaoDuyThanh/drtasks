@@ -1,4 +1,5 @@
 import { cn } from "@/lib/utils";
+import type { ReactNode } from "react";
 
 export interface MultiChoiceOption {
   value: string;
@@ -12,12 +13,14 @@ export function MultiChoiceFilter({
   options,
   selected,
   onChange,
+  trailing,
 }: {
   name: string;
   label?: string;
   options: readonly MultiChoiceOption[];
   selected: readonly string[];
   onChange: (next: string[]) => void;
+  trailing?: ReactNode;
 }) {
   return (
     <div role="group" aria-label={name} className="flex min-w-0 flex-wrap items-center gap-2">
@@ -39,6 +42,7 @@ export function MultiChoiceFilter({
           </button>
         );
       })}
+      {trailing}
     </div>
   );
 }
