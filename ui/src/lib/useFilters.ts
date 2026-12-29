@@ -2,6 +2,11 @@ import { useCallback, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { EMPTY_FILTERS, parseFilters, withFilters, type Filters } from "@/lib/filters";
 
+function hasSharedFilterValues(filters: Filters): boolean {
+  return filters.status.length > 0 || filters.kind.length > 0 || filters.role.length > 0 || filters.agent.length > 0 ||
+    filters.issue !== "" || filters.tags.length > 0 || filters.q.trim() !== "" || filters.cancelled;
+}
+
 /**
  * The filters of the current page, kept in the URL query string. The backlog and the board both
  * use this hook (and `FilterBar`), so a filtered view can be shared and opened in either one.
@@ -13,13 +18,13 @@ export function useFilters() {
 
   /** `replace`: do not add a history entry (typing in the search box). */
   const setFilters = useCallback(
-    (next: Filters, replace = false) => setSearchParams((prev) => withFilters(prev, next), { replace }),
-    [setSearchParams],
+    (next: Filters, replace = false) => setSearchParams((prev) => withFilters(prev, next), { replace: replace || (hasSharedFilterValues(filters) && !hasSharedFilterValues(next)) }),
+    [filters, setSearchParams],
   );
 
   /** Clear every filter and the backlog's sort (`sort`, `dir`, `flat`) in one step; the other parameters stay. */
   const clearFilters = useCallback(
-    (replace = false) =>
+    (replace = true) =>
       setSearchParams(
         (prev) => {
           const next = withFilters(prev, EMPTY_FILTERS);

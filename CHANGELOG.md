@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 - **Fixed** - bug fixes
 
 
+## v1.4.0
+
+**Added**
+- Browser persistence for time range, shared filters, page view settings and Sessions filters.
+
+
 ## v1.2.0
 
 **Added**
