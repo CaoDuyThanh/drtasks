@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 
 const KEY = "drtasks-project";
@@ -35,9 +35,7 @@ export function useProjectSelection(): { project: string | undefined; select: (p
   const urlProject = params.get("project");
   const filterPage = FILTER_PAGES.includes(pathname);
 
-  const initial = useRef(storedProject());
-  const [stored, setStored] = useState(initial.current);
-  const first = useRef(true);
+  const [stored, setStored] = useState(storedProject);
 
   const write = useCallback((project: string) => {
     saveProject(project);
@@ -45,24 +43,8 @@ export function useProjectSelection(): { project: string | undefined; select: (p
   }, []);
 
   useEffect(() => {
-    if (!filterPage) return;
-    if (first.current) {
-      first.current = false;
-      if (!urlProject && initial.current) {
-        const remembered = initial.current;
-        setParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.set("project", remembered);
-            return next;
-          },
-          { replace: true },
-        );
-        return; // the URL changes now and this effect runs again with the project in it
-      }
-    }
-    write(urlProject ?? "");
-  }, [filterPage, urlProject, setParams, write]);
+    if (filterPage && urlProject !== null) write(urlProject);
+  }, [filterPage, urlProject, write]);
 
   const select = useCallback(
     (project: string) => {

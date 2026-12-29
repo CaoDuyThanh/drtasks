@@ -33,30 +33,11 @@ describe("useProjectSelection", () => {
     await waitFor(() => expect(localStorage.getItem("drtasks-project")).toBe("drtasks"));
   });
 
-  it("puts the remembered project into the URL of the Dashboard and the board on first load", async () => {
-    localStorage.setItem("drtasks-project", "drtasks");
-    setup("/?status=done");
-    await waitFor(() => expect(url()).toBe("/?status=done&project=drtasks"));
-    expect(project()).toBe("drtasks");
-  });
-
-  it("puts the remembered project into the URL of the Backlog route", async () => {
-    localStorage.setItem("drtasks-project", "drtasks");
+  it("does not clear the remembered project before Shell restores it with query settings", () => {
+    localStorage.setItem("drtasks-project", "website");
     setup("/backlog?status=done");
-    await waitFor(() => expect(url()).toBe("/backlog?status=done&project=drtasks"));
-    expect(project()).toBe("drtasks");
-  });
-
-  it("does the same on the board", async () => {
-    localStorage.setItem("drtasks-project", "website");
-    setup("/kanban?lane=role");
-    await waitFor(() => expect(url()).toBe("/kanban?lane=role&project=website"));
-  });
-
-  it("does the same on the Gantt chart", async () => {
-    localStorage.setItem("drtasks-project", "website");
-    setup("/gantt?zoom=day");
-    await waitFor(() => expect(url()).toBe("/gantt?zoom=day&project=website"));
+    expect(url()).toBe("/backlog?status=done");
+    expect(localStorage.getItem("drtasks-project")).toBe("website");
   });
 
   it("does not rewrite the URL of the detail page, but still reports the remembered project", () => {
@@ -106,7 +87,6 @@ describe("useProjectSelection", () => {
     expect(storedProject()).toBeNull();
   });
 });
-
 describe("ofProject", () => {
   const items = [
     { name: "dev-1", project: "drtasks" },
@@ -123,14 +103,5 @@ describe("ofProject", () => {
   });
   it("is empty for a project that has nothing", () => {
     expect(ofProject(items, "nowhere")).toEqual([]);
-  });
-});
-
-describe("the sessions page follows the project too", () => {
-  it("puts the remembered project into the address of /sessions, like the backlog", async () => {
-    localStorage.setItem("drtasks-project", "website");
-    setup("/sessions");
-    await waitFor(() => expect(url()).toBe("/sessions?project=website"));
-    expect(project()).toBe("website");
   });
 });

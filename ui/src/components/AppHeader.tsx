@@ -21,6 +21,8 @@ const CONNECTION_TEXT: Record<Connection, string> = {
   reconnecting: "Reconnecting…",
 };
 
+const PAGE_ENTRY_STATE = { drtasksPageEntry: true };
+
 const DOT: Record<StatusGroup, string> = {
   todo: "bg-status-todo",
   blocked: "bg-status-blocked",
@@ -109,7 +111,7 @@ export function AppHeader() {
   return (
     <header className="border-b bg-card">
       <div className="container flex flex-wrap items-center gap-x-6 gap-y-2 py-3">
-        <Link to="/" className="rounded-sm text-lg font-semibold tracking-tight focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <Link to="/" state={PAGE_ENTRY_STATE} className="rounded-sm text-lg font-semibold tracking-tight focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           drtasks
         </Link>
 
@@ -118,6 +120,7 @@ export function AppHeader() {
             <NavLink
               key={view.label}
               to={view.to}
+              state={PAGE_ENTRY_STATE}
               end={view.end}
               className={({ isActive }) =>
                 cn(
@@ -206,6 +209,7 @@ export function AppHeader() {
                 <li key={status}>
                   <Link
                     to={{ pathname: "/backlog", search }}
+                    state={PAGE_ENTRY_STATE}
                     className="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-0.5 text-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span aria-hidden="true" className={cn("h-2 w-2 rounded-full", DOT[group])} />
